@@ -1,0 +1,224 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+
+const PKG_NAME = 'gerenciador-lxc';
+const PKG_VERSION = '1.0.0';
+const PKG_ARCH = 'all';
+const DEB_FILENAME = `${PKG_NAME}_${PKG_VERSION}_${PKG_ARCH}.deb`;
+
+const rootDir = process.cwd();
+const stagingDir = path.resolve(rootDir, 'build', 'deb-staging');
+const releaseDir = path.resolve(rootDir, 'release');
+const appInstallDir = path.join(stagingDir, 'opt', 'gerenciador-lxc');
+const debianDir = path.join(stagingDir, 'DEBIAN');
+const systemdDir = path.join(stagingDir, 'lib', 'systemd', 'system');
+const defaultsDir = path.join(stagingDir, 'etc', 'default');
+
+function runLocalBin(binName, args) {
+  const binPath = path.resolve(rootDir, 'node_modules', '.bin', binName);
+  execFileSync(binPath, args, { cwd: rootDir, stdio: 'inherit' });
+}
+
+function collectRuntimePackages(entryPackages) {
+  const require = createRequire(path.join(rootDir, 'package.json'));
+  const resolvedDirs = new Map();
+  const queue = entryPackages.map((name) => ({
+    name,
+    fromDir: rootDir,
+  }));
+
+  while (queue.length > 0) {
+    const { name, fromDir } = queue.shift();
+    let pkgJsonPath;
+    try {
+      const localRequire = createRequire(path.join(fromDir, 'package.json'));
+      pkgJsonPath = localRequire.resolve(`${name}/package.json`);
+    } catch {
+      try {
+        pkgJsonPath = require.resolve(`${name}/package.json`);
+      } catch {
+        continue;
+      }
+    }
+
+    const pkgDir = path.dirname(pkgJsonPath);
+    if (resolvedDirs.has(name)) continue;
+    resolvedDirs.set(name, pkgDir);
+
+    const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf-8'));
+    for (const depName of Object.keys(pkgJson.dependencies ?? {})) {
+      queue.push({ name: depName, fromDir: pkgDir });
+    }
+  }
+
+  return resolvedDirs;
+}
+
+console.log('1/5 Gerando build de produção do frontend (Vite)...');
+runLocalBin('vite', ['build']);
+
+console.log('2/5 Preparando diretório de empacotamento Debian...');
+fs.rmSync(stagingDir, { recursive: true, force: true });
+fs.mkdirSync(appInstallDir, { recursive: true });
+fs.mkdirSync(debianDir, { recursive: true });
+fs.mkdirSync(systemdDir, { recursive: true });
+fs.mkdirSync(defaultsDir, { recursive: true });
+fs.mkdirSync(releaseDir, { recursive: true });
+
+console.log('3/5 Compilando servidor Express para ESM Node.js (esbuild)...');
+runLocalBin('esbuild', [
+  'server.ts',
+  '--bundle',
+  '--platform=node',
+  '--format=esm',
+  `--outfile=${path.join(appInstallDir, 'server.mjs')}`,
+  '--packages=external',
+]);
+
+console.log('4/5 Copiando frontend dist/ e dependências mínimas de produção...');
+fs.cpSync(path.resolve(rootDir, 'dist'), path.join(appInstallDir, 'dist'), {
+  recursive: true,
+});
+
+fs.writeFileSync(
+  path.join(appInstallDir, 'package.json'),
+  JSON.stringify(
+    {
+      name: PKG_NAME,
+      version: PKG_VERSION,
+      private: true,
+      type: 'module',
+    },
+    null,
+    2
+  ) + '\n',
+  'utf-8'
+);
+
+const runtimeDeps = collectRuntimePackages(['express', 'dotenv', 'ws']);
+const targetNodeModules = path.join(appInstallDir, 'node_modules');
+fs.mkdirSync(targetNodeModules, { recursive: true });
+for (const [depName, depDir] of runtimeDeps.entries()) {
+  const destDir = path.join(targetNodeModules, depName);
+  fs.mkdirSync(path.dirname(destDir), { recursive: true });
+  fs.cpSync(depDir, destDir, { recursive: true, dereference: true });
+}
+
+fs.writeFileSync(
+  path.join(defaultsDir, 'gerenciador-lxc'),
+  `# Configuração do Gerenciador de LXC
+NODE_ENV=production
+LXC_PANEL_PORT=80
+LXC_AUTH_FILE=/etc/gerenciador-lxc/auth.json
+# Opcional: defina usuário e senha fixos por variável de ambiente (se LXC_ADMIN_PASSWORD ficar comentado, o painel solicita cadastro no primeiro acesso web)
+# LXC_ADMIN_USER=admin
+# LXC_ADMIN_PASSWORD=
+`,
+  'utf-8'
+);
+
+fs.writeFileSync(
+  path.join(systemdDir, 'gerenciador-lxc.service'),
+  `[Unit]
+Description=Gerenciador de LXC (Painel Web)
+After=network.target lxc.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/gerenciador-lxc
+EnvironmentFile=-/etc/default/gerenciador-lxc
+ExecStart=/usr/bin/node /opt/gerenciador-lxc/server.mjs
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+`,
+  'utf-8'
+);
+
+const controlContent = `Package: ${PKG_NAME}
+Version: ${PKG_VERSION}
+Section: admin
+Priority: optional
+Architecture: ${PKG_ARCH}
+Maintainer: Equipe LXC <dev@gerenciador-lxc.local>
+Depends: nodejs (>= 20.0.0), lxc, lxc-templates, bridge-utils, uidmap, dnsmasq-base, iptables, openssl, xfsprogs, btrfs-progs, e2fsprogs, git, util-linux, python3
+Description: Gerenciador Web de Conteineres LXC para Debian 13
+ Painel web leve em Express + React para listar, criar, configurar,
+ acessar via terminal interativo, monitorar recursos do host, logs em
+ tempo real e expandir discos virtuais de conteineres LXC no Debian 13.
+`;
+fs.writeFileSync(path.join(debianDir, 'control'), controlContent, 'utf-8');
+
+fs.writeFileSync(
+  path.join(debianDir, 'conffiles'),
+  '/etc/default/gerenciador-lxc\n',
+  'utf-8'
+);
+
+const postinstContent = `#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+  mkdir -p /etc/gerenciador-lxc
+  chmod 700 /etc/gerenciador-lxc
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+    systemctl enable lxc.service >/dev/null 2>&1 || true
+    systemctl enable gerenciador-lxc.service >/dev/null 2>&1 || true
+    systemctl restart gerenciador-lxc.service >/dev/null 2>&1 || systemctl start gerenciador-lxc.service >/dev/null 2>&1 || true
+  fi
+  echo ""
+  echo "Gerenciador de LXC instalado e em execucao na porta 80 (http://<IP-DO-HOST>/)."
+  echo "Para alterar a porta ou credenciais fixas, edite /etc/default/gerenciador-lxc e reinicie o servico."
+fi
+
+exit 0
+`;
+fs.writeFileSync(path.join(debianDir, 'postinst'), postinstContent, {
+  encoding: 'utf-8',
+  mode: 0o755,
+});
+
+const prermContent = `#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl stop gerenciador-lxc.service >/dev/null 2>&1 || true
+    systemctl disable gerenciador-lxc.service >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0
+`;
+fs.writeFileSync(path.join(debianDir, 'prerm'), prermContent, {
+  encoding: 'utf-8',
+  mode: 0o755,
+});
+
+const postrmContent = `#!/bin/sh
+set -e
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload || true
+fi
+
+exit 0
+`;
+fs.writeFileSync(path.join(debianDir, 'postrm'), postrmContent, {
+  encoding: 'utf-8',
+  mode: 0o755,
+});
+
+console.log(`5/5 Empacotando ${DEB_FILENAME} com dpkg-deb...`);
+const outputDebPath = path.join(releaseDir, DEB_FILENAME);
+execFileSync('dpkg-deb', ['--build', '--root-owner-group', stagingDir, outputDebPath], {
+  stdio: 'inherit',
+});
+
+const stat = fs.statSync(outputDebPath);
+console.log(`Pacote gerado com sucesso: ${outputDebPath} (${(stat.size / 1024).toFixed(1)} KB)`);

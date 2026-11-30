@@ -1,0 +1,530 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Script:      gerenciar_lxc_debian13.sh
+# Versão:      v1.0.0
+# Descrição:   Gerenciador interativo (dialog) para criar contêineres LXC em
+#              ponte (bridge) com IP estático, escolha de filesystem e
+#              expansão de disco virtual (loop/rootdev).
+#
+# Changelog:
+#   v1.0.0 - Versão base consolidada com:
+#            * Nomeação automática com carimbo de tempo (AAAAMMDD-HHMMSS)
+#            * Listagem dinâmica de todas as distros do repositório LXC
+#            * Escolha de filesystem na criação (ext4, xfs, btrfs)
+#            * Configuração de rede estática injetada no rootdev (systemd-networkd,
+#              NetworkManager, sysconfig e interfaces)
+#            * Menu para expandir disco virtual de contêineres existentes
+#            * Auto-versionamento local via Git a cada atualização do script
+# ==============================================================================
+set -euo pipefail
+
+SCRIPT_VERSION="v1.0.0"
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "Por favor, execute este script como root (su - ou sudo)."
+  exit 1
+fi
+
+# Auto-versionamento local com Git na pasta onde o script está salvo
+auto_git_version() {
+  local script_path script_dir script_file
+  script_path="$(readlink -f "$0")"
+  script_dir="$(dirname "$script_path")"
+  script_file="$(basename "$script_path")"
+
+  if command -v git >/dev/null 2>&1; then
+    (
+      cd "$script_dir"
+      if [[ ! -d ".git" ]]; then
+        git init -q
+        git config user.name "LXC Admin"
+        git config user.email "admin@localhost"
+      fi
+      git add "$script_file" 2>/dev/null || true
+      if ! git diff --cached --quiet 2>/dev/null; then
+        git commit -q -m "Release ${SCRIPT_VERSION} ($(date '+%Y-%m-%d %H:%M:%S'))"
+        git tag -f "${SCRIPT_VERSION}" >/dev/null 2>&1 || true
+      fi
+    )
+  fi
+}
+
+echo "Atualizando repositórios e instalando dependências no Debian 13..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq dialog lxc lxc-templates bridge-utils uidmap dnsmasq-base iptables openssl xfsprogs btrfs-progs e2fsprogs git > /dev/null
+
+systemctl enable lxc.service > /dev/null 2>&1
+auto_git_version
+
+TEMP_OUT=$(mktemp)
+trap 'rm -f "$TEMP_OUT"' EXIT
+
+erro() {
+  dialog --title "Erro [$SCRIPT_VERSION]" --msgbox "$1" 9 62
+  clear
+  exit 1
+}
+
+aviso() {
+  dialog --title "Aviso [$SCRIPT_VERSION]" --msgbox "$1" 9 62
+}
+
+to_bytes() {
+  local val
+  val="$(echo "$1" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+  if [[ "$val" == "MAX" ]]; then
+    echo "max"
+    return
+  fi
+  if [[ "$val" =~ ^([0-9]+)([KMGT]?)(B?)$ ]]; then
+    local num="${BASH_REMATCH[1]}"
+    local unit="${BASH_REMATCH[2]}"
+    case "$unit" in
+      "")  echo "$num" ;;
+      "K") echo $((num * 1024)) ;;
+      "M") echo $((num * 1024 * 1024)) ;;
+      "G") echo $((num * 1024 * 1024 * 1024)) ;;
+      "T") echo $((num * 1024 * 1024 * 1024 * 1024)) ;;
+    esac
+  else
+    erro "Valor inválido: '$1'. Use algo como 512M, 1G, 2G ou 'max'."
+  fi
+}
+
+configurar_rede_guest() {
+  local mnt="$1"
+  local ct_ip_cidr="$2"
+  local ct_gw="$3"
+  local ct_dns="$4"
+
+  # 1. Debian / Ubuntu / Arch / Fedora / openSUSE com systemd-networkd
+  if [[ -d "$mnt/etc/systemd/network" ]]; then
+    rm -f "$mnt/etc/systemd/network/"*.network
+    cat <<EOF > "$mnt/etc/systemd/network/eth0.network"
+[Match]
+Name=eth0
+
+[Network]
+Address=$ct_ip_cidr
+Gateway=$ct_gw
+DNS=$ct_dns
+EOF
+  fi
+
+  # 2. Alpine Linux / Devuan (/etc/network/interfaces)
+  if [[ -f "$mnt/etc/alpine-release" || -f "$mnt/etc/devuan_version" ]]; then
+    mkdir -p "$mnt/etc/network"
+    cat <<EOF > "$mnt/etc/network/interfaces"
+auto lo
+iface lo inet loopback
+
+auto eth0
+iface eth0 inet static
+    address $ct_ip_cidr
+    gateway $ct_gw
+EOF
+  fi
+
+  # 3. RHEL / Rocky / AlmaLinux / CentOS (NetworkManager ou sysconfig)
+  if [[ -d "$mnt/etc/NetworkManager/system-connections" ]]; then
+    rm -f "$mnt/etc/NetworkManager/system-connections/"*
+    cat <<EOF > "$mnt/etc/NetworkManager/system-connections/eth0.nmconnection"
+[connection]
+id=eth0
+type=ethernet
+interface-name=eth0
+autoconnect=true
+
+[ipv4]
+method=manual
+addresses=$ct_ip_cidr
+gateway=$ct_gw
+dns=$ct_dns;
+
+[ipv6]
+method=ignore
+EOF
+    chmod 600 "$mnt/etc/NetworkManager/system-connections/eth0.nmconnection"
+  elif [[ -d "$mnt/etc/sysconfig/network-scripts" ]]; then
+    local ct_addr="${ct_ip_cidr%/*}"
+    local ct_pfx="${ct_ip_cidr#*/}"
+    cat <<EOF > "$mnt/etc/sysconfig/network-scripts/ifcfg-eth0"
+DEVICE=eth0
+BOOTPROTO=none
+ONBOOT=yes
+IPADDR=$ct_addr
+PREFIX=$ct_pfx
+GATEWAY=$ct_gw
+DNS1=$ct_dns
+EOF
+  fi
+
+  # 4. Configura DNS estático
+  mkdir -p "$mnt/etc"
+  rm -f "$mnt/etc/resolv.conf"
+  echo "nameserver $ct_dns" > "$mnt/etc/resolv.conf"
+}
+
+criar_conteiner() {
+  local host_arch
+  case "$(uname -m)" in
+    x86_64)    host_arch="amd64" ;;
+    aarch64)   host_arch="arm64" ;;
+    armv7l)    host_arch="armhf" ;;
+    i386|i686) host_arch="i386" ;;
+    *)         host_arch="amd64" ;;
+  esac
+
+  local detected_iface detected_gw detected_host_cidr prefix subnet_base suggested_ct_ip
+  detected_iface="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}' || true)"
+  detected_iface="${detected_iface:-eth0}"
+
+  detected_gw="$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}' || true)"
+  detected_gw="${detected_gw:-192.168.1.1}"
+
+  detected_host_cidr="$(ip -4 -o addr show dev "$detected_iface" 2>/dev/null | awk '{print $4; exit}' || true)"
+  detected_host_cidr="${detected_host_cidr:-192.168.1.50/24}"
+
+  prefix="${detected_host_cidr#*/}"
+  subnet_base="$(echo "${detected_host_cidr%/*}" | cut -d'.' -f1-3)"
+  suggested_ct_ip="${subnet_base}.100/${prefix}"
+
+  local timestamp default_ct_name ct_name
+  timestamp="$(date +%Y%m%d-%H%M%S)"
+  default_ct_name="ct-${timestamp}"
+
+  # 1. Nome do Contêiner
+  dialog --title "Criar LXC (1/9) [$SCRIPT_VERSION]" --inputbox "Digite o nome do contêiner:" 8 54 "$default_ct_name" 2> "$TEMP_OUT" || return 0
+  ct_name="$(tr -d '[:space:]' < "$TEMP_OUT")"
+  [[ -z "$ct_name" ]] && ct_name="$default_ct_name"
+
+  if [[ "$ct_name" != *"$timestamp"* ]] && lxc-info -n "$ct_name" > /dev/null 2>&1; then
+    ct_name="${ct_name}-${timestamp}"
+  fi
+
+  # 2. Busca dinâmica de TODAS as distros disponíveis
+  dialog --infobox "Consultando todas as distribuições disponíveis no repositório LXC ($host_arch)...\nAguarde alguns segundos." 6 64
+
+  local raw_list
+  raw_list="$(/usr/share/lxc/templates/lxc-download --list --arch "$host_arch" 2>/dev/null || true)"
+  local menu_items=()
+
+  while IFS= read -r line; do
+    [[ -z "$line" || "$line" =~ ^- || "$line" =~ ^DIST ]] && continue
+    read -r d_name d_rel d_arch d_var d_build <<< "$line"
+    if [[ -n "$d_name" && -n "$d_rel" && "$d_arch" == "$host_arch" ]]; then
+      local tag="${d_name}|${d_rel}|${d_var:-default}"
+      local desc="Versão: ${d_rel} | Variante: ${d_var:-default} (${d_arch})"
+      menu_items+=("$tag" "$desc")
+    fi
+  done <<< "$raw_list"
+
+  if [[ ${#menu_items[@]} -eq 0 ]]; then
+    erro "Não foi possível obter a lista de distribuições. Verifique sua conexão com a internet."
+  fi
+
+  dialog --title "Criar LXC (2/9) [$SCRIPT_VERSION]" --menu "Escolha qualquer distribuição disponível ($host_arch):" 22 76 14 \
+    "${menu_items[@]}" 2> "$TEMP_OUT" || return 0
+
+  local distro release variant distro_label
+  IFS='|' read -r distro release variant <<< "$(cat "$TEMP_OUT")"
+  distro_label="${distro} ${release} (${variant})"
+
+  # 3. Quantidade de CPUs
+  dialog --title "Criar LXC (3/9) [$SCRIPT_VERSION]" --inputbox "Quantidade de vCPUs (ex: 1, 2, 4):" 8 54 "1" 2> "$TEMP_OUT" || return 0
+  local cpus
+  cpus="$(tr -d '[:space:]' < "$TEMP_OUT")"
+  [[ "$cpus" =~ ^[1-9][0-9]*$ ]] || erro "Quantidade de vCPUs inválida: '$cpus'."
+
+  # 4. Memória RAM
+  dialog --title "Criar LXC (4/9) [$SCRIPT_VERSION]" --inputbox "Memória RAM (ex: 512M, 1G, 2G):" 8 54 "1G" 2> "$TEMP_OUT" || return 0
+  local ram ram_bytes
+  ram="$(tr -d '[:space:]' < "$TEMP_OUT")"
+  ram_bytes="$(to_bytes "$ram")"
+
+  # 5. Memória SWAP
+  dialog --title "Criar LXC (5/9) [$SCRIPT_VERSION]" --inputbox "Memória SWAP (ex: 512M, 1G ou 0):" 8 54 "512M" 2> "$TEMP_OUT" || return 0
+  local swap swap_bytes
+  swap="$(tr -d '[:space:]' < "$TEMP_OUT")"
+  swap_bytes="$(to_bytes "$swap")"
+
+  # 6. Espaço em Disco
+  dialog --title "Criar LXC (6/9) [$SCRIPT_VERSION]" --inputbox "Espaço em Disco rígido (ex: 5G, 10G, 20G):" 8 54 "10G" 2> "$TEMP_OUT" || return 0
+  local disk
+  disk="$(tr -d '[:space:]' < "$TEMP_OUT")"
+
+  # 7. Tipo de Filesystem do arquivo de disco (Loop)
+  dialog --title "Criar LXC (7/9) [$SCRIPT_VERSION]" --menu "Escolha o sistema de arquivos (Filesystem) para formatar o disco:" 14 66 4 \
+    "ext4"  "EXT4 (Padrão Linux, estável e fácil de redimensionar)" \
+    "xfs"   "XFS (Alto desempenho para arquivos grandes e bancos)" \
+    "btrfs" "BTRFS (Suporte nativo a subvolumes e compressão)" 2> "$TEMP_OUT" || return 0
+  local fstype
+  fstype="$(cat "$TEMP_OUT")"
+
+  # 8. Configuração da Ponte na Mesma Rede do Host
+  dialog --title "Criar LXC (8/9) [$SCRIPT_VERSION]" --form "Ponte vinculada ao host (mesma sub-rede):" 15 68 6 \
+    "Interface Host:"     1 1 "$detected_iface"     1 22 20 0 \
+    "Nome da Bridge:"     2 1 "br0"                2 22 20 0 \
+    "IP/Máscara Host:"    3 1 "$detected_host_cidr" 3 22 22 0 \
+    "IP/Máscara CT:"     4 1 "$suggested_ct_ip"   4 22 22 0 \
+    "Gateway:"            5 1 "$detected_gw"        5 22 22 0 \
+    "Servidor DNS:"       6 1 "$detected_gw"        6 22 22 0 2> "$TEMP_OUT" || return 0
+
+  mapfile -t FORM_FIELDS < "$TEMP_OUT"
+  local host_iface bridge_name host_ip_cidr ct_ip_cidr ct_gw ct_dns
+  host_iface="$(echo "${FORM_FIELDS[0]:-}" | xargs)"
+  bridge_name="$(echo "${FORM_FIELDS[1]:-}" | xargs)"
+  host_ip_cidr="$(echo "${FORM_FIELDS[2]:-}" | xargs)"
+  ct_ip_cidr="$(echo "${FORM_FIELDS[3]:-}" | xargs)"
+  ct_gw="$(echo "${FORM_FIELDS[4]:-}" | xargs)"
+  ct_dns="$(echo "${FORM_FIELDS[5]:-}" | xargs)"
+
+  [[ -z "$host_iface" || -z "$bridge_name" || -z "$host_ip_cidr" || -z "$ct_ip_cidr" || -z "$ct_gw" || -z "$ct_dns" ]] && \
+    erro "Todos os campos de rede são obrigatórios."
+
+  # 9. Autostart
+  local autostart="0"
+  local autostart_txt="Não"
+  if dialog --title "Criar LXC (9/9) [$SCRIPT_VERSION]" --yesno "Iniciar o contêiner automaticamente junto com o host?" 8 60; then
+    autostart="1"
+    autostart_txt="Sim"
+  fi
+
+  # Confirmação
+  dialog --title "Resumo da Criação [$SCRIPT_VERSION]" --yesno "Confirma a criação do contêiner?\n
+Contêiner: $ct_name
+Sistema: $distro_label
+vCPUs: $cpus | RAM: $ram | SWAP: $swap
+Disco Loop: $disk (Filesystem: $fstype)
+Interface Host: $host_iface -> Bridge: $bridge_name
+IP Host na Bridge: $host_ip_cidr
+IP Contêiner: $ct_ip_cidr (GW: $ct_gw | DNS: $ct_dns)
+Autostart: $autostart_txt" 18 66 || return 0
+
+  clear
+  echo "=== [1/4] Verificando / Configurando Ponte ($bridge_name) ==="
+
+  if ! ip link show "$bridge_name" >/dev/null 2>&1 || [[ ! -f "/etc/network/interfaces.d/$bridge_name" ]]; then
+    mkdir -p /etc/network/interfaces.d
+    if ! grep -qE '^\s*source\s+/etc/network/interfaces\.d/\*' /etc/network/interfaces 2>/dev/null; then
+      echo "source /etc/network/interfaces.d/*" >> /etc/network/interfaces
+    fi
+
+    local host_addr host_prefix netmask
+    host_addr="${host_ip_cidr%/*}"
+    host_prefix="${host_ip_cidr#*/}"
+    netmask="$(python3 - <<PYEOF
+import ipaddress
+print(ipaddress.IPv4Network(f"0.0.0.0/{int('$host_prefix')}", strict=False).netmask)
+PYEOF
+)"
+
+    cat <<EOF > "/etc/network/interfaces.d/$bridge_name"
+auto $bridge_name
+iface $bridge_name inet static
+    address $host_addr
+    netmask $netmask
+    gateway $ct_gw
+    bridge_ports $host_iface
+    bridge_stp off
+    bridge_fd 0
+EOF
+
+    ip addr del "$host_ip_cidr" dev "$host_iface" 2>/dev/null || true
+
+    if ! ifup "$bridge_name" 2>/dev/null; then
+      if ! ip link show "$bridge_name" >/dev/null 2>&1; then
+        ip link add name "$bridge_name" type bridge
+      fi
+      ip link set dev "$bridge_name" up
+      ip link set dev "$host_iface" master "$bridge_name"
+      ip link set dev "$host_iface" up
+      ip addr add "$host_ip_cidr" dev "$bridge_name" 2>/dev/null || true
+      ip route replace default via "$ct_gw" dev "$bridge_name"
+    fi
+  else
+    echo "Ponte '$bridge_name' já existe e está configurada. Mantendo sem alterações."
+  fi
+
+  echo "=== [2/4] Baixando imagem ($distro_label) e criando disco de $disk ($fstype) ==="
+  lxc-create -n "$ct_name" -B loop --fssize "$disk" --fstype "$fstype" -t download -- \
+    -d "$distro" -r "$release" -a "$host_arch" --variant "$variant"
+
+  echo "=== [3/4] Aplicando limites de recursos, rede e IP estático no guest ==="
+  local config_file="/var/lib/lxc/$ct_name/config"
+  sed -i '/lxc\.net\.0/d' "$config_file"
+
+  local cpu_quota=$((cpus * 100000))
+  local mac_addr="00:16:3e:$(openssl rand -hex 3 | sed 's/\(..\)/\1:/g; s/.$//')"
+
+  cat <<EOF >> "$config_file"
+
+# --- Limites de Hardware (Cgroups v2) ---
+lxc.cgroup2.cpu.max = $cpu_quota 100000
+lxc.cgroup2.memory.max = $ram_bytes
+lxc.cgroup2.memory.swap.max = $swap_bytes
+
+# --- Rede em Ponte na Mesma Rede do Host ---
+lxc.net.0.type = veth
+lxc.net.0.link = $bridge_name
+lxc.net.0.flags = up
+lxc.net.0.hwaddr = $mac_addr
+lxc.net.0.ipv4.address = $ct_ip_cidr
+lxc.net.0.ipv4.gateway = $ct_gw
+
+# --- Inicialização Automática ---
+lxc.start.auto = $autostart
+EOF
+
+  local rootdev_img="/var/lib/lxc/$ct_name/rootdev"
+  local rootfs_dir="/var/lib/lxc/$ct_name/rootfs"
+
+  if [[ -f "$rootdev_img" ]]; then
+    local mount_tmp
+    mount_tmp="$(mktemp -d)"
+    mount -o loop "$rootdev_img" "$mount_tmp"
+    configurar_rede_guest "$mount_tmp" "$ct_ip_cidr" "$ct_gw" "$ct_dns"
+    sync
+    umount "$mount_tmp"
+    rmdir "$mount_tmp"
+  elif [[ -d "$rootfs_dir" ]]; then
+    configurar_rede_guest "$rootfs_dir" "$ct_ip_cidr" "$ct_gw" "$ct_dns"
+  fi
+
+  echo "=== [4/4] Iniciando o contêiner $ct_name ==="
+  lxc-start -n "$ct_name" -d
+  sleep 3
+
+  local status
+  status="$(lxc-info -n "$ct_name")"
+  dialog --title "Sucesso! [$SCRIPT_VERSION]" --msgbox "Contêiner '$ct_name' ($distro_label) criado com disco $disk ($fstype) e IP $ct_ip_cidr!\n\nAcesse com:\nlxc-attach -n $ct_name\n\n$status" 18 68
+}
+
+aumentar_disco_conteiner() {
+  local containers=()
+  while IFS= read -r ct; do
+    [[ -z "$ct" ]] && continue
+    local img="/var/lib/lxc/$ct/rootdev"
+    if [[ -f "$img" ]]; then
+      local cur_size fs_type state
+      cur_size="$(du -h --apparent-size "$img" | awk '{print $1}')"
+      fs_type="$(blkid -o value -s TYPE "$img" 2>/dev/null || echo "desconhecido")"
+      state="$(lxc-info -n "$ct" -s 2>/dev/null | awk '{print $2}' || echo "UNKNOWN")"
+      containers+=("$ct" "Atual: ${cur_size} | FS: ${fs_type} | Estado: ${state}")
+    fi
+  done <<< "$(lxc-ls -1 2>/dev/null || true)"
+
+  if [[ ${#containers[@]} -eq 0 ]]; then
+    aviso "Nenhum contêiner LXC com disco dedicado (loop/rootdev) foi encontrado em /var/lib/lxc."
+    return 0
+  fi
+
+  dialog --title "Aumentar Disco [$SCRIPT_VERSION]" --menu "Selecione o contêiner para expandir o disco:" 18 74 10 \
+    "${containers[@]}" 2> "$TEMP_OUT" || return 0
+  local target_ct
+  target_ct="$(cat "$TEMP_OUT")"
+
+  local img_path="/var/lib/lxc/$target_ct/rootdev"
+  local cur_bytes cur_human fs_type
+  cur_bytes="$(stat -c%s "$img_path")"
+  cur_human="$(du -h --apparent-size "$img_path" | awk '{print $1}')"
+  fs_type="$(blkid -o value -s TYPE "$img_path" 2>/dev/null || echo "ext4")"
+
+  dialog --title "Aumentar Disco ($target_ct) [$SCRIPT_VERSION]" --inputbox "Tamanho atual: $cur_human (Filesystem: $fs_type)\n\nDigite o NOVO tamanho total do disco (ex: 15G, 20G, 50G):" 11 64 "20G" 2> "$TEMP_OUT" || return 0
+  local new_size new_bytes
+  new_size="$(tr -d '[:space:]' < "$TEMP_OUT")"
+  new_bytes="$(to_bytes "$new_size")"
+
+  if [[ "$new_bytes" == "max" ]] || (( new_bytes <= cur_bytes )); then
+    aviso "O novo tamanho ($new_size) deve ser estritamente maior que o tamanho atual ($cur_human)."
+    return 0
+  fi
+
+  local was_running=0
+  if [[ "$(lxc-info -n "$target_ct" -s | awk '{print $2}')" == "RUNNING" ]]; then
+    was_running=1
+    dialog --title "Confirmação [$SCRIPT_VERSION]" --yesno "O contêiner '$target_ct' está em execução.\nEle precisa ser parado temporariamente para redimensionar o filesystem ($fs_type) com segurança e será reiniciado ao final.\n\nDeseja continuar?" 11 64 || return 0
+  else
+    dialog --title "Confirmação [$SCRIPT_VERSION]" --yesno "Confirma o aumento do disco de '$target_ct' de $cur_human para $new_size ($fs_type)?" 9 62 || return 0
+  fi
+
+  clear
+  if (( was_running == 1 )); then
+    echo "=== Parando o contêiner $target_ct ==="
+    lxc-stop -n "$target_ct"
+  fi
+
+  echo "=== Expandindo arquivo de imagem $img_path para $new_size ==="
+  truncate -s "$new_size" "$img_path"
+
+  echo "=== Redimensionando sistema de arquivos ($fs_type) ==="
+  case "$fs_type" in
+    ext2|ext3|ext4)
+      e2fsck -f -p "$img_path" || true
+      resize2fs "$img_path"
+      ;;
+    xfs)
+      local loop_dev mnt_xfs
+      loop_dev="$(losetup --find --show "$img_path")"
+      mnt_xfs="$(mktemp -d)"
+      mount "$loop_dev" "$mnt_xfs"
+      xfs_growfs "$mnt_xfs"
+      umount "$mnt_xfs"
+      rmdir "$mnt_xfs"
+      losetup -d "$loop_dev"
+      ;;
+    btrfs)
+      local loop_dev mnt_btrfs
+      loop_dev="$(losetup --find --show "$img_path")"
+      mnt_btrfs="$(mktemp -d)"
+      mount "$loop_dev" "$mnt_btrfs"
+      btrfs filesystem resize max "$mnt_btrfs"
+      umount "$mnt_btrfs"
+      rmdir "$mnt_btrfs"
+      losetup -d "$loop_dev"
+      ;;
+    *)
+      aviso "Arquivo expandido para $new_size, mas o filesystem '$fs_type' requer redimensionamento manual."
+      ;;
+  esac
+
+  if (( was_running == 1 )); then
+    echo "=== Reiniciando o contêiner $target_ct ==="
+    lxc-start -n "$target_ct" -d
+    sleep 2
+  fi
+
+  local final_human
+  final_human="$(du -h --apparent-size "$img_path" | awk '{print $1}')"
+  dialog --title "Concluído! [$SCRIPT_VERSION]" --msgbox "O disco do contêiner '$target_ct' ($fs_type) foi expandido com sucesso de $cur_human para $final_human!" 9 64
+}
+
+ver_historico_git() {
+  local script_dir
+  script_dir="$(dirname "$(readlink -f "$0")")"
+  if [[ -d "$script_dir/.git" ]]; then
+    local log_txt
+    log_txt="$(git -C "$script_dir" log --oneline --decorate -n 15 2>/dev/null || echo "Nenhum commit registrado.")"
+    dialog --title "Histórico de Versões Git [$SCRIPT_VERSION]" --msgbox "$log_txt" 16 68
+  else
+    aviso "Repositório Git ainda não inicializado."
+  fi
+}
+
+# Menu Principal em Loop
+while true; do
+  dialog --title "Gerenciador LXC - Debian 13 ($SCRIPT_VERSION)" --menu "Escolha uma operação:" 14 64 4 \
+    "1" "Criar novo contêiner LXC" \
+    "2" "Aumentar disco de contêiner existente" \
+    "3" "Ver histórico de versões (Git)" \
+    "4" "Sair" 2> "$TEMP_OUT" || { clear; exit 0; }
+
+  CHOICE="$(cat "$TEMP_OUT")"
+  case "$CHOICE" in
+    "1") criar_conteiner ;;
+    "2") aumentar_disco_conteiner ;;
+    "3") ver_historico_git ;;
+    "4") clear; exit 0 ;;
+  esac
+done

@@ -1,0 +1,78 @@
+System:
+  Kernel: 6.12.118+deb13-amd64 arch: x86_64 bits: 64 compiler: gcc v: 14.2.0 clocksource: tsc
+  Console: pty pts/1 Distro: Debian GNU/Linux 13 (trixie)
+Machine:
+  Type: Laptop System: Itautec S.A. product: Infoway a7420 v: Inft serial: <filter> Chassis: CLEVO
+    type: 10 serial: N/A
+  Mobo: Itautec S.A. model: A7520 v: Padrao serial: <filter>
+    uuid: 26a74000-be94-0000-0000-000000000000 BIOS: Infoway Note A7520 v: 1.00.08TIS33-SLP2.1
+    date: 09/07/2011
+Battery:
+  ID-1: BATT charge: N/A condition: N/A volts: N/A model: NOTEBOOK BAT type: Li-ion
+    serial: <filter> status: charging
+CPU:
+  Info: dual core model: AMD C-60 bits: 64 type: MCP smt: <unsupported> arch: Bobcat rev: 0 cache:
+    L1: 128 KiB L2: 1024 KiB
+  Speed (MHz): avg: 1333 min/max: 800/1333 boost: enabled volts: 1.1 V ext-clock: 100 MHz cores:
+    1: 1333 2: 1333 bogomips: 3990
+  Flags: ht lm nx pae sse sse2 sse3 sse4a ssse3 svm
+Graphics:
+  Device-1: Advanced Micro Devices [AMD/ATI] Wrestler [Radeon HD 6290] vendor: CLEVO/KAPOK
+    driver: radeon v: kernel arch: TeraScale-2 ports: active: LVDS-1 empty: HDMI-A-1,VGA-1
+    bus-ID: 00:01.0 chip-ID: 1002:9807 class-ID: 0300
+  Display: server: No display server data found. Headless machine? tty: 209x52
+  Monitor-1: LVDS-1 model: Chi Mei Opto 0x1444 res: 1366x768 dpi: 112
+    size: 309x174mm (12.17x6.85") diag: 355mm (14") modes: max: 1366x768 min: 640x480
+  API: EGL v: 1.5 hw: drv: amd r600 platforms: device: 0 drv: r600 device: 1 drv: swrast gbm:
+    drv: r600 surfaceless: drv: r600 inactive: wayland,x11
+  API: OpenGL v: 4.5 vendor: mesa v: 25.0.7-2+deb13u1 note: console (EGL sourced) renderer: AMD
+    PALM (DRM 2.50.0 / 6.12.118+deb13-amd64 LLVM 19.1.7), llvmpipe (LLVM 19.1.7 128 bits)
+  Info: Tools: api: eglinfo,glxinfo x11: xdriinfo, xdpyinfo, xprop, xrandr
+Audio:
+  Device-1: Advanced Micro Devices [AMD/ATI] Wrestler HDMI Audio vendor: CLEVO/KAPOK
+    driver: snd_hda_intel v: kernel bus-ID: 00:01.1 chip-ID: 1002:1314 class-ID: 0403
+  Device-2: Advanced Micro Devices [AMD/ATI] SBx00 Azalia vendor: CLEVO/KAPOK
+    driver: snd_hda_intel v: kernel bus-ID: 00:14.2 chip-ID: 1002:4383 class-ID: 0403
+  API: ALSA v: k6.12.118+deb13-amd64 status: kernel-api
+Network:
+  Device-1: JMicron JMC260 PCI Express Fast Ethernet vendor: CLEVO/KAPOK driver: jme v: 1.0.8
+    pcie: speed: 2.5 GT/s lanes: 1 port: e000 bus-ID: 03:00.0 chip-ID: 197b:0260 class-ID: 0200
+  IF: enp3s0f0 state: up speed: 100 Mbps duplex: full mac: <filter>
+  Device-2: Realtek RTL8188CE 802.11b/g/n WiFi Adapter driver: rtl8192ce v: kernel pcie:
+    speed: 2.5 GT/s lanes: 1 port: d000 bus-ID: 06:00.0 chip-ID: 10ec:8176 class-ID: 0280
+  IF: wlp6s0 state: down mac: <filter>
+  IF-ID-1: br0 state: up speed: 10000 Mbps duplex: unknown mac: <filter>
+  IF-ID-2: lxcbr0 state: down mac: <filter>
+  IF-ID-3: vethauvR0C state: up speed: 10000 Mbps duplex: full mac: <filter>
+  IF-ID-4: vetheiIGjZ state: up speed: 10000 Mbps duplex: full mac: <filter>
+  IF-ID-5: vethUTyR1m state: up speed: 10000 Mbps duplex: full mac: <filter>
+  IF-ID-6: vethweJ4Ey state: up speed: 10000 Mbps duplex: full mac: <filter>
+  IF-ID-7: vethycXix3 state: up speed: 10000 Mbps duplex: full mac: <filter>
+Drives:
+  Local Storage: total: 111.79 GiB lvm-free: 12 MiB used: 5.13 GiB (4.6%)
+  ID-1: /dev/sda vendor: Ramaxel model: RM-SSD-120GB size: 111.79 GiB speed: 3.0 Gb/s tech: SSD
+    serial: <filter> fw-rev: 705D scheme: MBR
+Partition:
+  ID-1: / size: 104.98 GiB used: 5.02 GiB (4.8%) fs: ext4 dev: /dev/dm-0 mapped: Amethyst--vg-root
+  ID-2: /boot size: 942.3 MiB used: 111.5 MiB (11.8%) fs: ext4 dev: /dev/sda1
+Swap:
+  ID-1: swap-1 type: partition size: 3.6 GiB used: 256 KiB (0.0%) priority: -2 dev: /dev/dm-1
+    mapped: Amethyst--vg-swap_1
+Sensors:
+  System Temperatures: cpu: 76.1 C mobo: N/A gpu: radeon temp: 75.0 C
+  Fan Speeds (rpm): N/A
+Repos:
+  Packages: pm: dpkg pkgs: 574
+  Active apt repos in: /etc/apt/sources.list
+    1: deb http://deb.debian.org/debian/ trixie main non-free-firmware
+    2: deb-src http://deb.debian.org/debian/ trixie main non-free-firmware
+    3: deb http://security.debian.org/debian-security trixie-security main non-free-firmware
+    4: deb-src http://security.debian.org/debian-security trixie-security main non-free-firmware
+    5: deb http://deb.debian.org/debian/ trixie-updates main non-free-firmware
+    6: deb-src http://deb.debian.org/debian/ trixie-updates main non-free-firmware
+Info:
+  Memory: total: 4 GiB note: est. available: 3.44 GiB used: 606.8 MiB (17.2%)
+  Processes: 185 Power: uptime: 2h 22m states: freeze,mem,disk suspend: deep wakeups: 0
+    hibernate: platform Init: systemd v: 257 default: graphical
+  Compilers: N/A Shell: Bash (su) v: 5.2.37 running-in: pty pts/1 inxi: 3.3.38
+

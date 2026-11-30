@@ -1,0 +1,6 @@
+{
+  "name": "Gerenciador de LXC",
+  "description": "Painel de controle para listar, iniciar, parar e gerenciar contêineres LXC com versionamento Git estruturado.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
