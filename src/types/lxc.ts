@@ -259,6 +259,15 @@ export interface HostServiceStatus {
   status: 'active' | 'inactive' | 'failed' | 'not-systemd';
 }
 
+export interface HostMdnsStatus {
+  hostname: string;
+  url: string;
+  ip: string | null;
+  mode: 'avahi' | 'native-mdns' | 'standby';
+  active: boolean;
+  detail: string;
+}
+
 export interface HostMetricsResponse {
   collectedAt: string;
   hostname: string;
@@ -270,6 +279,7 @@ export interface HostMetricsResponse {
   panelPort: number;
   driver: LxcDriverMode;
   driverLabel: string;
+  mdns: HostMdnsStatus;
   cpu: {
     model: string;
     cores: number;
@@ -295,4 +305,34 @@ export interface HostMetricsResponse {
   network: HostNetworkInterface[];
   services: HostServiceStatus[];
 }
+
+export type FileTargetKind = 'host' | 'container';
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  type: 'file' | 'directory' | 'symlink' | 'other';
+  sizeBytes: number;
+  modifiedAt: string;
+  permissions: string;
+}
+
+export interface FileListResponse {
+  target: FileTargetKind;
+  containerName: string | null;
+  currentPath: string;
+  driver: LxcDriverMode;
+  maxUploadBytes: number;
+  entries: FileEntry[];
+}
+
+export interface FileUploadResult {
+  uploaded: boolean;
+  target: FileTargetKind;
+  containerName: string | null;
+  path: string;
+  filename: string;
+  sizeBytes: number;
+}
+
 

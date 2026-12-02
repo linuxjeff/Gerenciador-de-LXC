@@ -1,5 +1,6 @@
 import {
   CheckCircle2,
+  FolderUp,
   HardDrive,
   PauseCircle,
   Play,
@@ -23,6 +24,7 @@ interface ContainerTableProps {
   onRestart: (name: string) => void;
   onOpenTerminal: (container: LxcContainer) => void;
   onOpenLogs: (container: LxcContainer) => void;
+  onOpenFiles: (container: LxcContainer) => void;
   onEditConfig: (container: LxcContainer) => void;
   onExpandDisk: (container: LxcContainer) => void;
   onDelete: (name: string) => void;
@@ -66,6 +68,7 @@ function ActionButtons({
   onRestart,
   onOpenTerminal,
   onOpenLogs,
+  onOpenFiles,
   onEditConfig,
   onExpandDisk,
   onDelete,
@@ -79,6 +82,7 @@ function ActionButtons({
   onRestart: (name: string) => void;
   onOpenTerminal: (container: LxcContainer) => void;
   onOpenLogs: (container: LxcContainer) => void;
+  onOpenFiles: (container: LxcContainer) => void;
   onEditConfig: (container: LxcContainer) => void;
   onExpandDisk: (container: LxcContainer) => void;
   onDelete: (name: string) => void;
@@ -144,6 +148,17 @@ function ActionButtons({
       <button
         type="button"
         disabled={isBusy}
+        onClick={() => onOpenFiles(container)}
+        title="Enviar ou gerenciar arquivos"
+        aria-label={`Enviar arquivos para ${container.name}`}
+        className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md transition-colors duration-150 disabled:opacity-50"
+      >
+        <FolderUp className="w-3.5 h-3.5" />
+      </button>
+
+      <button
+        type="button"
+        disabled={isBusy}
         onClick={() => onEditConfig(container)}
         title="Editar todos os parâmetros"
         aria-label={`Editar parâmetros de ${container.name}`}
@@ -203,6 +218,7 @@ export function ContainerTable({
   onRestart,
   onOpenTerminal,
   onOpenLogs,
+  onOpenFiles,
   onEditConfig,
   onExpandDisk,
   onDelete,
@@ -310,6 +326,7 @@ export function ContainerTable({
                   onRestart={onRestart}
                   onOpenTerminal={onOpenTerminal}
                   onOpenLogs={onOpenLogs}
+                  onOpenFiles={onOpenFiles}
                   onEditConfig={onEditConfig}
                   onExpandDisk={onExpandDisk}
                   onDelete={onDelete}
@@ -398,6 +415,7 @@ export function ContainerTable({
                       onRestart={onRestart}
                       onOpenTerminal={onOpenTerminal}
                       onOpenLogs={onOpenLogs}
+                      onOpenFiles={onOpenFiles}
                       onEditConfig={onEditConfig}
                       onExpandDisk={onExpandDisk}
                       onDelete={onDelete}

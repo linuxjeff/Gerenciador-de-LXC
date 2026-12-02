@@ -8,5 +8,6 @@ coverage/
 !.env.example
 .lxc-local-state.json
 .lxc-auth.json
+.lxc-sandbox-files/
 release/
 dist-server/

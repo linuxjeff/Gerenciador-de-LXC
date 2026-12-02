@@ -9,6 +9,7 @@ import type {
   HostServiceStatus,
 } from '../types/lxc.ts';
 import { lxcService } from './lxcService.ts';
+import { mdnsService } from './mdnsService.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -407,6 +408,7 @@ async function readServicesStatus(): Promise<HostServiceStatus[]> {
   const hasSystemd = fs.existsSync('/run/systemd/system');
   const units: Array<[string, string]> = [
     ['gerenciador-lxc.service', 'Painel Web Gerenciador de LXC'],
+    ['avahi-daemon.service', 'Descoberta mDNS (.local)'],
     ['lxc.service', 'Daemon e inicialização de contêineres LXC'],
     ['lxc-net.service', 'Bridge e DHCP interno (lxcbr0)'],
     ['ssh.service', 'Servidor OpenSSH do host'],
@@ -442,6 +444,7 @@ export const hostService = {
       panelPort,
       driver: containersInfo.driver,
       driverLabel: containersInfo.driverLabel,
+      mdns: mdnsService.getStatus(),
       cpu: {
         model: cpus[0]?.model?.trim() || 'CPU Linux',
         cores: Math.max(1, cpus.length),

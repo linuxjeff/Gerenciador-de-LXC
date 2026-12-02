@@ -8,6 +8,7 @@ import { ContainerTerminalDrawer } from './components/ContainerTerminalDrawer.ts
 import { CreateContainerModal } from './components/CreateContainerModal.tsx';
 import { EditContainerModal } from './components/EditContainerModal.tsx';
 import { ExpandDiskModal } from './components/ExpandDiskModal.tsx';
+import { FileTransferView } from './components/FileTransferView.tsx';
 import { ServerMonitorView } from './components/ServerMonitorView.tsx';
 import { Sidebar, type NavSection } from './components/Sidebar.tsx';
 import {
@@ -19,6 +20,7 @@ import type {
   AuthSessionResponse,
   AuthUser,
   CreateContainerPayload,
+  FileTargetKind,
   HostMetricsResponse,
   LxcContainer,
   LxcContainerConfig,
@@ -40,6 +42,7 @@ const DEFAULT_NETWORK: NetworkDefaultsResponse = {
 const SECTION_LABELS: Record<NavSection, string> = {
   containers: 'Contêineres',
   server: 'Servidor',
+  files: 'Arquivos',
 };
 
 export default function App() {
@@ -67,6 +70,9 @@ export default function App() {
   const [isLoadingHost, setIsLoadingHost] = useState(false);
   const [hostError, setHostError] = useState<string | null>(null);
   const [hostPollMs, setHostPollMs] = useState(5000);
+
+  const [fileTarget, setFileTarget] = useState<FileTargetKind>('host');
+  const [fileContainerName, setFileContainerName] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
@@ -428,27 +434,29 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                if (activeSection === 'server') {
-                  void loadHostMetrics(false);
-                } else {
-                  void loadContainers();
-                }
-              }}
-              disabled={activeSection === 'server' ? isLoadingHost : isLoadingContainers}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${
-                  (activeSection === 'server' ? isLoadingHost : isLoadingContainers)
-                    ? 'animate-spin'
-                    : ''
-                }`}
-              />
-              <span className="hidden sm:inline">Atualizar</span>
-            </button>
+            {activeSection !== 'files' && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (activeSection === 'server') {
+                    void loadHostMetrics(false);
+                  } else {
+                    void loadContainers();
+                  }
+                }}
+                disabled={activeSection === 'server' ? isLoadingHost : isLoadingContainers}
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${
+                    (activeSection === 'server' ? isLoadingHost : isLoadingContainers)
+                      ? 'animate-spin'
+                      : ''
+                  }`}
+                />
+                <span className="hidden sm:inline">Atualizar</span>
+              </button>
+            )}
 
             {activeSection === 'containers' && (
               <button
@@ -475,6 +483,22 @@ export default function App() {
               pollIntervalMs={hostPollMs}
               onChangePollInterval={setHostPollMs}
               onRefresh={() => void loadHostMetrics(false)}
+              onOpenHostFiles={() => {
+                setFileTarget('host');
+                setFileContainerName(null);
+                setActiveSection('files');
+              }}
+            />
+          ) : activeSection === 'files' ? (
+            <FileTransferView
+              containers={containers}
+              target={fileTarget}
+              selectedContainer={fileContainerName}
+              onChangeDestination={(nextTarget, nextContainer) => {
+                setFileTarget(nextTarget);
+                setFileContainerName(nextContainer);
+              }}
+              onStartContainer={(name) => void runContainerAction(name, 'start')}
             />
           ) : (
             <div className="space-y-6">
@@ -583,6 +607,11 @@ export default function App() {
                 onOpenLogs={(container) => {
                   setTerminalContainerName(null);
                   setLogsContainerName(container.name);
+                }}
+                onOpenFiles={(container) => {
+                  setFileTarget('container');
+                  setFileContainerName(container.name);
+                  setActiveSection('files');
                 }}
                 onEditConfig={(container) => void openEditConfig(container.name)}
                 onExpandDisk={(container) => {

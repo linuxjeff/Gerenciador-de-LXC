@@ -4,18 +4,43 @@ import http from 'node:http';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { AuthError, authService } from './src/server/authService.ts';
+import { FileTransferError, fileService } from './src/server/fileService.ts';
 import { hostService } from './src/server/hostService.ts';
 import { logService } from './src/server/logService.ts';
 import { LxcValidationError, lxcService } from './src/server/lxcService.ts';
+import { mdnsService } from './src/server/mdnsService.ts';
 import {
   attachHostTerminalSession,
   attachTerminalSession,
 } from './src/server/terminalService.ts';
-import type { AuthUser } from './src/types/lxc.ts';
+import type { AuthUser, FileTargetKind } from './src/types/lxc.ts';
 
 const PORT = Number(process.env.LXC_PANEL_PORT) || 3000;
-const DEB_FILENAME = 'gerenciador-lxc_1.0.0_all.deb';
-const DEB_FILE_PATH = path.resolve(process.cwd(), 'release', DEB_FILENAME);
+const RELEASE_DIR = path.resolve(process.cwd(), 'release');
+const DEFAULT_DEB_FILENAME = 'gerenciador-lxc_1.0.0_all.deb';
+
+function resolveLatestDebFile(): { filename: string; filePath: string; sizeBytes: number } | null {
+  try {
+    if (!fs.existsSync(RELEASE_DIR)) return null;
+    const files = fs
+      .readdirSync(RELEASE_DIR)
+      .filter((name) => /^gerenciador-lxc_[0-9][0-9A-Za-z.+~-]*_all\.deb$/.test(name))
+      .map((filename) => {
+        const filePath = path.join(RELEASE_DIR, filename);
+        const stat = fs.statSync(filePath);
+        return { filename, filePath, sizeBytes: stat.size, mtimeMs: stat.mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    if (files.length === 0) return null;
+    return {
+      filename: files[0].filename,
+      filePath: files[0].filePath,
+      sizeBytes: files[0].sizeBytes,
+    };
+  } catch {
+    return null;
+  }
+}
 
 interface AuthenticatedRequest extends express.Request {
   authUser?: AuthUser;
@@ -317,26 +342,169 @@ async function startServer() {
   });
 
   app.get('/api/package/deb/status', requireAuth, (_req, res) => {
-    try {
-      if (!fs.existsSync(DEB_FILE_PATH)) {
-        res.json({ available: false, filename: DEB_FILENAME, sizeBytes: null });
-        return;
-      }
-      const stat = fs.statSync(DEB_FILE_PATH);
-      res.json({ available: true, filename: DEB_FILENAME, sizeBytes: stat.size });
-    } catch {
-      res.json({ available: false, filename: DEB_FILENAME, sizeBytes: null });
+    const latest = resolveLatestDebFile();
+    if (!latest) {
+      res.json({ available: false, filename: DEFAULT_DEB_FILENAME, sizeBytes: null });
+      return;
     }
+    res.json({ available: true, filename: latest.filename, sizeBytes: latest.sizeBytes });
   });
 
   app.get('/api/package/deb', requireAuth, (_req, res) => {
-    if (!fs.existsSync(DEB_FILE_PATH)) {
+    const latest = resolveLatestDebFile();
+    if (!latest) {
       res.status(404).json({
         error: 'Pacote .deb ainda não foi gerado. Execute "npm run build:deb" no projeto.',
       });
       return;
     }
-    res.download(DEB_FILE_PATH, DEB_FILENAME);
+    res.download(latest.filePath, latest.filename);
+  });
+
+  const parseTargetKind = (raw: unknown): FileTargetKind => {
+    if (raw === 'container') return 'container';
+    return 'host';
+  };
+
+  app.get('/api/files/list', requireAuth, async (req, res) => {
+    try {
+      const target = parseTargetKind(req.query.target);
+      const containerName =
+        typeof req.query.container === 'string' && req.query.container.trim()
+          ? req.query.container.trim()
+          : null;
+      const dirPath = typeof req.query.path === 'string' ? req.query.path : '/root';
+      const result = await fileService.listDirectory(target, containerName, dirPath);
+      res.json(result);
+    } catch (error) {
+      if (error instanceof FileTransferError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      const message = error instanceof Error ? error.message : 'Erro ao listar arquivos.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/files/upload', requireAuth, async (req, res) => {
+    try {
+      const target = parseTargetKind(req.query.target);
+      const containerName =
+        typeof req.query.container === 'string' && req.query.container.trim()
+          ? req.query.container.trim()
+          : null;
+      const dirPath = typeof req.query.path === 'string' ? req.query.path : '/root';
+      const filename = typeof req.query.filename === 'string' ? req.query.filename : '';
+
+      const result = await fileService.uploadFileStream(
+        target,
+        containerName,
+        dirPath,
+        filename,
+        req
+      );
+      res.status(201).json(result);
+    } catch (error) {
+      if (error instanceof FileTransferError) {
+        if (!res.headersSent) {
+          res.status(error.statusCode).json({ error: error.message });
+        }
+        return;
+      }
+      const message = error instanceof Error ? error.message : 'Erro ao enviar arquivo.';
+      if (!res.headersSent) {
+        res.status(500).json({ error: message });
+      }
+    }
+  });
+
+  app.post('/api/files/mkdir', requireAuth, async (req, res) => {
+    try {
+      const target = parseTargetKind(req.body?.target);
+      const containerName =
+        typeof req.body?.container === 'string' && req.body.container.trim()
+          ? req.body.container.trim()
+          : null;
+      const parentPath = typeof req.body?.path === 'string' ? req.body.path : '/root';
+      const folderName = typeof req.body?.name === 'string' ? req.body.name : '';
+
+      const created = await fileService.createDirectory(
+        target,
+        containerName,
+        parentPath,
+        folderName
+      );
+      res.status(201).json(created);
+    } catch (error) {
+      if (error instanceof FileTransferError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      const message = error instanceof Error ? error.message : 'Erro ao criar pasta.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/files/download', requireAuth, async (req, res) => {
+    try {
+      const target = parseTargetKind(req.query.target);
+      const containerName =
+        typeof req.query.container === 'string' && req.query.container.trim()
+          ? req.query.container.trim()
+          : null;
+      const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+
+      const opened = await fileService.openDownloadStream(target, containerName, filePath);
+      const safeAscii = opened.filename.replace(/["\\\r\n]/g, '_');
+
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(opened.filename)}`
+      );
+      if (typeof opened.sizeBytes === 'number' && opened.sizeBytes >= 0) {
+        res.setHeader('Content-Length', String(opened.sizeBytes));
+      }
+
+      opened.stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Erro durante a leitura do arquivo.' });
+        } else {
+          res.end();
+        }
+      });
+
+      opened.stream.pipe(res);
+    } catch (error) {
+      if (error instanceof FileTransferError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      const message = error instanceof Error ? error.message : 'Erro ao baixar arquivo.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.delete('/api/files', requireAuth, async (req, res) => {
+    try {
+      const target = parseTargetKind(req.query.target);
+      const containerName =
+        typeof req.query.container === 'string' && req.query.container.trim()
+          ? req.query.container.trim()
+          : null;
+      const targetPath = typeof req.query.path === 'string' ? req.query.path : '';
+
+      await fileService.deletePath(target, containerName, targetPath);
+      res.json({ deleted: true });
+    } catch (error) {
+      if (error instanceof FileTransferError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      const message = error instanceof Error ? error.message : 'Erro ao remover item.';
+      res.status(500).json({ error: message });
+    }
   });
 
   if (process.env.NODE_ENV !== 'production') {
@@ -432,8 +600,19 @@ async function startServer() {
   });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Gerenciador de LXC em execução na porta ${PORT}`);
+    mdnsService.start(PORT);
+    const mdns = mdnsService.getStatus();
+    console.log(`Gerenciador de LXC em execução na porta ${PORT} (mDNS: ${mdns.url})`);
   });
+
+  const handleShutdown = () => {
+    mdnsService.stop();
+    httpServer.close(() => {
+      process.exit(0);
+    });
+  };
+  process.once('SIGTERM', handleShutdown);
+  process.once('SIGINT', handleShutdown);
 }
 
 startServer();

@@ -5,6 +5,8 @@ import {
   Check,
   Copy,
   Eraser,
+  FolderUp,
+  Globe,
   Maximize2,
   Minimize2,
   Radio,
@@ -23,6 +25,7 @@ interface ServerMonitorViewProps {
   pollIntervalMs: number;
   onChangePollInterval: (ms: number) => void;
   onRefresh: () => void;
+  onOpenHostFiles: () => void;
 }
 
 interface TelemetryPoint {
@@ -190,6 +193,7 @@ export function ServerMonitorView({
   pollIntervalMs,
   onChangePollInterval,
   onRefresh,
+  onOpenHostFiles,
 }: ServerMonitorViewProps) {
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [termStatus, setTermStatus] = useState<HostTermStatus>('connecting');
@@ -198,6 +202,7 @@ export function ServerMonitorView({
   const [sessionNonce, setSessionNonce] = useState(0);
   const [isExpandedTerm, setIsExpandedTerm] = useState(false);
   const [copiedSsh, setCopiedSsh] = useState(false);
+  const [copiedMdns, setCopiedMdns] = useState(false);
 
   const terminalContainerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<XTerm | null>(null);
@@ -429,6 +434,18 @@ export function ServerMonitorView({
     }
   };
 
+  const mdnsUrl = metrics?.mdns?.url || 'http://gerenciado-lxc.local';
+
+  const handleCopyMdns = async () => {
+    try {
+      await navigator.clipboard.writeText(mdnsUrl);
+      setCopiedMdns(true);
+      setTimeout(() => setCopiedMdns(false), 1800);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
   const rootDisk = metrics?.disks[0] ?? null;
 
   return (
@@ -460,6 +477,15 @@ export function ServerMonitorView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
+          <button
+            type="button"
+            onClick={onOpenHostFiles}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap"
+          >
+            <FolderUp className="w-3.5 h-3.5" />
+            <span>Enviar arquivos ao host</span>
+          </button>
+
           <div
             role="group"
             aria-label="Intervalo de atualização"
@@ -486,6 +512,53 @@ export function ServerMonitorView({
             ))}
           </div>
         </div>
+      </div>
+
+      {/* mDNS Access Strip */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-start sm:items-center gap-3 min-w-0">
+          <Globe className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0 mt-0.5 sm:mt-0" />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+              <span className="font-medium text-slate-700 dark:text-slate-200">
+                Endereço mDNS na rede local:
+              </span>
+              <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
+                {mdnsUrl}
+              </span>
+              <span aria-hidden="true" className="text-slate-400">
+                ·
+              </span>
+              <span
+                className={
+                  metrics?.mdns?.active
+                    ? 'font-medium text-emerald-700 dark:text-emerald-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }
+              >
+                {metrics?.mdns?.active
+                  ? metrics.mdns.mode === 'avahi'
+                    ? 'Ativo via Avahi'
+                    : 'Ativo via mDNS nativo'
+                  : 'Em espera (ativo no Debian 13)'}
+              </span>
+            </div>
+            {metrics?.mdns?.detail && (
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                {metrics.mdns.detail}
+              </p>
+            )}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void handleCopyMdns()}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors self-start sm:self-auto whitespace-nowrap shrink-0"
+        >
+          {copiedMdns ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+          <span>{copiedMdns ? 'Endereço copiado' : 'Copiar endereço'}</span>
+        </button>
       </div>
 
       {errorMessage && (

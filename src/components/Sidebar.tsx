@@ -1,6 +1,7 @@
 import {
   Boxes,
   Download,
+  FolderUp,
   KeyRound,
   LogOut,
   Moon,
@@ -11,7 +12,7 @@ import {
 import { useEffect, useState } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
 
-export type NavSection = 'containers' | 'server';
+export type NavSection = 'containers' | 'server' | 'files';
 
 interface DebStatus {
   available: boolean;
@@ -82,6 +83,7 @@ export function Sidebar({
   }> = [
     { id: 'containers', label: 'Contêineres', icon: Boxes },
     { id: 'server', label: 'Servidor', icon: Server },
+    { id: 'files', label: 'Arquivos', icon: FolderUp },
   ];
 
   const sidebarContent = (

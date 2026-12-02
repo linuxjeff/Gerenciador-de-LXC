@@ -3,6 +3,9 @@ import type {
   AuthStatusResponse,
   ContainersListResponse,
   CreateContainerPayload,
+  FileListResponse,
+  FileTargetKind,
+  FileUploadResult,
   HostMetricsResponse,
   LxcContainer,
   LxcContainerConfig,
@@ -221,5 +224,140 @@ export const lxcClient = {
       `/api/containers/${encodeURIComponent(name)}`,
       { method: 'DELETE' }
     );
+  },
+
+  listFiles(
+    target: FileTargetKind,
+    containerName: string | null,
+    dirPath: string
+  ): Promise<FileListResponse> {
+    const params = new URLSearchParams({
+      target,
+      path: dirPath,
+    });
+    if (target === 'container' && containerName) {
+      params.set('container', containerName);
+    }
+    return requestJson<FileListResponse>(`/api/files/list?${params.toString()}`);
+  },
+
+  uploadFile(
+    target: FileTargetKind,
+    containerName: string | null,
+    dirPath: string,
+    file: File,
+    onProgress?: (percent: number) => void
+  ): Promise<FileUploadResult> {
+    const params = new URLSearchParams({
+      target,
+      path: dirPath,
+      filename: file.name,
+    });
+    if (target === 'container' && containerName) {
+      params.set('container', containerName);
+    }
+    const url = `/api/files/upload?${params.toString()}`;
+
+    return new Promise<FileUploadResult>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url, true);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      if (memoryAccessToken) {
+        xhr.setRequestHeader('Authorization', `Bearer ${memoryAccessToken}`);
+      }
+
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable && event.total > 0) {
+          onProgress?.(Math.min(100, Math.round((event.loaded / event.total) * 100)));
+        }
+      };
+
+      xhr.onload = () => {
+        if (xhr.status === 401) {
+          memoryAccessToken = null;
+          unauthorizedHandler?.();
+          reject(new Error('Sessão expirada. Faça login novamente.'));
+          return;
+        }
+        try {
+          const parsed = JSON.parse(xhr.responseText) as FileUploadResult & { error?: string };
+          if (xhr.status >= 200 && xhr.status < 300) {
+            onProgress?.(100);
+            resolve(parsed);
+          } else {
+            reject(new Error(parsed.error ?? `Erro HTTP ${xhr.status}`));
+          }
+        } catch {
+          reject(new Error(`Erro HTTP ${xhr.status} ao enviar "${file.name}".`));
+        }
+      };
+
+      xhr.onerror = () => {
+        reject(new Error(`Falha de rede ao enviar "${file.name}".`));
+      };
+
+      xhr.send(file);
+    });
+  },
+
+  createDirectory(
+    target: FileTargetKind,
+    containerName: string | null,
+    parentPath: string,
+    name: string
+  ): Promise<{ path: string }> {
+    return requestJson<{ path: string }>('/api/files/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({
+        target,
+        container: target === 'container' ? containerName : null,
+        path: parentPath,
+        name,
+      }),
+    });
+  },
+
+  async downloadFileBlob(
+    target: FileTargetKind,
+    containerName: string | null,
+    filePath: string
+  ): Promise<Blob> {
+    const params = new URLSearchParams({
+      target,
+      path: filePath,
+    });
+    if (target === 'container' && containerName) {
+      params.set('container', containerName);
+    }
+    const response = await fetch(`/api/files/download?${params.toString()}`, {
+      headers: buildAuthHeaders(),
+    });
+    if (response.status === 401) {
+      memoryAccessToken = null;
+      unauthorizedHandler?.();
+      throw new Error('Sessão expirada.');
+    }
+    if (!response.ok) {
+      const errData = (await response.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errData.error ?? `Erro HTTP ${response.status}`);
+    }
+    return response.blob();
+  },
+
+  async deleteFilePath(
+    target: FileTargetKind,
+    containerName: string | null,
+    targetPath: string
+  ): Promise<void> {
+    const params = new URLSearchParams({
+      target,
+      path: targetPath,
+    });
+    if (target === 'container' && containerName) {
+      params.set('container', containerName);
+    }
+    await requestJson<{ deleted: boolean }>(`/api/files?${params.toString()}`, {
+      method: 'DELETE',
+    });
   },
 };
