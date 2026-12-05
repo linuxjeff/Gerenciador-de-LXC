@@ -1,4 +1,5 @@
 import {
+  BookOpen,
   Boxes,
   Download,
   FolderUp,
@@ -6,13 +7,16 @@ import {
   LogOut,
   Moon,
   Server,
+  Shield,
   Sun,
+  Users,
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
+import type { UserPermissions } from '../types/lxc.ts';
 
-export type NavSection = 'containers' | 'server' | 'files';
+export type NavSection = 'containers' | 'firewall' | 'server' | 'files' | 'users' | 'manual';
 
 interface DebStatus {
   available: boolean;
@@ -24,6 +28,7 @@ interface SidebarProps {
   activeSection: NavSection;
   onSelectSection: (section: NavSection) => void;
   username: string;
+  permissions: UserPermissions;
   onOpenChangePassword: () => void;
   onLogout: () => void;
   isDark: boolean;
@@ -36,6 +41,7 @@ export function Sidebar({
   activeSection,
   onSelectSection,
   username,
+  permissions,
   onOpenChangePassword,
   onLogout,
   isDark,
@@ -80,11 +86,17 @@ export function Sidebar({
     id: NavSection;
     label: string;
     icon: typeof Boxes;
+    visible: boolean;
   }> = [
-    { id: 'containers', label: 'Contêineres', icon: Boxes },
-    { id: 'server', label: 'Servidor', icon: Server },
-    { id: 'files', label: 'Arquivos', icon: FolderUp },
+    { id: 'containers', label: 'Contêineres', icon: Boxes, visible: permissions.containersView },
+    { id: 'firewall', label: 'Firewall', icon: Shield, visible: permissions.firewallView },
+    { id: 'server', label: 'Servidor', icon: Server, visible: permissions.hostView },
+    { id: 'files', label: 'Arquivos', icon: FolderUp, visible: permissions.filesRead },
+    { id: 'users', label: 'Usuários', icon: Users, visible: permissions.usersManage },
+    { id: 'manual', label: 'Manual', icon: BookOpen, visible: true },
   ];
+
+  const visibleNavItems = navItems.filter((item) => item.visible);
 
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800">
@@ -104,7 +116,7 @@ export function Sidebar({
         </div>
 
         <nav aria-label="Navegação principal" className="p-3 space-y-1">
-          {navItems.map((item) => {
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeSection === item.id;
             return (

@@ -4,8 +4,8 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 
 const PKG_NAME = 'gerenciador-lxc';
-const rawVersion = (process.env.PKG_VERSION || '1.0.0').trim().replace(/^v/i, '');
-const PKG_VERSION = /^[0-9][0-9A-Za-z.+~-]*$/.test(rawVersion) ? rawVersion : '1.0.0';
+const rawVersion = (process.env.PKG_VERSION || '1.2.0').trim().replace(/^v/i, '');
+const PKG_VERSION = /^[0-9][0-9A-Za-z.+~-]*$/.test(rawVersion) ? rawVersion : '1.2.0';
 const PKG_ARCH = 'all';
 const DEB_FILENAME = `${PKG_NAME}_${PKG_VERSION}_${PKG_ARCH}.deb`;
 
@@ -116,7 +116,10 @@ NODE_ENV=production
 LXC_PANEL_PORT=80
 LXC_MDNS_HOSTNAME=gerenciado-lxc.local
 LXC_AUTH_FILE=/etc/gerenciador-lxc/auth.json
-# Opcional: defina usuário e senha fixos por variável de ambiente (se LXC_ADMIN_PASSWORD ficar comentado, o painel solicita cadastro no primeiro acesso web)
+LXC_FIREWALL_FILE=/etc/gerenciador-lxc/firewall.json
+# Opcional: defina uma chave fixa (>= 16 caracteres) para manter sessões web ativas após reiniciar ou atualizar o pacote
+# LXC_SESSION_SECRET=
+# Opcional: defina usuário e senha fixos por variável de ambiente (além das contas cadastradas em /etc/gerenciador-lxc/auth.json)
 # LXC_ADMIN_USER=admin
 # LXC_ADMIN_PASSWORD=
 `,
@@ -188,18 +191,25 @@ set -e
 if [ "$1" = "configure" ]; then
   mkdir -p /etc/gerenciador-lxc
   chmod 700 /etc/gerenciador-lxc
+  if [ -f /etc/gerenciador-lxc/auth.json ]; then
+    chmod 600 /etc/gerenciador-lxc/auth.json || true
+  fi
+  if [ -f /etc/gerenciador-lxc/firewall.json ]; then
+    chmod 600 /etc/gerenciador-lxc/firewall.json || true
+  fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
     systemctl enable avahi-daemon.service >/dev/null 2>&1 || true
-    systemctl restart avahi-daemon.service >/dev/null 2>&1 || systemctl start avahi-daemon.service >/dev/null 2>&1 || true
+    systemctl reload-or-restart avahi-daemon.service >/dev/null 2>&1 || systemctl start avahi-daemon.service >/dev/null 2>&1 || true
     systemctl enable lxc.service >/dev/null 2>&1 || true
     systemctl enable gerenciador-lxc.service >/dev/null 2>&1 || true
     systemctl restart gerenciador-lxc.service >/dev/null 2>&1 || systemctl start gerenciador-lxc.service >/dev/null 2>&1 || true
   fi
   echo ""
-  echo "Gerenciador de LXC instalado e em execucao na porta 80:"
+  echo "Gerenciador de LXC v${PKG_VERSION} instalado e em execucao na porta 80:"
   echo "  -> http://gerenciado-lxc.local/ (mDNS)"
   echo "  -> http://<IP-DO-HOST>/"
+  echo "Contas e regras de firewall preservadas em /etc/gerenciador-lxc/."
   echo "Para alterar porta, mDNS ou credenciais fixas, edite /etc/default/gerenciador-lxc e reinicie o servico."
 fi
 

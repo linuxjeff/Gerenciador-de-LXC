@@ -24,8 +24,11 @@ import type {
 
 interface FileTransferViewProps {
   containers: LxcContainer[];
+  allowedContainers: string[] | null;
   target: FileTargetKind;
   selectedContainer: string | null;
+  canWrite: boolean;
+  canPowerContainers: boolean;
   onChangeDestination: (target: FileTargetKind, containerName: string | null) => void;
   onStartContainer: (name: string) => void;
 }
@@ -73,11 +76,15 @@ function getParentPath(current: string): string {
 
 export function FileTransferView({
   containers,
+  allowedContainers,
   target,
   selectedContainer,
+  canWrite,
+  canPowerContainers,
   onChangeDestination,
   onStartContainer,
 }: FileTransferViewProps) {
+  const isContainerScoped = allowedContainers !== null;
   const [currentPath, setCurrentPath] = useState('/root');
   const [pathInput, setPathInput] = useState('/root');
   const [entries, setEntries] = useState<FileEntry[]>([]);
@@ -93,6 +100,14 @@ export function FileTransferView({
   const [busyItemPath, setBusyItemPath] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!isContainerScoped) return;
+    const allowedName = allowedContainers?.[0] ?? containers[0]?.name ?? null;
+    if (target !== 'container' || (allowedName && selectedContainer !== allowedName)) {
+      onChangeDestination('container', allowedName);
+    }
+  }, [isContainerScoped, allowedContainers, containers, target, selectedContainer, onChangeDestination]);
 
   const activeContainer = useMemo(
     () =>
@@ -270,37 +285,39 @@ export function FileTransferView({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => setIsCreatingFolder((prev) => !prev)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap"
-          >
-            <FolderPlus className="w-3.5 h-3.5" />
-            <span>Nova pasta</span>
-          </button>
+        {canWrite && (
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsCreatingFolder((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <FolderPlus className="w-3.5 h-3.5" />
+              <span>Nova pasta</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors whitespace-nowrap"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>Enviar arquivos</span>
-          </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files) {
-                void handleUploadFiles(e.target.files);
-                e.target.value = '';
-              }
-            }}
-          />
-        </div>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Enviar arquivos</span>
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files) {
+                  void handleUploadFiles(e.target.files);
+                  e.target.value = '';
+                }
+              }}
+            />
+          </div>
+        )}
       </div>
 
       {/* Destination Selector Bar */}
@@ -311,18 +328,20 @@ export function FileTransferView({
             aria-label="Tipo de destino"
             className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg self-start shrink-0"
           >
-            <button
-              type="button"
-              onClick={() => onChangeDestination('host', null)}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                target === 'host'
-                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
-            >
-              <Server className="w-3.5 h-3.5" />
-              <span>Servidor Host</span>
-            </button>
+            {!isContainerScoped && (
+              <button
+                type="button"
+                onClick={() => onChangeDestination('host', null)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  target === 'host'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                <Server className="w-3.5 h-3.5" />
+                <span>Servidor Host</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -432,7 +451,7 @@ export function FileTransferView({
       </div>
 
       {/* Inline Create Folder Bar */}
-      {isCreatingFolder && (
+      {canWrite && isCreatingFolder && (
         <form
           onSubmit={(e) => void handleCreateFolder(e)}
           className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4"
@@ -467,42 +486,44 @@ export function FileTransferView({
       )}
 
       {/* Drag-and-Drop Upload Zone */}
-      <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          setIsDragging(true);
-        }}
-        onDragLeave={() => setIsDragging(false)}
-        onDrop={handleDrop}
-        onClick={() => fileInputRef.current?.click()}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
+      {canWrite && (
+        <div
+          onDragOver={(e) => {
             e.preventDefault();
-            fileInputRef.current?.click();
-          }
-        }}
-        className={`cursor-pointer rounded-xl border border-dashed px-6 py-7 text-center transition-colors ${
-          isDragging
-            ? 'border-sky-500 bg-sky-50/70 dark:bg-sky-950/30'
-            : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-slate-400 dark:hover:border-slate-600'
-        }`}
-      >
-        <Upload className="w-5 h-5 mx-auto text-slate-500 dark:text-slate-400" />
-        <p className="mt-2 text-sm font-medium text-slate-900 dark:text-slate-100">
-          Arraste arquivos aqui ou clique para selecionar
-        </p>
-        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-          Destino atual:{' '}
-          <span className="font-mono text-slate-700 dark:text-slate-200">
-            {target === 'host' ? 'Servidor Host' : `Contêiner ${selectedContainer ?? '-'}`}:
-            {currentPath}
-          </span>
-          <span aria-hidden="true"> · </span>
-          <span>Limite de {formatBytes(maxUploadBytes)} por arquivo</span>
-        </p>
-      </div>
+            setIsDragging(true);
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={handleDrop}
+          onClick={() => fileInputRef.current?.click()}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              fileInputRef.current?.click();
+            }
+          }}
+          className={`cursor-pointer rounded-xl border border-dashed px-6 py-7 text-center transition-colors ${
+            isDragging
+              ? 'border-sky-500 bg-sky-50/70 dark:bg-sky-950/30'
+              : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-slate-400 dark:hover:border-slate-600'
+          }`}
+        >
+          <Upload className="w-5 h-5 mx-auto text-slate-500 dark:text-slate-400" />
+          <p className="mt-2 text-sm font-medium text-slate-900 dark:text-slate-100">
+            Arraste arquivos aqui ou clique para selecionar
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Destino atual:{' '}
+            <span className="font-mono text-slate-700 dark:text-slate-200">
+              {target === 'host' ? 'Servidor Host' : `Contêiner ${selectedContainer ?? '-'}`}:
+              {currentPath}
+            </span>
+            <span aria-hidden="true"> · </span>
+            <span>Limite de {formatBytes(maxUploadBytes)} por arquivo</span>
+          </p>
+        </div>
+      )}
 
       {/* Upload Queue / Progress */}
       {uploads.length > 0 && (
@@ -570,7 +591,7 @@ export function FileTransferView({
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900 rounded-lg">
           <span>{errorMessage}</span>
           <div className="flex items-center gap-2">
-            {isContainerStoppedError && activeContainer && (
+            {isContainerStoppedError && activeContainer && canPowerContainers && (
               <button
                 type="button"
                 onClick={() => onStartContainer(activeContainer.name)}
@@ -676,16 +697,18 @@ export function FileTransferView({
                               <Download className="w-3.5 h-3.5" />
                             </button>
                           )}
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleDelete(entry)}
-                            title={`Remover ${entry.name}`}
-                            aria-label={`Remover ${entry.name}`}
-                            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-rose-700 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 rounded-md disabled:opacity-45"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {canWrite && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleDelete(entry)}
+                              title={`Remover ${entry.name}`}
+                              aria-label={`Remover ${entry.name}`}
+                              className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-rose-700 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 rounded-md disabled:opacity-45"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

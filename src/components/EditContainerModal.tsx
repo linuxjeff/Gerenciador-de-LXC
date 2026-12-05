@@ -21,6 +21,7 @@ interface EditContainerModalProps {
   isOpen: boolean;
   containerName: string | null;
   initialConfig: LxcContainerConfig | null;
+  allowRename?: boolean;
   isLoading: boolean;
   isSubmitting: boolean;
   errorMessage: string | null;
@@ -83,6 +84,7 @@ export function EditContainerModal({
   isOpen,
   containerName,
   initialConfig,
+  allowRename = true,
   isLoading,
   isSubmitting,
   errorMessage,
@@ -473,10 +475,16 @@ export function EditContainerModal({
                           id="edit-name"
                           type="text"
                           required
+                          disabled={!allowRename}
                           value={name}
                           onChange={(e) => setName(e.target.value)}
-                          className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                          className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-60"
                         />
+                        {!allowRename && (
+                          <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                            Contas vinculadas a 1 contêiner não podem renomear o diretório LXC.
+                          </p>
+                        )}
                       </div>
 
                       <div>

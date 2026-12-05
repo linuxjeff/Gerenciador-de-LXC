@@ -2,6 +2,8 @@ import { Eye, EyeOff, Lock, Moon, Sun } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
 import type { AuthSessionResponse } from '../types/lxc.ts';
+import { evaluateStrongPassword } from '../utils/passwordPolicy.ts';
+import { PasswordStrengthIndicator } from './PasswordStrengthIndicator.tsx';
 
 interface AuthScreenProps {
   needsSetup: boolean;
@@ -36,8 +38,9 @@ export function AuthScreen({
     }
 
     if (needsSetup) {
-      if (password.length < 6) {
-        setErrorMessage('A senha deve ter pelo menos 6 caracteres.');
+      const check = evaluateStrongPassword(password);
+      if (!check.valid) {
+        setErrorMessage(check.errorMessage ?? 'A senha deve ser forte (mínimo de 8 caracteres).');
         return;
       }
       if (password !== confirmPassword) {
@@ -141,7 +144,9 @@ export function AuthScreen({
                   autoComplete={needsSetup ? 'new-password' : 'current-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={needsSetup ? 'Mínimo de 6 caracteres' : 'Digite sua senha'}
+                  placeholder={
+                    needsSetup ? 'Mínimo 8 caracteres (A-z, 0-9 e símbolo)' : 'Digite sua senha'
+                  }
                   disabled={isSubmitting}
                   className="w-full pl-3 pr-10 py-2 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
                 />
@@ -154,6 +159,7 @@ export function AuthScreen({
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
+              {needsSetup && <PasswordStrengthIndicator password={password} />}
             </div>
 
             {needsSetup && (

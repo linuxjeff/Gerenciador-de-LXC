@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
-import { AuthError, authService } from './src/server/authService.ts';
+import { AuthError, authService, canAccessContainer } from './src/server/authService.ts';
 import { FileTransferError, fileService } from './src/server/fileService.ts';
+import { FirewallValidationError, firewallService } from './src/server/firewallService.ts';
 import { hostService } from './src/server/hostService.ts';
 import { logService } from './src/server/logService.ts';
 import { LxcValidationError, lxcService } from './src/server/lxcService.ts';
@@ -13,11 +14,11 @@ import {
   attachHostTerminalSession,
   attachTerminalSession,
 } from './src/server/terminalService.ts';
-import type { AuthUser, FileTargetKind } from './src/types/lxc.ts';
+import type { AuthUser, FileTargetKind, PermissionKey } from './src/types/lxc.ts';
 
 const PORT = Number(process.env.LXC_PANEL_PORT) || 3000;
 const RELEASE_DIR = path.resolve(process.cwd(), 'release');
-const DEFAULT_DEB_FILENAME = 'gerenciador-lxc_1.0.0_all.deb';
+const DEFAULT_DEB_FILENAME = 'gerenciador-lxc_1.2.0_all.deb';
 
 function resolveLatestDebFile(): { filename: string; filePath: string; sizeBytes: number } | null {
   try {
@@ -61,7 +62,7 @@ function getClientIpKey(req: express.Request): string {
   return req.socket.remoteAddress || 'local';
 }
 
-function requireAuth(
+function requireSession(
   req: AuthenticatedRequest,
   res: express.Response,
   next: express.NextFunction
@@ -74,6 +75,96 @@ function requireAuth(
   }
   req.authUser = user;
   next();
+}
+
+function requireAuth(
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const token = extractBearerToken(req);
+  const user = authService.verifyBearerToken(token);
+  if (!user) {
+    res.status(401).json({ error: 'Sessão expirada ou não autenticada. Faça login novamente.' });
+    return;
+  }
+  if (user.passwordChangeRequired) {
+    res.status(403).json({
+      error: 'Troca de senha obrigatória antes de acessar o painel.',
+      code: 'PASSWORD_CHANGE_REQUIRED',
+    });
+    return;
+  }
+  req.authUser = user;
+  next();
+}
+
+function requireAnyPermission(...permissions: PermissionKey[]) {
+  return (req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void => {
+    const user = req.authUser;
+    if (!user) {
+      res.status(401).json({ error: 'Sessão expirada ou não autenticada.' });
+      return;
+    }
+    const allowed = permissions.some((perm) => Boolean(user.permissions[perm]));
+    if (!allowed) {
+      res.status(403).json({
+        error: 'Sua conta não possui permissão para executar esta ação.',
+      });
+      return;
+    }
+    next();
+  };
+}
+
+function requirePermission(permission: PermissionKey) {
+  return requireAnyPermission(permission);
+}
+
+function requireContainerAccess(getContainerName: (req: AuthenticatedRequest) => string | null) {
+  return (req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void => {
+    const user = req.authUser;
+    if (!user) {
+      res.status(401).json({ error: 'Sessão expirada ou não autenticada.' });
+      return;
+    }
+    const containerName = getContainerName(req);
+    if (!containerName || !canAccessContainer(user, containerName)) {
+      res.status(403).json({
+        error: 'Sua conta não tem acesso a este contêiner.',
+      });
+      return;
+    }
+    next();
+  };
+}
+
+function enforceFileScope(
+  req: AuthenticatedRequest,
+  res: express.Response,
+  target: FileTargetKind,
+  containerName: string | null
+): boolean {
+  const user = req.authUser;
+  if (!user) {
+    res.status(401).json({ error: 'Sessão expirada ou não autenticada.' });
+    return false;
+  }
+  if (user.allowedContainers !== null) {
+    if (target === 'host') {
+      res.status(403).json({
+        error: 'Contas restritas a um contêiner específico não podem acessar arquivos do servidor host.',
+      });
+      return false;
+    }
+    if (!containerName || !canAccessContainer(user, containerName)) {
+      res.status(403).json({
+        error: 'Sua conta só tem permissão para arquivos do contêiner autorizado.',
+      });
+      return false;
+    }
+  }
+  return true;
 }
 
 async function startServer() {
@@ -125,10 +216,10 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/auth/change-password', requireSession, (req: AuthenticatedRequest, res) => {
     try {
       const session = authService.changePassword(
-        req.authUser!.username,
+        req.authUser!,
         req.body?.currentPassword,
         req.body?.newPassword
       );
@@ -142,12 +233,104 @@ async function startServer() {
     }
   });
 
-  app.post('/api/auth/ws-ticket', requireAuth, (req: AuthenticatedRequest, res) => {
-    const ticket = authService.issueWsTicket(req.authUser!.username);
-    res.json({ ticket });
-  });
+  app.post(
+    '/api/auth/ws-ticket',
+    requireAuth,
+    requireAnyPermission('containersTerminal', 'hostTerminal'),
+    (req: AuthenticatedRequest, res) => {
+      const ticket = authService.issueWsTicket(req.authUser!.username);
+      res.json({ ticket });
+    }
+  );
 
-  app.get('/api/host/metrics', requireAuth, async (_req, res) => {
+  // User Management & Customizable Permissions (RBAC)
+  app.get(
+    '/api/users',
+    requireAuth,
+    requirePermission('usersManage'),
+    (_req, res) => {
+      res.json({ users: authService.listUsers() });
+    }
+  );
+
+  app.post(
+    '/api/users',
+    requireAuth,
+    requirePermission('usersManage'),
+    (req, res) => {
+      try {
+        const user = authService.createUser(req.body ?? {});
+        res.status(201).json({ user });
+      } catch (error) {
+        if (error instanceof AuthError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({ error: 'Erro ao criar usuário.' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/users/:id',
+    requireAuth,
+    requirePermission('usersManage'),
+    (req, res) => {
+      try {
+        const user = authService.updateUser(req.params.id, req.body ?? {});
+        res.json({ user });
+      } catch (error) {
+        if (error instanceof AuthError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({ error: 'Erro ao atualizar usuário.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/users/:id/reset-password',
+    requireAuth,
+    requirePermission('usersManage'),
+    (req, res) => {
+      try {
+        const requireChangeOnNextLogin = req.body?.requireChangeOnNextLogin !== false;
+        const user = authService.resetUserPassword(
+          req.params.id,
+          req.body?.newPassword,
+          requireChangeOnNextLogin
+        );
+        res.json({ user });
+      } catch (error) {
+        if (error instanceof AuthError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({ error: 'Erro ao redefinir senha do usuário.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/users/:id',
+    requireAuth,
+    requirePermission('usersManage'),
+    (req: AuthenticatedRequest, res) => {
+      try {
+        authService.deleteUser(req.params.id, req.authUser!.id);
+        res.json({ deleted: true });
+      } catch (error) {
+        if (error instanceof AuthError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({ error: 'Erro ao remover usuário.' });
+      }
+    }
+  );
+
+  app.get('/api/host/metrics', requireAuth, requirePermission('hostView'), async (_req, res) => {
     try {
       const metrics = await hostService.getHostMetrics(PORT);
       res.json(metrics);
@@ -158,73 +341,113 @@ async function startServer() {
     }
   });
 
-  app.get('/api/containers', requireAuth, async (_req, res) => {
-    try {
-      const data = await lxcService.listContainers();
-      res.json(data);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Erro ao listar contêineres.';
-      res.status(500).json({ error: message });
+  app.get(
+    '/api/containers',
+    requireAuth,
+    requireAnyPermission('containersView', 'filesRead', 'firewallView'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const data = await lxcService.listContainers();
+        const visibleContainers = data.containers.filter((c) =>
+          canAccessContainer(req.authUser!, c.name)
+        );
+        res.json({
+          ...data,
+          containers: visibleContainers,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Erro ao listar contêineres.';
+        res.status(500).json({ error: message });
+      }
     }
-  });
+  );
 
-  app.post('/api/containers', requireAuth, async (req, res) => {
-    try {
-      const created = await lxcService.createContainer(req.body ?? {});
-      res.status(201).json({ container: created });
-    } catch (error) {
-      if (error instanceof LxcValidationError) {
-        res.status(error.statusCode).json({ error: error.message });
+  app.post(
+    '/api/containers',
+    requireAuth,
+    requirePermission('containersCreate'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a um contêiner específico não podem criar novos contêineres.',
+        });
         return;
       }
-      const message = error instanceof Error ? error.message : 'Erro ao criar contêiner.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.post('/api/containers/:name/start', requireAuth, async (req, res) => {
-    try {
-      const updated = await lxcService.startContainer(req.params.name);
-      res.json({ container: updated });
-    } catch (error) {
-      if (error instanceof LxcValidationError) {
-        res.status(error.statusCode).json({ error: error.message });
-        return;
+      try {
+        const created = await lxcService.createContainer(req.body ?? {});
+        res.status(201).json({ container: created });
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao criar contêiner.';
+        res.status(500).json({ error: message });
       }
-      const message = error instanceof Error ? error.message : 'Erro ao iniciar contêiner.';
-      res.status(500).json({ error: message });
     }
-  });
+  );
 
-  app.post('/api/containers/:name/stop', requireAuth, async (req, res) => {
-    try {
-      const updated = await lxcService.stopContainer(req.params.name);
-      res.json({ container: updated });
-    } catch (error) {
-      if (error instanceof LxcValidationError) {
-        res.status(error.statusCode).json({ error: error.message });
-        return;
+  app.post(
+    '/api/containers/:name/start',
+    requireAuth,
+    requirePermission('containersPower'),
+    requireContainerAccess((req) => req.params.name),
+    async (req, res) => {
+      try {
+        const updated = await lxcService.startContainer(req.params.name);
+        res.json({ container: updated });
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao iniciar contêiner.';
+        res.status(500).json({ error: message });
       }
-      const message = error instanceof Error ? error.message : 'Erro ao parar contêiner.';
-      res.status(500).json({ error: message });
     }
-  });
+  );
 
-  app.post('/api/containers/:name/restart', requireAuth, async (req, res) => {
-    try {
-      const updated = await lxcService.restartContainer(req.params.name);
-      res.json({ container: updated });
-    } catch (error) {
-      if (error instanceof LxcValidationError) {
-        res.status(error.statusCode).json({ error: error.message });
-        return;
+  app.post(
+    '/api/containers/:name/stop',
+    requireAuth,
+    requirePermission('containersPower'),
+    requireContainerAccess((req) => req.params.name),
+    async (req, res) => {
+      try {
+        const updated = await lxcService.stopContainer(req.params.name);
+        res.json({ container: updated });
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao parar contêiner.';
+        res.status(500).json({ error: message });
       }
-      const message = error instanceof Error ? error.message : 'Erro ao reiniciar contêiner.';
-      res.status(500).json({ error: message });
     }
-  });
+  );
 
-  app.get('/api/distros', requireAuth, async (_req, res) => {
+  app.post(
+    '/api/containers/:name/restart',
+    requireAuth,
+    requirePermission('containersPower'),
+    requireContainerAccess((req) => req.params.name),
+    async (req, res) => {
+      try {
+        const updated = await lxcService.restartContainer(req.params.name);
+        res.json({ container: updated });
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao reiniciar contêiner.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.get('/api/distros', requireAuth, requirePermission('containersView'), async (_req, res) => {
     try {
       const distros = await lxcService.listDistros();
       res.json({ distros });
@@ -234,7 +457,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/network-defaults', requireAuth, async (_req, res) => {
+  app.get('/api/network-defaults', requireAuth, requirePermission('containersView'), async (_req, res) => {
     try {
       const defaults = await lxcService.getNetworkDefaults();
       res.json(defaults);
@@ -244,102 +467,293 @@ async function startServer() {
     }
   });
 
-  app.get('/api/containers/:name/config', requireAuth, async (req, res) => {
-    try {
-      const config = await lxcService.getContainerConfig(req.params.name);
-      res.json({ config });
-    } catch (error) {
-      if (error instanceof LxcValidationError) {
-        res.status(error.statusCode).json({ error: error.message });
-        return;
-      }
-      const message =
-        error instanceof Error ? error.message : 'Erro ao ler configuração do contêiner.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.put('/api/containers/:name/config', requireAuth, async (req, res) => {
-    try {
-      const result = await lxcService.updateContainerConfig(req.params.name, req.body ?? {});
-      res.json(result);
-    } catch (error) {
-      if (error instanceof LxcValidationError) {
-        res.status(error.statusCode).json({ error: error.message });
-        return;
-      }
-      const message =
-        error instanceof Error ? error.message : 'Erro ao atualizar parâmetros do contêiner.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.post('/api/containers/:name/expand-disk', requireAuth, async (req, res) => {
-    try {
-      const newSizeGb = Number(req.body?.newSizeGb);
-      const updated = await lxcService.expandContainerDisk(req.params.name, newSizeGb);
-      res.json({ container: updated });
-    } catch (error) {
-      if (error instanceof LxcValidationError) {
-        res.status(error.statusCode).json({ error: error.message });
-        return;
-      }
-      const message = error instanceof Error ? error.message : 'Erro ao expandir disco.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.get('/api/containers/:name/logs/stream', requireAuth, async (req, res) => {
-    try {
-      const containerName = req.params.name;
-      const context = await lxcService.getStreamContext(containerName);
-
-      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
-      res.setHeader('Connection', 'keep-alive');
-      res.setHeader('X-Accel-Buffering', 'no');
-      res.flushHeaders();
-
-      const unsubscribe = logService.subscribeContainerLogs(
-        containerName,
-        context,
-        (entry) => {
-          res.write(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
+  app.get(
+    '/api/containers/:name/config',
+    requireAuth,
+    requireAnyPermission('containersConfig', 'containersView'),
+    requireContainerAccess((req) => req.params.name),
+    async (req, res) => {
+      try {
+        const config = await lxcService.getContainerConfig(req.params.name);
+        res.json({ config });
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
         }
-      );
+        const message =
+          error instanceof Error ? error.message : 'Erro ao ler configuração do contêiner.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
 
-      const keepAliveTimer = setInterval(() => {
-        res.write(': keepalive\n\n');
-      }, 25000);
-
-      req.on('close', () => {
-        clearInterval(keepAliveTimer);
-        unsubscribe();
-        res.end();
-      });
-    } catch (error) {
-      if (error instanceof LxcValidationError) {
-        res.status(error.statusCode).json({ error: error.message });
+  app.put(
+    '/api/containers/:name/config',
+    requireAuth,
+    requirePermission('containersConfig'),
+    requireContainerAccess((req) => req.params.name),
+    async (req: AuthenticatedRequest, res) => {
+      const requestedNewName =
+        typeof req.body?.name === 'string' ? req.body.name.trim() : req.params.name;
+      if (req.authUser!.allowedContainers !== null && requestedNewName && requestedNewName !== req.params.name) {
+        res.status(403).json({
+          error: 'Contas restritas a um contêiner específico não podem renomear o contêiner.',
+        });
         return;
       }
-      const message = error instanceof Error ? error.message : 'Erro ao abrir stream de logs.';
-      res.status(500).json({ error: message });
+      try {
+        const result = await lxcService.updateContainerConfig(req.params.name, req.body ?? {});
+        if (result.container.name !== req.params.name) {
+          authService.renameAllowedContainer(req.params.name, result.container.name);
+          await firewallService.renameContainer(req.params.name, result.container.name);
+        }
+        res.json(result);
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar parâmetros do contêiner.';
+        res.status(500).json({ error: message });
+      }
     }
-  });
+  );
 
-  app.delete('/api/containers/:name', requireAuth, async (req, res) => {
-    try {
-      await lxcService.deleteContainer(req.params.name);
-      res.json({ deleted: true });
-    } catch (error) {
-      if (error instanceof LxcValidationError) {
-        res.status(error.statusCode).json({ error: error.message });
+  app.post(
+    '/api/containers/:name/expand-disk',
+    requireAuth,
+    requirePermission('containersConfig'),
+    requireContainerAccess((req) => req.params.name),
+    async (req, res) => {
+      try {
+        const newSizeGb = Number(req.body?.newSizeGb);
+        const updated = await lxcService.expandContainerDisk(req.params.name, newSizeGb);
+        res.json({ container: updated });
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao expandir disco.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.get(
+    '/api/containers/:name/logs/stream',
+    requireAuth,
+    requirePermission('containersLogs'),
+    requireContainerAccess((req) => req.params.name),
+    async (req, res) => {
+      try {
+        const containerName = req.params.name;
+        const context = await lxcService.getStreamContext(containerName);
+
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders();
+
+        const unsubscribe = logService.subscribeContainerLogs(
+          containerName,
+          context,
+          (entry) => {
+            res.write(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
+          }
+        );
+
+        const keepAliveTimer = setInterval(() => {
+          res.write(': keepalive\n\n');
+        }, 25000);
+
+        req.on('close', () => {
+          clearInterval(keepAliveTimer);
+          unsubscribe();
+          res.end();
+        });
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao abrir stream de logs.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/containers/:name',
+    requireAuth,
+    requirePermission('containersDelete'),
+    requireContainerAccess((req) => req.params.name),
+    async (req, res) => {
+      try {
+        await lxcService.deleteContainer(req.params.name);
+        await firewallService.deleteContainerRules(req.params.name);
+        res.json({ deleted: true });
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao remover contêiner.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  // Container Firewall Management (iptables LXC_PANEL_FWD / LXC_PANEL_NAT)
+  app.get(
+    '/api/firewall',
+    requireAuth,
+    requirePermission('firewallView'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const state = await firewallService.getState(req.authUser!.allowedContainers);
+        res.json(state);
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao carregar regras de firewall.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/firewall/rules',
+    requireAuth,
+    requirePermission('firewallManage'),
+    async (req: AuthenticatedRequest, res) => {
+      const containerName =
+        typeof req.body?.containerName === 'string' ? req.body.containerName.trim() : '';
+      if (!containerName || !canAccessContainer(req.authUser!, containerName)) {
+        res.status(403).json({
+          error: 'Sua conta não tem permissão para gerenciar o firewall deste contêiner.',
+        });
         return;
       }
-      const message = error instanceof Error ? error.message : 'Erro ao remover contêiner.';
-      res.status(500).json({ error: message });
+      try {
+        const rule = await firewallService.createRule(req.body ?? {});
+        res.status(201).json({ rule });
+      } catch (error) {
+        if (error instanceof FirewallValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao criar regra de firewall.';
+        res.status(500).json({ error: message });
+      }
     }
-  });
+  );
+
+  app.put(
+    '/api/firewall/rules/:id',
+    requireAuth,
+    requirePermission('firewallManage'),
+    async (req: AuthenticatedRequest, res) => {
+      const existing = firewallService.findRuleById(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'Regra de firewall não encontrada.' });
+        return;
+      }
+      if (!canAccessContainer(req.authUser!, existing.containerName)) {
+        res.status(403).json({
+          error: 'Sua conta não tem permissão para alterar regras deste contêiner.',
+        });
+        return;
+      }
+      try {
+        const rule = await firewallService.updateRule(req.params.id, req.body ?? {});
+        res.json({ rule });
+      } catch (error) {
+        if (error instanceof FirewallValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar regra de firewall.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/firewall/rules/:id',
+    requireAuth,
+    requirePermission('firewallManage'),
+    async (req: AuthenticatedRequest, res) => {
+      const existing = firewallService.findRuleById(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'Regra de firewall não encontrada.' });
+        return;
+      }
+      if (!canAccessContainer(req.authUser!, existing.containerName)) {
+        res.status(403).json({
+          error: 'Sua conta não tem permissão para remover regras deste contêiner.',
+        });
+        return;
+      }
+      try {
+        await firewallService.deleteRule(req.params.id);
+        res.json({ deleted: true });
+      } catch (error) {
+        if (error instanceof FirewallValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao remover regra de firewall.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.put(
+    '/api/firewall/containers/:name/policy',
+    requireAuth,
+    requirePermission('firewallManage'),
+    requireContainerAccess((req) => req.params.name),
+    async (req, res) => {
+      try {
+        const policy = await firewallService.setContainerPolicy(
+          req.params.name,
+          req.body?.inboundPolicy,
+          req.body?.outboundPolicy
+        );
+        res.json({ policy });
+      } catch (error) {
+        if (error instanceof FirewallValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar política padrão de firewall.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/firewall/sync',
+    requireAuth,
+    requirePermission('firewallManage'),
+    async (_req, res) => {
+      try {
+        const result = await firewallService.syncAll();
+        res.json(result);
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao sincronizar regras com o iptables.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
 
   app.get('/api/package/deb/status', requireAuth, (_req, res) => {
     const latest = resolveLatestDebFile();
@@ -366,146 +780,176 @@ async function startServer() {
     return 'host';
   };
 
-  app.get('/api/files/list', requireAuth, async (req, res) => {
-    try {
-      const target = parseTargetKind(req.query.target);
-      const containerName =
-        typeof req.query.container === 'string' && req.query.container.trim()
-          ? req.query.container.trim()
-          : null;
-      const dirPath = typeof req.query.path === 'string' ? req.query.path : '/root';
-      const result = await fileService.listDirectory(target, containerName, dirPath);
-      res.json(result);
-    } catch (error) {
-      if (error instanceof FileTransferError) {
-        res.status(error.statusCode).json({ error: error.message });
-        return;
-      }
-      const message = error instanceof Error ? error.message : 'Erro ao listar arquivos.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.post('/api/files/upload', requireAuth, async (req, res) => {
-    try {
-      const target = parseTargetKind(req.query.target);
-      const containerName =
-        typeof req.query.container === 'string' && req.query.container.trim()
-          ? req.query.container.trim()
-          : null;
-      const dirPath = typeof req.query.path === 'string' ? req.query.path : '/root';
-      const filename = typeof req.query.filename === 'string' ? req.query.filename : '';
-
-      const result = await fileService.uploadFileStream(
-        target,
-        containerName,
-        dirPath,
-        filename,
-        req
-      );
-      res.status(201).json(result);
-    } catch (error) {
-      if (error instanceof FileTransferError) {
-        if (!res.headersSent) {
+  app.get(
+    '/api/files/list',
+    requireAuth,
+    requirePermission('filesRead'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const target = parseTargetKind(req.query.target);
+        const containerName =
+          typeof req.query.container === 'string' && req.query.container.trim()
+            ? req.query.container.trim()
+            : null;
+        if (!enforceFileScope(req, res, target, containerName)) return;
+        const dirPath = typeof req.query.path === 'string' ? req.query.path : '/root';
+        const result = await fileService.listDirectory(target, containerName, dirPath);
+        res.json(result);
+      } catch (error) {
+        if (error instanceof FileTransferError) {
           res.status(error.statusCode).json({ error: error.message });
+          return;
         }
-        return;
-      }
-      const message = error instanceof Error ? error.message : 'Erro ao enviar arquivo.';
-      if (!res.headersSent) {
+        const message = error instanceof Error ? error.message : 'Erro ao listar arquivos.';
         res.status(500).json({ error: message });
       }
     }
-  });
+  );
 
-  app.post('/api/files/mkdir', requireAuth, async (req, res) => {
-    try {
-      const target = parseTargetKind(req.body?.target);
-      const containerName =
-        typeof req.body?.container === 'string' && req.body.container.trim()
-          ? req.body.container.trim()
-          : null;
-      const parentPath = typeof req.body?.path === 'string' ? req.body.path : '/root';
-      const folderName = typeof req.body?.name === 'string' ? req.body.name : '';
+  app.post(
+    '/api/files/upload',
+    requireAuth,
+    requirePermission('filesWrite'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const target = parseTargetKind(req.query.target);
+        const containerName =
+          typeof req.query.container === 'string' && req.query.container.trim()
+            ? req.query.container.trim()
+            : null;
+        if (!enforceFileScope(req, res, target, containerName)) return;
+        const dirPath = typeof req.query.path === 'string' ? req.query.path : '/root';
+        const filename = typeof req.query.filename === 'string' ? req.query.filename : '';
 
-      const created = await fileService.createDirectory(
-        target,
-        containerName,
-        parentPath,
-        folderName
-      );
-      res.status(201).json(created);
-    } catch (error) {
-      if (error instanceof FileTransferError) {
-        res.status(error.statusCode).json({ error: error.message });
-        return;
-      }
-      const message = error instanceof Error ? error.message : 'Erro ao criar pasta.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.get('/api/files/download', requireAuth, async (req, res) => {
-    try {
-      const target = parseTargetKind(req.query.target);
-      const containerName =
-        typeof req.query.container === 'string' && req.query.container.trim()
-          ? req.query.container.trim()
-          : null;
-      const filePath = typeof req.query.path === 'string' ? req.query.path : '';
-
-      const opened = await fileService.openDownloadStream(target, containerName, filePath);
-      const safeAscii = opened.filename.replace(/["\\\r\n]/g, '_');
-
-      res.setHeader('Content-Type', 'application/octet-stream');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(opened.filename)}`
-      );
-      if (typeof opened.sizeBytes === 'number' && opened.sizeBytes >= 0) {
-        res.setHeader('Content-Length', String(opened.sizeBytes));
-      }
-
-      opened.stream.on('error', () => {
-        if (!res.headersSent) {
-          res.status(500).json({ error: 'Erro durante a leitura do arquivo.' });
-        } else {
-          res.end();
+        const result = await fileService.uploadFileStream(
+          target,
+          containerName,
+          dirPath,
+          filename,
+          req
+        );
+        res.status(201).json(result);
+      } catch (error) {
+        if (error instanceof FileTransferError) {
+          if (!res.headersSent) {
+            res.status(error.statusCode).json({ error: error.message });
+          }
+          return;
         }
-      });
-
-      opened.stream.pipe(res);
-    } catch (error) {
-      if (error instanceof FileTransferError) {
-        res.status(error.statusCode).json({ error: error.message });
-        return;
+        const message = error instanceof Error ? error.message : 'Erro ao enviar arquivo.';
+        if (!res.headersSent) {
+          res.status(500).json({ error: message });
+        }
       }
-      const message = error instanceof Error ? error.message : 'Erro ao baixar arquivo.';
-      res.status(500).json({ error: message });
     }
-  });
+  );
 
-  app.delete('/api/files', requireAuth, async (req, res) => {
-    try {
-      const target = parseTargetKind(req.query.target);
-      const containerName =
-        typeof req.query.container === 'string' && req.query.container.trim()
-          ? req.query.container.trim()
-          : null;
-      const targetPath = typeof req.query.path === 'string' ? req.query.path : '';
+  app.post(
+    '/api/files/mkdir',
+    requireAuth,
+    requirePermission('filesWrite'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const target = parseTargetKind(req.body?.target);
+        const containerName =
+          typeof req.body?.container === 'string' && req.body.container.trim()
+            ? req.body.container.trim()
+            : null;
+        if (!enforceFileScope(req, res, target, containerName)) return;
+        const parentPath = typeof req.body?.path === 'string' ? req.body.path : '/root';
+        const folderName = typeof req.body?.name === 'string' ? req.body.name : '';
 
-      await fileService.deletePath(target, containerName, targetPath);
-      res.json({ deleted: true });
-    } catch (error) {
-      if (error instanceof FileTransferError) {
-        res.status(error.statusCode).json({ error: error.message });
-        return;
+        const created = await fileService.createDirectory(
+          target,
+          containerName,
+          parentPath,
+          folderName
+        );
+        res.status(201).json(created);
+      } catch (error) {
+        if (error instanceof FileTransferError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao criar pasta.';
+        res.status(500).json({ error: message });
       }
-      const message = error instanceof Error ? error.message : 'Erro ao remover item.';
-      res.status(500).json({ error: message });
     }
-  });
+  );
+
+  app.get(
+    '/api/files/download',
+    requireAuth,
+    requirePermission('filesRead'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const target = parseTargetKind(req.query.target);
+        const containerName =
+          typeof req.query.container === 'string' && req.query.container.trim()
+            ? req.query.container.trim()
+            : null;
+        if (!enforceFileScope(req, res, target, containerName)) return;
+        const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+
+        const opened = await fileService.openDownloadStream(target, containerName, filePath);
+        const safeAscii = opened.filename.replace(/["\\\r\n]/g, '_');
+
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(opened.filename)}`
+        );
+        if (typeof opened.sizeBytes === 'number' && opened.sizeBytes >= 0) {
+          res.setHeader('Content-Length', String(opened.sizeBytes));
+        }
+
+        opened.stream.on('error', () => {
+          if (!res.headersSent) {
+            res.status(500).json({ error: 'Erro durante a leitura do arquivo.' });
+          } else {
+            res.end();
+          }
+        });
+
+        opened.stream.pipe(res);
+      } catch (error) {
+        if (error instanceof FileTransferError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao baixar arquivo.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/files',
+    requireAuth,
+    requirePermission('filesWrite'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const target = parseTargetKind(req.query.target);
+        const containerName =
+          typeof req.query.container === 'string' && req.query.container.trim()
+            ? req.query.container.trim()
+            : null;
+        if (!enforceFileScope(req, res, target, containerName)) return;
+        const targetPath = typeof req.query.path === 'string' ? req.query.path : '';
+
+        await fileService.deletePath(target, containerName, targetPath);
+        res.json({ deleted: true });
+      } catch (error) {
+        if (error instanceof FileTransferError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao remover item.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -583,10 +1027,28 @@ async function startServer() {
       return;
     }
 
+    if (authedUser.passwordChangeRequired) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const requiredWsPerm: PermissionKey = isHostTerminal ? 'hostTerminal' : 'containersTerminal';
+    if (!authedUser.permissions[requiredWsPerm]) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
     const cols = Number(parsedUrl.searchParams.get('cols')) || 80;
     const rows = Number(parsedUrl.searchParams.get('rows')) || 24;
 
     if (isHostTerminal) {
+      if (authedUser.allowedContainers !== null) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       terminalWss.handleUpgrade(req, socket, head, (ws) => {
         void attachHostTerminalSession(ws, cols, rows, PORT);
       });
@@ -594,6 +1056,11 @@ async function startServer() {
     }
 
     const containerName = decodeURIComponent(containerMatch![1]);
+    if (!canAccessContainer(authedUser, containerName)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     terminalWss.handleUpgrade(req, socket, head, (ws) => {
       void attachTerminalSession(ws, containerName, cols, rows);
     });
@@ -601,6 +1068,7 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     mdnsService.start(PORT);
+    void firewallService.syncAll();
     const mdns = mdnsService.getStatus();
     console.log(`Gerenciador de LXC em execução na porta ${PORT} (mDNS: ${mdns.url})`);
   });

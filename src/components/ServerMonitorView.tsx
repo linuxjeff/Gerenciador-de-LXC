@@ -23,6 +23,8 @@ interface ServerMonitorViewProps {
   isLoading: boolean;
   errorMessage: string | null;
   pollIntervalMs: number;
+  canHostTerminal: boolean;
+  canOpenFiles: boolean;
   onChangePollInterval: (ms: number) => void;
   onRefresh: () => void;
   onOpenHostFiles: () => void;
@@ -191,6 +193,8 @@ export function ServerMonitorView({
   isLoading,
   errorMessage,
   pollIntervalMs,
+  canHostTerminal,
+  canOpenFiles,
   onChangePollInterval,
   onRefresh,
   onOpenHostFiles,
@@ -231,6 +235,7 @@ export function ServerMonitorView({
   }, [metrics]);
 
   useEffect(() => {
+    if (!canHostTerminal) return;
     const hostEl = terminalContainerRef.current;
     if (!hostEl) return;
 
@@ -392,7 +397,7 @@ export function ServerMonitorView({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [sessionNonce]);
+  }, [sessionNonce, canHostTerminal]);
 
   useEffect(() => {
     if (!fitRef.current) return;
@@ -477,14 +482,16 @@ export function ServerMonitorView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
-          <button
-            type="button"
-            onClick={onOpenHostFiles}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap"
-          >
-            <FolderUp className="w-3.5 h-3.5" />
-            <span>Enviar arquivos ao host</span>
-          </button>
+          {canOpenFiles && (
+            <button
+              type="button"
+              onClick={onOpenHostFiles}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <FolderUp className="w-3.5 h-3.5" />
+              <span>Enviar arquivos ao host</span>
+            </button>
+          )}
 
           <div
             role="group"
@@ -710,6 +717,7 @@ export function ServerMonitorView({
       </div>
 
       {/* Host Terminal Access */}
+      {canHostTerminal && (
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="min-w-0">
@@ -809,6 +817,7 @@ export function ServerMonitorView({
           </div>
         </div>
       </section>
+      )}
 
       {/* Partitions + Network + Services */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">

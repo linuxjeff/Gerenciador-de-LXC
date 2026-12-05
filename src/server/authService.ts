@@ -1,18 +1,62 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AuthSessionResponse, AuthStatusResponse, AuthUser } from '../types/lxc.ts';
+import type {
+  AuthSessionResponse,
+  AuthStatusResponse,
+  AuthUser,
+  CreateUserPayload,
+  ManagedUser,
+  PasswordChangeReason,
+  UpdateUserPayload,
+  UserPermissions,
+} from '../types/lxc.ts';
+import {
+  DEFAULT_PASSWORD_MAX_AGE_DAYS,
+  computePasswordExpiry,
+  evaluateStrongPassword,
+  normalizePasswordMaxAgeDays,
+} from '../utils/passwordPolicy.ts';
+import {
+  EMPTY_PERMISSIONS,
+  FULL_ADMIN_PERMISSIONS,
+  normalizePermissions,
+} from '../utils/permissions.ts';
 
-interface StoredAuthRecord {
+interface LegacyStoredAuthRecordV1 {
   username: string;
   salt: string;
   passwordHash: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+interface StoredUserRecord {
+  id: string;
+  username: string;
+  displayName: string;
+  salt: string;
+  passwordHash: string;
+  isPrimaryAdmin: boolean;
+  enabled: boolean;
+  allowedContainers: string[] | null;
+  mustChangePassword: boolean;
+  passwordMaxAgeDays: number;
+  passwordChangedAt: string;
+  permissions: UserPermissions;
+  tokenInvalidBefore: number;
   createdAt: string;
   updatedAt: string;
 }
 
+interface StoredAuthFileV3 {
+  schemaVersion: 3;
+  users: StoredUserRecord[];
+}
+
 interface SessionTokenPayload {
   sub: string;
+  uid: string;
   jti: string;
   iat: number;
   exp: number;
@@ -28,6 +72,8 @@ const WS_TICKET_TTL_MS = 30 * 1000;
 const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 const RATE_LIMIT_MAX_FAILURES = 10;
 const USERNAME_REGEX = /^[a-zA-Z0-9._-]{3,32}$/;
+const CONTAINER_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
+const ENV_ADMIN_ID = 'env-admin';
 
 const SESSION_SECRET =
   process.env.LXC_SESSION_SECRET && process.env.LXC_SESSION_SECRET.trim().length >= 16
@@ -37,7 +83,6 @@ const SESSION_SECRET =
 const revokedJtis = new Map<string, number>();
 const wsTickets = new Map<string, WsTicketEntry>();
 const loginFailures = new Map<string, number[]>();
-let minTokenIssuedAt = 0;
 
 export class AuthError extends Error {
   statusCode: number;
@@ -69,14 +114,239 @@ function getEnvCredentials(): { username: string; password: string } | null {
   return { username: envUser, password: envPassword };
 }
 
-function readStoredRecord(): StoredAuthRecord | null {
+function makeEnvAuthUser(username: string): AuthUser {
+  const nowIso = new Date().toISOString();
+  return {
+    id: ENV_ADMIN_ID,
+    username,
+    displayName: 'Administrador (Ambiente)',
+    isPrimaryAdmin: true,
+    envManaged: true,
+    allowedContainers: null,
+    mustChangePassword: false,
+    passwordMaxAgeDays: 0,
+    passwordChangedAt: nowIso,
+    passwordExpiresAt: null,
+    passwordExpired: false,
+    passwordChangeRequired: false,
+    passwordChangeReason: null,
+    permissions: { ...FULL_ADMIN_PERMISSIONS },
+  };
+}
+
+function normalizeAllowedContainers(raw: unknown): string[] | null {
+  if (raw === null || raw === undefined) return null;
+  if (!Array.isArray(raw)) {
+    throw new AuthError('Lista de contêineres permitidos inválida.', 400);
+  }
+  const unique = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (!CONTAINER_NAME_REGEX.test(trimmed)) {
+      throw new AuthError(`Nome de contêiner inválido no escopo do usuário: "${trimmed}".`, 400);
+    }
+    unique.add(trimmed);
+  }
+  if (unique.size === 0) {
+    return null;
+  }
+  return Array.from(unique);
+}
+
+function toAuthUser(record: StoredUserRecord): AuthUser {
+  const expiry = computePasswordExpiry(record.passwordChangedAt, record.passwordMaxAgeDays);
+  const passwordChangeRequired = Boolean(record.mustChangePassword || expiry.expired);
+  const passwordChangeReason: PasswordChangeReason = record.mustChangePassword
+    ? 'first-login'
+    : expiry.expired
+      ? 'expired'
+      : null;
+
+  return {
+    id: record.id,
+    username: record.username,
+    displayName: record.displayName || record.username,
+    isPrimaryAdmin: record.isPrimaryAdmin,
+    envManaged: false,
+    allowedContainers: record.allowedContainers ? [...record.allowedContainers] : null,
+    mustChangePassword: record.mustChangePassword,
+    passwordMaxAgeDays: record.passwordMaxAgeDays,
+    passwordChangedAt: record.passwordChangedAt,
+    passwordExpiresAt: expiry.expiresAt,
+    passwordExpired: expiry.expired,
+    passwordChangeRequired,
+    passwordChangeReason,
+    permissions: normalizePermissions(
+      record.permissions,
+      record.isPrimaryAdmin ? FULL_ADMIN_PERMISSIONS : EMPTY_PERMISSIONS
+    ),
+  };
+}
+
+function toManagedUser(record: StoredUserRecord): ManagedUser {
+  const expiry = computePasswordExpiry(record.passwordChangedAt, record.passwordMaxAgeDays);
+  return {
+    id: record.id,
+    username: record.username,
+    displayName: record.displayName || record.username,
+    isPrimaryAdmin: record.isPrimaryAdmin,
+    envManaged: false,
+    enabled: record.enabled,
+    allowedContainers: record.allowedContainers ? [...record.allowedContainers] : null,
+    mustChangePassword: record.mustChangePassword,
+    passwordMaxAgeDays: record.passwordMaxAgeDays,
+    passwordChangedAt: record.passwordChangedAt,
+    passwordExpiresAt: expiry.expiresAt,
+    passwordExpired: expiry.expired,
+    permissions: normalizePermissions(
+      record.permissions,
+      record.isPrimaryAdmin ? FULL_ADMIN_PERMISSIONS : EMPTY_PERMISSIONS
+    ),
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+function writeStoreAtomic(store: StoredAuthFileV3, exclusive = false): void {
+  const filePath = resolveAuthFilePath();
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  const content = JSON.stringify(store, null, 2) + '\n';
+  if (exclusive) {
+    fs.writeFileSync(filePath, content, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
+    return;
+  }
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, content, { encoding: 'utf-8', mode: 0o600 });
+  fs.renameSync(tmpPath, filePath);
+}
+
+function sanitizeStoredUser(
+  raw: Partial<StoredUserRecord>,
+  fromLegacySchemaVersion: number
+): StoredUserRecord | null {
+  if (
+    typeof raw.username !== 'string' ||
+    typeof raw.salt !== 'string' ||
+    typeof raw.passwordHash !== 'string' ||
+    !raw.username.trim() ||
+    !raw.salt ||
+    !raw.passwordHash
+  ) {
+    return null;
+  }
+
+  const isPrimaryAdmin = Boolean(raw.isPrimaryAdmin);
+  const nowIso = new Date().toISOString();
+  const createdAt = typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : nowIso;
+  const updatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : nowIso;
+
+  const rawPerms = (raw.permissions ?? {}) as Partial<Record<string, unknown>>;
+  const normalizedPerms = normalizePermissions(
+    rawPerms,
+    isPrimaryAdmin ? FULL_ADMIN_PERMISSIONS : EMPTY_PERMISSIONS
+  );
+
+  // Backfill new v3 firewall permissions cleanly when upgrading from v2 (v1.1.0)
+  if (fromLegacySchemaVersion < 3) {
+    if (typeof rawPerms.firewallManage !== 'boolean') {
+      normalizedPerms.firewallManage = Boolean(
+        isPrimaryAdmin || normalizedPerms.usersManage || normalizedPerms.containersConfig
+      );
+    }
+    if (typeof rawPerms.firewallView !== 'boolean') {
+      normalizedPerms.firewallView = Boolean(
+        normalizedPerms.firewallManage || normalizedPerms.containersView
+      );
+    }
+  }
+
+  let allowedContainers: string[] | null = null;
+  if (Array.isArray(raw.allowedContainers)) {
+    const validNames = raw.allowedContainers
+      .filter((x): x is string => typeof x === 'string' && CONTAINER_NAME_REGEX.test(x.trim()))
+      .map((x) => x.trim());
+    allowedContainers = validNames.length > 0 ? Array.from(new Set(validNames)) : null;
+  }
+
+  return {
+    id:
+      typeof raw.id === 'string' && raw.id.trim().length > 0
+        ? raw.id.trim()
+        : `usr_${crypto.randomBytes(8).toString('hex')}`,
+    username: raw.username.trim(),
+    displayName:
+      typeof raw.displayName === 'string' && raw.displayName.trim().length > 0
+        ? raw.displayName.trim().slice(0, 64)
+        : raw.username.trim(),
+    salt: raw.salt,
+    passwordHash: raw.passwordHash,
+    isPrimaryAdmin,
+    enabled: raw.enabled !== false,
+    allowedContainers,
+    // Existing migrated accounts keep mustChangePassword=false unless explicitly set
+    mustChangePassword: typeof raw.mustChangePassword === 'boolean' ? raw.mustChangePassword : false,
+    passwordMaxAgeDays: normalizePasswordMaxAgeDays(
+      raw.passwordMaxAgeDays,
+      DEFAULT_PASSWORD_MAX_AGE_DAYS
+    ),
+    passwordChangedAt:
+      typeof raw.passwordChangedAt === 'string' && raw.passwordChangedAt
+        ? raw.passwordChangedAt
+        : updatedAt,
+    permissions: normalizedPerms,
+    tokenInvalidBefore:
+      typeof raw.tokenInvalidBefore === 'number' && Number.isFinite(raw.tokenInvalidBefore)
+        ? raw.tokenInvalidBefore
+        : 0,
+    createdAt,
+    updatedAt,
+  };
+}
+
+/**
+ * Reads auth.json with automatic, zero-downtime migration from v1 (1.0.0 single-admin)
+ * and v2 (1.1.0 multi-user) to v3 (multi-user + container scope + password policy).
+ */
+function readAuthStore(): StoredAuthFileV3 | null {
   const filePath = resolveAuthFilePath();
   if (!fs.existsSync(filePath)) {
     return null;
   }
   try {
     const raw = fs.readFileSync(filePath, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<StoredAuthRecord>;
+    const parsed = JSON.parse(raw) as Partial<
+      { schemaVersion?: number; users?: Partial<StoredUserRecord>[] } & LegacyStoredAuthRecordV1
+    >;
+
+    // Schema v3 (current) or Schema v2 (v1.1.0 -> auto-migrate to v3)
+    if (
+      (parsed.schemaVersion === 3 || parsed.schemaVersion === 2) &&
+      Array.isArray(parsed.users)
+    ) {
+      const sourceVersion = parsed.schemaVersion;
+      const users = parsed.users
+        .map((entry) => sanitizeStoredUser(entry, sourceVersion))
+        .filter((u): u is StoredUserRecord => u !== null);
+      if (users.length === 0) {
+        return null;
+      }
+      const store: StoredAuthFileV3 = { schemaVersion: 3, users };
+      if (sourceVersion < 3) {
+        try {
+          writeStoreAtomic(store, false);
+        } catch {
+          // Keep migrated data in-memory even if directory is momentarily read-only
+        }
+      }
+      return store;
+    }
+
+    // Legacy Schema v1 (v1.0.0 single-admin object) -> auto-migrate preserving hash & salt
     if (
       typeof parsed.username === 'string' &&
       typeof parsed.salt === 'string' &&
@@ -85,31 +355,42 @@ function readStoredRecord(): StoredAuthRecord | null {
       parsed.salt.length > 0 &&
       parsed.passwordHash.length > 0
     ) {
-      return {
-        username: parsed.username,
-        salt: parsed.salt,
-        passwordHash: parsed.passwordHash,
-        createdAt: parsed.createdAt || new Date().toISOString(),
-        updatedAt: parsed.updatedAt || new Date().toISOString(),
+      const nowIso = new Date().toISOString();
+      const createdAt = parsed.createdAt || nowIso;
+      const updatedAt = parsed.updatedAt || nowIso;
+      const migratedStore: StoredAuthFileV3 = {
+        schemaVersion: 3,
+        users: [
+          {
+            id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+            username: parsed.username.trim(),
+            displayName: 'Administrador',
+            salt: parsed.salt,
+            passwordHash: parsed.passwordHash,
+            isPrimaryAdmin: true,
+            enabled: true,
+            allowedContainers: null,
+            mustChangePassword: false,
+            passwordMaxAgeDays: DEFAULT_PASSWORD_MAX_AGE_DAYS,
+            passwordChangedAt: updatedAt,
+            permissions: { ...FULL_ADMIN_PERMISSIONS },
+            tokenInvalidBefore: 0,
+            createdAt,
+            updatedAt,
+          },
+        ],
       };
+      try {
+        writeStoreAtomic(migratedStore, false);
+      } catch {
+        // Keep migrated data in-memory
+      }
+      return migratedStore;
     }
+
     return null;
   } catch {
     return null;
-  }
-}
-
-function writeStoredRecord(record: StoredAuthRecord, exclusive = false): void {
-  const filePath = resolveAuthFilePath();
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
-  const content = JSON.stringify(record, null, 2) + '\n';
-  if (exclusive) {
-    fs.writeFileSync(filePath, content, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
-  } else {
-    fs.writeFileSync(filePath, content, { encoding: 'utf-8', mode: 0o600 });
   }
 }
 
@@ -132,30 +413,54 @@ function verifyScryptPassword(password: string, salt: string, expectedHex: strin
   return crypto.timingSafeEqual(actualBuf, expectedBuf);
 }
 
-function validateUsernameAndPassword(usernameRaw: unknown, passwordRaw: unknown): {
-  username: string;
-  password: string;
-} {
+function validateUsername(usernameRaw: unknown): string {
   const username = typeof usernameRaw === 'string' ? usernameRaw.trim() : '';
-  const password = typeof passwordRaw === 'string' ? passwordRaw : '';
-
   if (!USERNAME_REGEX.test(username)) {
     throw new AuthError(
       'O nome de usuário deve ter entre 3 e 32 caracteres (letras, números, ponto, hífen ou sublinhado).',
       400
     );
   }
-  if (password.length < 6 || password.length > 128) {
-    throw new AuthError('A senha deve ter entre 6 e 128 caracteres.', 400);
-  }
-  return { username, password };
+  return username;
 }
 
-function signToken(username: string): { token: string; expiresAt: string } {
+function validateStrongPassword(passwordRaw: unknown): string {
+  const password = typeof passwordRaw === 'string' ? passwordRaw : '';
+  const check = evaluateStrongPassword(password);
+  if (!check.valid) {
+    throw new AuthError(
+      check.errorMessage ??
+        'A senha deve ter no mínimo 8 caracteres com maiúscula, minúscula, número e símbolo.',
+      400
+    );
+  }
+  return password;
+}
+
+function validateDisplayName(raw: unknown, fallbackUsername: string): string {
+  if (typeof raw !== 'string') return fallbackUsername;
+  const trimmed = raw.trim().slice(0, 64);
+  return trimmed || fallbackUsername;
+}
+
+function validatePasswordMaxAge(raw: unknown, fallback = DEFAULT_PASSWORD_MAX_AGE_DAYS): number {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0 || num > 3650) {
+    throw new AuthError(
+      'A vida útil da senha deve ser um número inteiro entre 0 (sem expiração) e 3650 dias.',
+      400
+    );
+  }
+  return num;
+}
+
+function signToken(user: AuthUser): { token: string; expiresAt: string } {
   const now = Date.now();
   const exp = now + SESSION_TTL_MS;
   const payload: SessionTokenPayload = {
-    sub: username,
+    sub: user.username,
+    uid: user.id,
     jti: crypto.randomBytes(16).toString('hex'),
     iat: now,
     exp,
@@ -171,7 +476,7 @@ function signToken(username: string): { token: string; expiresAt: string } {
   };
 }
 
-function verifyToken(token: string): SessionTokenPayload | null {
+function verifyTokenSignature(token: string): SessionTokenPayload | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [encodedPayload, providedSig] = parts;
@@ -203,13 +508,50 @@ function verifyToken(token: string): SessionTokenPayload | null {
 
     const now = Date.now();
     if (parsed.exp <= now) return null;
-    if (parsed.iat < minTokenIssuedAt) return null;
     if (revokedJtis.has(parsed.jti)) return null;
 
-    return parsed as SessionTokenPayload;
+    return {
+      sub: parsed.sub,
+      uid: typeof parsed.uid === 'string' ? parsed.uid : '',
+      jti: parsed.jti,
+      iat: parsed.iat,
+      exp: parsed.exp,
+    };
   } catch {
     return null;
   }
+}
+
+function resolveLiveUserByUsername(username: string, tokenIssuedAt?: number): AuthUser | null {
+  const envCreds = getEnvCredentials();
+  if (envCreds && safeEqualText(username, envCreds.username)) {
+    return makeEnvAuthUser(envCreds.username);
+  }
+
+  const store = readAuthStore();
+  if (!store) return null;
+
+  const matched = store.users.find(
+    (u) => u.username.toLowerCase() === username.toLowerCase()
+  );
+  if (!matched || !matched.enabled) {
+    return null;
+  }
+  if (typeof tokenIssuedAt === 'number' && tokenIssuedAt < matched.tokenInvalidBefore) {
+    return null;
+  }
+  return toAuthUser(matched);
+}
+
+function countActiveAdminManagers(users: StoredUserRecord[], excludeUserId?: string): number {
+  let count = getEnvCredentials() ? 1 : 0;
+  for (const user of users) {
+    if (excludeUserId && user.id === excludeUserId) continue;
+    if (user.enabled && user.permissions.usersManage && !user.allowedContainers) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 function pruneTransientMaps(): void {
@@ -249,13 +591,20 @@ function clearFailures(clientKey: string): void {
   loginFailures.delete(clientKey);
 }
 
+export function canAccessContainer(user: AuthUser, containerName: string): boolean {
+  if (!user.allowedContainers || user.allowedContainers.length === 0) {
+    return true;
+  }
+  return user.allowedContainers.includes(containerName);
+}
+
 export const authService = {
   getStatus(bearerToken: string | null): AuthStatusResponse {
     pruneTransientMaps();
     const envCreds = getEnvCredentials();
-    const stored = envCreds ? null : readStoredRecord();
+    const store = readAuthStore();
     const envManaged = Boolean(envCreds);
-    const needsSetup = !envCreds && !stored;
+    const needsSetup = !envCreds && !store;
 
     if (!bearerToken || needsSetup) {
       return {
@@ -266,8 +615,18 @@ export const authService = {
       };
     }
 
-    const verified = verifyToken(bearerToken);
+    const verified = verifyTokenSignature(bearerToken);
     if (!verified) {
+      return {
+        authenticated: false,
+        needsSetup,
+        envManaged,
+        user: null,
+      };
+    }
+
+    const liveUser = resolveLiveUserByUsername(verified.sub, verified.iat);
+    if (!liveUser) {
       return {
         authenticated: false,
         needsSetup,
@@ -279,60 +638,67 @@ export const authService = {
     return {
       authenticated: true,
       needsSetup: false,
-      envManaged,
-      user: { username: verified.sub },
+      envManaged: liveUser.envManaged,
+      user: liveUser,
     };
   },
 
   verifyBearerToken(bearerToken: string | null): AuthUser | null {
     if (!bearerToken) return null;
-    const envCreds = getEnvCredentials();
-    const stored = envCreds ? null : readStoredRecord();
-    if (!envCreds && !stored) return null;
-
-    const verified = verifyToken(bearerToken);
+    const verified = verifyTokenSignature(bearerToken);
     if (!verified) return null;
-    return { username: verified.sub };
+    return resolveLiveUserByUsername(verified.sub, verified.iat);
   },
 
   setupInitialAdmin(usernameRaw: unknown, passwordRaw: unknown): AuthSessionResponse {
     if (getEnvCredentials()) {
       throw new AuthError(
-        'As credenciais de acesso já estão definidas via variáveis de ambiente do servidor.',
+        'As credenciais do administrador inicial já estão definidas via variáveis de ambiente do servidor.',
         409
       );
     }
-    if (readStoredRecord()) {
+    if (readAuthStore()) {
       throw new AuthError(
         'O usuário administrador já foi configurado. Faça login com suas credenciais.',
         409
       );
     }
 
-    const { username, password } = validateUsernameAndPassword(usernameRaw, passwordRaw);
+    const username = validateUsername(usernameRaw);
+    const password = validateStrongPassword(passwordRaw);
     const salt = crypto.randomBytes(16).toString('hex');
     const passwordHash = hashPassword(password, salt);
     const nowIso = new Date().toISOString();
 
+    const adminRecord: StoredUserRecord = {
+      id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+      username,
+      displayName: 'Administrador',
+      salt,
+      passwordHash,
+      isPrimaryAdmin: true,
+      enabled: true,
+      allowedContainers: null,
+      mustChangePassword: false,
+      passwordMaxAgeDays: DEFAULT_PASSWORD_MAX_AGE_DAYS,
+      passwordChangedAt: nowIso,
+      permissions: { ...FULL_ADMIN_PERMISSIONS },
+      tokenInvalidBefore: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
     try {
-      writeStoredRecord(
-        {
-          username,
-          salt,
-          passwordHash,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        },
-        true
-      );
+      writeStoreAtomic({ schemaVersion: 3, users: [adminRecord] }, true);
     } catch {
       throw new AuthError('O administrador já foi configurado por outra requisição.', 409);
     }
 
-    const { token, expiresAt } = signToken(username);
+    const authUser = toAuthUser(adminRecord);
+    const { token, expiresAt } = signToken(authUser);
     return {
       token,
-      user: { username },
+      user: authUser,
       envManaged: false,
       expiresAt,
     };
@@ -350,97 +716,392 @@ export const authService = {
     }
 
     const envCreds = getEnvCredentials();
-    if (envCreds) {
-      const userOk = safeEqualText(username, envCreds.username);
-      const passOk = safeEqualText(password, envCreds.password);
-      if (!userOk || !passOk) {
-        recordFailure(clientKey);
-        throw new AuthError('Usuário ou senha inválidos.', 401);
-      }
-      clearFailures(clientKey);
-      const { token, expiresAt } = signToken(envCreds.username);
-      return {
-        token,
-        user: { username: envCreds.username },
-        envManaged: true,
-        expiresAt,
-      };
-    }
+    const store = readAuthStore();
 
-    const stored = readStoredRecord();
-    if (!stored) {
+    if (!envCreds && !store) {
       throw new AuthError(
         'Nenhum administrador cadastrado. Conclua a configuração inicial primeiro.',
         409
       );
     }
 
-    const userOk = safeEqualText(username, stored.username);
-    const passOk = verifyScryptPassword(password, stored.salt, stored.passwordHash);
-    if (!userOk || !passOk) {
+    if (envCreds && safeEqualText(username, envCreds.username)) {
+      if (!safeEqualText(password, envCreds.password)) {
+        recordFailure(clientKey);
+        throw new AuthError('Usuário ou senha inválidos.', 401);
+      }
+      clearFailures(clientKey);
+      const authUser = makeEnvAuthUser(envCreds.username);
+      const { token, expiresAt } = signToken(authUser);
+      return {
+        token,
+        user: authUser,
+        envManaged: true,
+        expiresAt,
+      };
+    }
+
+    const matched = store?.users.find(
+      (u) => u.username.toLowerCase() === username.toLowerCase()
+    );
+
+    if (!matched) {
+      recordFailure(clientKey);
+      throw new AuthError('Usuário ou senha inválidos.', 401);
+    }
+
+    if (!matched.enabled) {
+      recordFailure(clientKey);
+      throw new AuthError('Esta conta está desativada. Contate um administrador.', 403);
+    }
+
+    if (!verifyScryptPassword(password, matched.salt, matched.passwordHash)) {
       recordFailure(clientKey);
       throw new AuthError('Usuário ou senha inválidos.', 401);
     }
 
     clearFailures(clientKey);
-    const { token, expiresAt } = signToken(stored.username);
+    const authUser = toAuthUser(matched);
+    const { token, expiresAt } = signToken(authUser);
     return {
       token,
-      user: { username: stored.username },
+      user: authUser,
       envManaged: false,
       expiresAt,
     };
   },
 
   changePassword(
-    authenticatedUsername: string,
+    authenticatedUser: AuthUser,
     currentPasswordRaw: unknown,
     newPasswordRaw: unknown
   ): AuthSessionResponse {
-    if (getEnvCredentials()) {
+    if (authenticatedUser.envManaged) {
       throw new AuthError(
-        'As credenciais estão configuradas via LXC_ADMIN_PASSWORD no ambiente do servidor.',
+        'As credenciais desta conta estão configuradas via LXC_ADMIN_PASSWORD no ambiente do servidor.',
         409
       );
     }
 
-    const stored = readStoredRecord();
-    if (!stored) {
-      throw new AuthError('Registro de administrador não encontrado.', 404);
+    const store = readAuthStore();
+    if (!store) {
+      throw new AuthError('Registro de usuários não encontrado.', 404);
     }
 
+    const idx = store.users.findIndex((u) => u.id === authenticatedUser.id);
+    if (idx === -1) {
+      throw new AuthError('Usuário autenticado não encontrado.', 404);
+    }
+
+    const target = store.users[idx];
     const currentPassword = typeof currentPasswordRaw === 'string' ? currentPasswordRaw : '';
-    if (!verifyScryptPassword(currentPassword, stored.salt, stored.passwordHash)) {
+    if (!verifyScryptPassword(currentPassword, target.salt, target.passwordHash)) {
       throw new AuthError('A senha atual está incorreta.', 401);
     }
 
-    const { password: newPassword } = validateUsernameAndPassword(
-      authenticatedUsername,
-      newPasswordRaw
-    );
+    const newPassword = validateStrongPassword(newPasswordRaw);
+    if (verifyScryptPassword(newPassword, target.salt, target.passwordHash)) {
+      throw new AuthError('A nova senha deve ser diferente da senha atual.', 400);
+    }
+
     const newSalt = crypto.randomBytes(16).toString('hex');
     const newHash = hashPassword(newPassword, newSalt);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
 
-    writeStoredRecord({
-      ...stored,
+    const updatedRecord: StoredUserRecord = {
+      ...target,
       salt: newSalt,
       passwordHash: newHash,
-      updatedAt: new Date().toISOString(),
-    });
+      mustChangePassword: false,
+      passwordChangedAt: nowIso,
+      tokenInvalidBefore: nowMs,
+      updatedAt: nowIso,
+    };
+    store.users[idx] = updatedRecord;
+    writeStoreAtomic(store, false);
 
-    minTokenIssuedAt = Date.now();
-    const { token, expiresAt } = signToken(stored.username);
+    const authUser = toAuthUser(updatedRecord);
+    const { token, expiresAt } = signToken(authUser);
     return {
       token,
-      user: { username: stored.username },
+      user: authUser,
       envManaged: false,
       expiresAt,
     };
   },
 
+  listUsers(): ManagedUser[] {
+    const result: ManagedUser[] = [];
+    const envCreds = getEnvCredentials();
+    if (envCreds) {
+      const nowIso = new Date().toISOString();
+      result.push({
+        id: ENV_ADMIN_ID,
+        username: envCreds.username,
+        displayName: 'Administrador (Variável de Ambiente)',
+        isPrimaryAdmin: true,
+        envManaged: true,
+        enabled: true,
+        allowedContainers: null,
+        mustChangePassword: false,
+        passwordMaxAgeDays: 0,
+        passwordChangedAt: nowIso,
+        passwordExpiresAt: null,
+        passwordExpired: false,
+        permissions: { ...FULL_ADMIN_PERMISSIONS },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+
+    const store = readAuthStore();
+    if (store) {
+      for (const user of store.users) {
+        if (envCreds && user.username.toLowerCase() === envCreds.username.toLowerCase()) {
+          continue;
+        }
+        result.push(toManagedUser(user));
+      }
+    }
+
+    return result;
+  },
+
+  createUser(payload: CreateUserPayload): ManagedUser {
+    const username = validateUsername(payload?.username);
+    const password = validateStrongPassword(payload?.password);
+    const displayName = validateDisplayName(payload?.displayName, username);
+    const enabled = payload?.enabled !== false;
+    const allowedContainers = normalizeAllowedContainers(payload?.allowedContainers);
+    // Default: force password change on first login & 30-day password lifetime
+    const mustChangePassword =
+      typeof payload?.mustChangePassword === 'boolean' ? payload.mustChangePassword : true;
+    const passwordMaxAgeDays = validatePasswordMaxAge(
+      payload?.passwordMaxAgeDays,
+      DEFAULT_PASSWORD_MAX_AGE_DAYS
+    );
+    const permissions = normalizePermissions(payload?.permissions, EMPTY_PERMISSIONS);
+
+    // Container-scoped users cannot manage global users or host shell
+    if (allowedContainers && allowedContainers.length > 0) {
+      permissions.usersManage = false;
+      permissions.containersCreate = false;
+      permissions.hostTerminal = false;
+    }
+
+    const envCreds = getEnvCredentials();
+    if (envCreds && envCreds.username.toLowerCase() === username.toLowerCase()) {
+      throw new AuthError(
+        `O usuário "${username}" já está reservado pelas variáveis de ambiente do servidor.`,
+        409
+      );
+    }
+
+    const store: StoredAuthFileV3 = readAuthStore() ?? { schemaVersion: 3, users: [] };
+    if (store.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
+      throw new AuthError(`Já existe um usuário cadastrado com o login "${username}".`, 409);
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = hashPassword(password, salt);
+    const nowIso = new Date().toISOString();
+
+    const record: StoredUserRecord = {
+      id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+      username,
+      displayName,
+      salt,
+      passwordHash,
+      isPrimaryAdmin: false,
+      enabled,
+      allowedContainers,
+      mustChangePassword,
+      passwordMaxAgeDays,
+      passwordChangedAt: nowIso,
+      permissions,
+      tokenInvalidBefore: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    store.users.push(record);
+    writeStoreAtomic(store, false);
+    return toManagedUser(record);
+  },
+
+  updateUser(userId: string, payload: UpdateUserPayload): ManagedUser {
+    if (userId === ENV_ADMIN_ID) {
+      throw new AuthError(
+        'O administrador configurado via variável de ambiente deve ser alterado em /etc/default/gerenciador-lxc.',
+        409
+      );
+    }
+
+    const store = readAuthStore();
+    if (!store) {
+      throw new AuthError('Base de usuários não encontrada.', 404);
+    }
+
+    const idx = store.users.findIndex((u) => u.id === userId);
+    if (idx === -1) {
+      throw new AuthError('Usuário não encontrado.', 404);
+    }
+
+    const current = store.users[idx];
+    const nextEnabled =
+      typeof payload.enabled === 'boolean' ? payload.enabled : current.enabled;
+    const nextAllowedContainers =
+      payload.allowedContainers !== undefined
+        ? normalizeAllowedContainers(payload.allowedContainers)
+        : current.allowedContainers;
+    const nextPermissions = payload.permissions
+      ? normalizePermissions(payload.permissions, current.permissions)
+      : { ...current.permissions };
+
+    if (nextAllowedContainers && nextAllowedContainers.length > 0) {
+      nextPermissions.usersManage = false;
+      nextPermissions.containersCreate = false;
+      nextPermissions.hostTerminal = false;
+    }
+
+    const nextDisplayName =
+      payload.displayName !== undefined
+        ? validateDisplayName(payload.displayName, current.username)
+        : current.displayName;
+    const nextMustChange =
+      typeof payload.mustChangePassword === 'boolean'
+        ? payload.mustChangePassword
+        : current.mustChangePassword;
+    const nextMaxAgeDays =
+      payload.passwordMaxAgeDays !== undefined
+        ? validatePasswordMaxAge(payload.passwordMaxAgeDays, current.passwordMaxAgeDays)
+        : current.passwordMaxAgeDays;
+
+    const wouldStillBeActiveGlobalAdmin =
+      nextEnabled && nextPermissions.usersManage && !nextAllowedContainers;
+    if (!wouldStillBeActiveGlobalAdmin && countActiveAdminManagers(store.users, current.id) === 0) {
+      throw new AuthError(
+        'Não é possível desativar, restringir a um contêiner ou remover a administração do último administrador global ativo.',
+        409
+      );
+    }
+
+    const nowMs = Date.now();
+    const updated: StoredUserRecord = {
+      ...current,
+      displayName: nextDisplayName,
+      enabled: nextEnabled,
+      allowedContainers: nextAllowedContainers,
+      mustChangePassword: nextMustChange,
+      passwordMaxAgeDays: nextMaxAgeDays,
+      permissions: nextPermissions,
+      tokenInvalidBefore: !nextEnabled ? nowMs : current.tokenInvalidBefore,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+
+    store.users[idx] = updated;
+    writeStoreAtomic(store, false);
+    return toManagedUser(updated);
+  },
+
+  resetUserPassword(
+    userId: string,
+    newPasswordRaw: unknown,
+    requireChangeOnNextLogin = true
+  ): ManagedUser {
+    if (userId === ENV_ADMIN_ID) {
+      throw new AuthError(
+        'A senha do administrador de ambiente é controlada por LXC_ADMIN_PASSWORD.',
+        409
+      );
+    }
+
+    const store = readAuthStore();
+    if (!store) {
+      throw new AuthError('Base de usuários não encontrada.', 404);
+    }
+
+    const idx = store.users.findIndex((u) => u.id === userId);
+    if (idx === -1) {
+      throw new AuthError('Usuário não encontrado.', 404);
+    }
+
+    const newPassword = validateStrongPassword(newPasswordRaw);
+    const newSalt = crypto.randomBytes(16).toString('hex');
+    const newHash = hashPassword(newPassword, newSalt);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const updated: StoredUserRecord = {
+      ...store.users[idx],
+      salt: newSalt,
+      passwordHash: newHash,
+      mustChangePassword: Boolean(requireChangeOnNextLogin),
+      passwordChangedAt: nowIso,
+      tokenInvalidBefore: nowMs,
+      updatedAt: nowIso,
+    };
+
+    store.users[idx] = updated;
+    writeStoreAtomic(store, false);
+    return toManagedUser(updated);
+  },
+
+  deleteUser(userId: string, actorUserId: string): void {
+    if (userId === ENV_ADMIN_ID) {
+      throw new AuthError(
+        'O administrador configurado via variável de ambiente não pode ser removido pelo painel.',
+        409
+      );
+    }
+    if (userId === actorUserId) {
+      throw new AuthError('Você não pode remover a conta que está utilizando nesta sessão.', 409);
+    }
+
+    const store = readAuthStore();
+    if (!store) {
+      throw new AuthError('Base de usuários não encontrada.', 404);
+    }
+
+    const target = store.users.find((u) => u.id === userId);
+    if (!target) {
+      throw new AuthError('Usuário não encontrado.', 404);
+    }
+
+    if (countActiveAdminManagers(store.users, target.id) === 0) {
+      throw new AuthError(
+        'Não é possível remover o último administrador global ativo do sistema.',
+        409
+      );
+    }
+
+    store.users = store.users.filter((u) => u.id !== userId);
+    writeStoreAtomic(store, false);
+  },
+
+  renameAllowedContainer(oldName: string, newName: string): void {
+    if (oldName === newName) return;
+    const store = readAuthStore();
+    if (!store) return;
+    let changed = false;
+    for (const user of store.users) {
+      if (user.allowedContainers && user.allowedContainers.includes(oldName)) {
+        user.allowedContainers = user.allowedContainers.map((c) =>
+          c === oldName ? newName : c
+        );
+        user.updatedAt = new Date().toISOString();
+        changed = true;
+      }
+    }
+    if (changed) {
+      writeStoreAtomic(store, false);
+    }
+  },
+
   logout(bearerToken: string | null): void {
     if (!bearerToken) return;
-    const verified = verifyToken(bearerToken);
+    const verified = verifyTokenSignature(bearerToken);
     if (verified) {
       revokedJtis.set(verified.jti, verified.exp);
     }
@@ -465,6 +1126,6 @@ export const authService = {
     if (entry.expiresAt <= Date.now()) {
       return null;
     }
-    return { username: entry.username };
+    return resolveLiveUserByUsername(entry.username);
   },
 };

@@ -9,8 +9,12 @@ import { CreateContainerModal } from './components/CreateContainerModal.tsx';
 import { EditContainerModal } from './components/EditContainerModal.tsx';
 import { ExpandDiskModal } from './components/ExpandDiskModal.tsx';
 import { FileTransferView } from './components/FileTransferView.tsx';
+import { FirewallView } from './components/FirewallView.tsx';
+import { ForcePasswordChangeScreen } from './components/ForcePasswordChangeScreen.tsx';
 import { ServerMonitorView } from './components/ServerMonitorView.tsx';
 import { Sidebar, type NavSection } from './components/Sidebar.tsx';
+import { SystemManualView } from './components/SystemManualView.tsx';
+import { UsersConfigView } from './components/UsersConfigView.tsx';
 import {
   lxcClient,
   setAccessToken,
@@ -41,9 +45,38 @@ const DEFAULT_NETWORK: NetworkDefaultsResponse = {
 
 const SECTION_LABELS: Record<NavSection, string> = {
   containers: 'Contêineres',
+  firewall: 'Firewall',
   server: 'Servidor',
   files: 'Arquivos',
+  users: 'Usuários',
+  manual: 'Manual do Sistema',
 };
+
+function isSectionAllowed(section: NavSection, user: AuthUser): boolean {
+  switch (section) {
+    case 'containers':
+      return user.permissions.containersView;
+    case 'firewall':
+      return user.permissions.firewallView;
+    case 'server':
+      return user.permissions.hostView;
+    case 'files':
+      return user.permissions.filesRead;
+    case 'users':
+      return user.permissions.usersManage;
+    case 'manual':
+      return true;
+  }
+}
+
+function resolveFallbackSection(user: AuthUser): NavSection {
+  if (user.permissions.containersView) return 'containers';
+  if (user.permissions.firewallView) return 'firewall';
+  if (user.permissions.hostView) return 'server';
+  if (user.permissions.filesRead) return 'files';
+  if (user.permissions.usersManage) return 'users';
+  return 'manual';
+}
 
 export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -203,13 +236,43 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!authUser) return;
-    void loadContainers();
-    void loadEnvironmentOptions();
+    if (!authUser || authUser.passwordChangeRequired) return;
+    if (!isSectionAllowed(activeSection, authUser)) {
+      setActiveSection(resolveFallbackSection(authUser));
+    }
+  }, [authUser, activeSection]);
+
+  useEffect(() => {
+    if (!authUser || authUser.passwordChangeRequired) return;
+    if (authUser.allowedContainers !== null) {
+      setFileTarget('container');
+      setFileContainerName((prev) => prev ?? authUser.allowedContainers?.[0] ?? null);
+    }
+    if (
+      authUser.permissions.containersView ||
+      authUser.permissions.filesRead ||
+      authUser.permissions.firewallView ||
+      authUser.permissions.usersManage
+    ) {
+      void loadContainers();
+    } else {
+      setContainers([]);
+      setIsLoadingContainers(false);
+    }
+    if (authUser.permissions.containersView) {
+      void loadEnvironmentOptions();
+    }
   }, [authUser, loadContainers, loadEnvironmentOptions]);
 
   useEffect(() => {
-    if (!authUser || activeSection !== 'server') return;
+    if (
+      !authUser ||
+      authUser.passwordChangeRequired ||
+      activeSection !== 'server' ||
+      !authUser.permissions.hostView
+    ) {
+      return;
+    }
     void loadHostMetrics(Boolean(hostMetrics));
     if (hostPollMs <= 0) return;
 
@@ -394,12 +457,28 @@ export default function App() {
     );
   }
 
+  if (authUser.passwordChangeRequired) {
+    return (
+      <ForcePasswordChangeScreen
+        user={authUser}
+        isDark={isDark}
+        onToggleTheme={() => setIsDark((prev) => !prev)}
+        onPasswordChanged={(session) => {
+          setAccessToken(session.token);
+          setAuthUser(session.user);
+        }}
+        onLogout={() => void handleLogout()}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       <Sidebar
         activeSection={activeSection}
         onSelectSection={setActiveSection}
         username={authUser.username}
+        permissions={authUser.permissions}
         onOpenChangePassword={() => setIsChangePasswordOpen(true)}
         onLogout={() => void handleLogout()}
         isDark={isDark}
@@ -434,7 +513,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            {activeSection !== 'files' && (
+            {(activeSection === 'containers' || activeSection === 'server') && (
               <button
                 type="button"
                 onClick={() => {
@@ -458,42 +537,72 @@ export default function App() {
               </button>
             )}
 
-            {activeSection === 'containers' && (
-              <button
-                type="button"
-                onClick={() => {
-                  setCreateError(null);
-                  setIsCreateModalOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Novo Contêiner</span>
-              </button>
-            )}
+            {activeSection === 'containers' &&
+              authUser.permissions.containersCreate &&
+              authUser.allowedContainers === null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreateError(null);
+                    setIsCreateModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Novo Contêiner</span>
+                </button>
+              )}
           </div>
         </header>
 
         <main className="flex-1 px-4 sm:px-6 py-6 max-w-7xl w-full mx-auto">
-          {activeSection === 'server' ? (
+          {activeSection === 'manual' ? (
+            <SystemManualView />
+          ) : activeSection === 'firewall' && authUser.permissions.firewallView ? (
+            <FirewallView
+              containers={containers}
+              canManage={authUser.permissions.firewallManage}
+            />
+          ) : activeSection === 'users' && authUser.permissions.usersManage ? (
+            <UsersConfigView
+              currentUser={authUser}
+              containers={containers}
+              onSelfUpdated={async () => {
+                const status = await lxcClient.getAuthStatus();
+                if (status.authenticated && status.user) {
+                  setAuthUser(status.user);
+                }
+              }}
+            />
+          ) : activeSection === 'server' && authUser.permissions.hostView ? (
             <ServerMonitorView
               metrics={hostMetrics}
               isLoading={isLoadingHost}
               errorMessage={hostError}
               pollIntervalMs={hostPollMs}
+              canHostTerminal={authUser.permissions.hostTerminal}
+              canOpenFiles={authUser.permissions.filesRead}
               onChangePollInterval={setHostPollMs}
               onRefresh={() => void loadHostMetrics(false)}
               onOpenHostFiles={() => {
-                setFileTarget('host');
-                setFileContainerName(null);
+                if (authUser.allowedContainers !== null) {
+                  setFileTarget('container');
+                  setFileContainerName(authUser.allowedContainers[0] ?? null);
+                } else {
+                  setFileTarget('host');
+                  setFileContainerName(null);
+                }
                 setActiveSection('files');
               }}
             />
-          ) : activeSection === 'files' ? (
+          ) : activeSection === 'files' && authUser.permissions.filesRead ? (
             <FileTransferView
               containers={containers}
+              allowedContainers={authUser.allowedContainers}
               target={fileTarget}
               selectedContainer={fileContainerName}
+              canWrite={authUser.permissions.filesWrite}
+              canPowerContainers={authUser.permissions.containersPower}
               onChangeDestination={(nextTarget, nextContainer) => {
                 setFileTarget(nextTarget);
                 setFileContainerName(nextContainer);
@@ -593,6 +702,7 @@ export default function App() {
 
               <ContainerTable
                 containers={filteredContainers}
+                permissions={authUser.permissions}
                 isLoading={isLoadingContainers}
                 busyContainers={busyContainers}
                 activeLogsName={logsContainerName}
@@ -651,6 +761,7 @@ export default function App() {
         isOpen={Boolean(editTargetName)}
         containerName={editTargetName}
         initialConfig={editConfig}
+        allowRename={authUser.allowedContainers === null}
         isLoading={isLoadingEditConfig}
         isSubmitting={isSavingEditConfig}
         errorMessage={editConfigError}
@@ -680,7 +791,9 @@ export default function App() {
       <ChangePasswordModal
         isOpen={isChangePasswordOpen}
         username={authUser.username}
-        envManaged={envManaged}
+        envManaged={authUser.envManaged}
+        passwordMaxAgeDays={authUser.passwordMaxAgeDays}
+        passwordExpiresAt={authUser.passwordExpiresAt}
         onClose={() => setIsChangePasswordOpen(false)}
         onPasswordChanged={(session) => {
           setAccessToken(session.token);

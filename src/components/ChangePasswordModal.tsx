@@ -2,11 +2,15 @@ import { KeyRound, X } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
 import type { AuthSessionResponse } from '../types/lxc.ts';
+import { evaluateStrongPassword } from '../utils/passwordPolicy.ts';
+import { PasswordStrengthIndicator } from './PasswordStrengthIndicator.tsx';
 
 interface ChangePasswordModalProps {
   isOpen: boolean;
   username: string;
   envManaged: boolean;
+  passwordMaxAgeDays?: number;
+  passwordExpiresAt?: string | null;
   onClose: () => void;
   onPasswordChanged: (session: AuthSessionResponse) => void;
 }
@@ -15,6 +19,8 @@ export function ChangePasswordModal({
   isOpen,
   username,
   envManaged,
+  passwordMaxAgeDays,
+  passwordExpiresAt,
   onClose,
   onPasswordChanged,
 }: ChangePasswordModalProps) {
@@ -41,8 +47,13 @@ export function ChangePasswordModal({
     setErrorMessage(null);
     setSuccessMessage(null);
 
-    if (newPassword.length < 6) {
-      setErrorMessage('A nova senha deve ter pelo menos 6 caracteres.');
+    const check = evaluateStrongPassword(newPassword);
+    if (!check.valid) {
+      setErrorMessage(check.errorMessage ?? 'A nova senha deve ser forte (mínimo de 8 caracteres).');
+      return;
+    }
+    if (newPassword === currentPassword) {
+      setErrorMessage('A nova senha deve ser diferente da senha atual.');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -128,6 +139,26 @@ export function ChangePasswordModal({
             </div>
           ) : (
             <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+              {typeof passwordMaxAgeDays === 'number' && (
+                <div className="px-3 py-2 text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg">
+                  {passwordMaxAgeDays > 0 ? (
+                    <span>
+                      Validade configurada: <strong className="font-mono tabular-nums">{passwordMaxAgeDays} dias</strong>
+                      {passwordExpiresAt && (
+                        <>
+                          {' · expira em '}
+                          <span className="font-mono tabular-nums">
+                            {new Date(passwordExpiresAt).toLocaleDateString('pt-BR')}
+                          </span>
+                        </>
+                      )}
+                    </span>
+                  ) : (
+                    <span>Esta conta está configurada sem expiração automática de senha.</span>
+                  )}
+                </div>
+              )}
+
               <div>
                 <label
                   htmlFor="cp-current"
@@ -151,7 +182,7 @@ export function ChangePasswordModal({
                   htmlFor="cp-new"
                   className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
                 >
-                  Nova senha
+                  Nova senha forte
                 </label>
                 <input
                   id="cp-new"
@@ -159,10 +190,11 @@ export function ChangePasswordModal({
                   autoComplete="new-password"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Mínimo de 6 caracteres"
+                  placeholder="Mínimo 8 caracteres (A-z, 0-9 e símbolo)"
                   disabled={isSubmitting}
                   className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
                 />
+                <PasswordStrengthIndicator password={newPassword} />
               </div>
 
               <div>

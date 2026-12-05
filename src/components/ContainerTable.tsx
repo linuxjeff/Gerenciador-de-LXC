@@ -11,10 +11,11 @@ import {
   Terminal,
   Trash2,
 } from 'lucide-react';
-import type { LxcContainer } from '../types/lxc.ts';
+import type { LxcContainer, UserPermissions } from '../types/lxc.ts';
 
 interface ContainerTableProps {
   containers: LxcContainer[];
+  permissions: UserPermissions;
   isLoading: boolean;
   busyContainers: Record<string, string>;
   activeLogsName: string | null;
@@ -60,6 +61,7 @@ function StateCell({ state }: { state: LxcContainer['state'] }) {
 
 function ActionButtons({
   container,
+  permissions,
   activeAction,
   isLogsOpen,
   isTerminalOpen,
@@ -74,6 +76,7 @@ function ActionButtons({
   onDelete,
 }: {
   container: LxcContainer;
+  permissions: UserPermissions;
   activeAction?: string;
   isLogsOpen: boolean;
   isTerminalOpen: boolean;
@@ -89,96 +92,122 @@ function ActionButtons({
 }) {
   const isBusy = Boolean(activeAction);
   const isRunning = container.state === 'RUNNING';
-  const canExpand = container.backingStore !== 'dir';
+  const canExpand = container.backingStore !== 'dir' && permissions.containersConfig;
+  const hasAnyAction =
+    permissions.containersPower ||
+    permissions.containersTerminal ||
+    permissions.containersLogs ||
+    permissions.filesRead ||
+    permissions.containersConfig ||
+    permissions.containersDelete;
+
+  if (!hasAnyAction) {
+    return (
+      <span className="text-xs text-slate-400 dark:text-slate-500 whitespace-nowrap">
+        Somente leitura
+      </span>
+    );
+  }
 
   return (
     <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-      {isRunning ? (
+      {permissions.containersPower &&
+        (isRunning ? (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onStop(container.name)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-900 rounded-md transition-colors duration-150 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <Square className="w-3 h-3" />
+            <span>{activeAction === 'stop' ? 'Parando...' : 'Parar'}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onStart(container.name)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-900 rounded-md transition-colors duration-150 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <Play className="w-3 h-3" />
+            <span>{activeAction === 'start' ? 'Iniciando...' : 'Iniciar'}</span>
+          </button>
+        ))}
+
+      {permissions.containersTerminal && (
         <button
           type="button"
-          disabled={isBusy}
-          onClick={() => onStop(container.name)}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-900 rounded-md transition-colors duration-150 disabled:opacity-50 whitespace-nowrap shrink-0"
+          onClick={() => onOpenTerminal(container)}
+          title="Acessar terminal interativo"
+          aria-label={`Abrir terminal de ${container.name}`}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 ${
+            isTerminalOpen
+              ? 'text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border-sky-300 dark:border-sky-800'
+              : 'text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border-slate-200 dark:border-slate-700'
+          }`}
         >
-          <Square className="w-3 h-3" />
-          <span>{activeAction === 'stop' ? 'Parando...' : 'Parar'}</span>
-        </button>
-      ) : (
-        <button
-          type="button"
-          disabled={isBusy}
-          onClick={() => onStart(container.name)}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-900 rounded-md transition-colors duration-150 disabled:opacity-50 whitespace-nowrap shrink-0"
-        >
-          <Play className="w-3 h-3" />
-          <span>{activeAction === 'start' ? 'Iniciando...' : 'Iniciar'}</span>
+          <Terminal className="w-3 h-3" />
+          <span>Terminal</span>
         </button>
       )}
 
-      <button
-        type="button"
-        onClick={() => onOpenTerminal(container)}
-        title="Acessar terminal interativo"
-        aria-label={`Abrir terminal de ${container.name}`}
-        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 ${
-          isTerminalOpen
-            ? 'text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border-sky-300 dark:border-sky-800'
-            : 'text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border-slate-200 dark:border-slate-700'
-        }`}
-      >
-        <Terminal className="w-3 h-3" />
-        <span>Terminal</span>
-      </button>
+      {permissions.containersLogs && (
+        <button
+          type="button"
+          onClick={() => onOpenLogs(container)}
+          title="Abrir logs ao vivo"
+          aria-label={`Ver logs de ${container.name}`}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 ${
+            isLogsOpen
+              ? 'text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border-sky-300 dark:border-sky-800'
+              : 'text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border-slate-200 dark:border-slate-700'
+          }`}
+        >
+          <ScrollText className="w-3 h-3" />
+          <span>Logs</span>
+        </button>
+      )}
 
-      <button
-        type="button"
-        onClick={() => onOpenLogs(container)}
-        title="Abrir logs ao vivo"
-        aria-label={`Ver logs de ${container.name}`}
-        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 ${
-          isLogsOpen
-            ? 'text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border-sky-300 dark:border-sky-800'
-            : 'text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border-slate-200 dark:border-slate-700'
-        }`}
-      >
-        <ScrollText className="w-3 h-3" />
-        <span>Logs</span>
-      </button>
+      {permissions.filesRead && (
+        <button
+          type="button"
+          disabled={isBusy}
+          onClick={() => onOpenFiles(container)}
+          title="Enviar ou gerenciar arquivos"
+          aria-label={`Enviar arquivos para ${container.name}`}
+          className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md transition-colors duration-150 disabled:opacity-50"
+        >
+          <FolderUp className="w-3.5 h-3.5" />
+        </button>
+      )}
 
-      <button
-        type="button"
-        disabled={isBusy}
-        onClick={() => onOpenFiles(container)}
-        title="Enviar ou gerenciar arquivos"
-        aria-label={`Enviar arquivos para ${container.name}`}
-        className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md transition-colors duration-150 disabled:opacity-50"
-      >
-        <FolderUp className="w-3.5 h-3.5" />
-      </button>
+      {permissions.containersConfig && (
+        <button
+          type="button"
+          disabled={isBusy}
+          onClick={() => onEditConfig(container)}
+          title="Editar todos os parâmetros"
+          aria-label={`Editar parâmetros de ${container.name}`}
+          className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md transition-colors duration-150 disabled:opacity-50"
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+        </button>
+      )}
 
-      <button
-        type="button"
-        disabled={isBusy}
-        onClick={() => onEditConfig(container)}
-        title="Editar todos os parâmetros"
-        aria-label={`Editar parâmetros de ${container.name}`}
-        className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md transition-colors duration-150 disabled:opacity-50"
-      >
-        <SlidersHorizontal className="w-3.5 h-3.5" />
-      </button>
-
-      <button
-        type="button"
-        disabled={isBusy}
-        onClick={() => onRestart(container.name)}
-        title="Reiniciar contêiner"
-        aria-label={`Reiniciar ${container.name}`}
-        className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md transition-colors duration-150 disabled:opacity-50"
-      >
-        <RotateCw
-          className={`w-3.5 h-3.5 ${activeAction === 'restart' ? 'animate-spin' : ''}`}
-        />
-      </button>
+      {permissions.containersPower && (
+        <button
+          type="button"
+          disabled={isBusy}
+          onClick={() => onRestart(container.name)}
+          title="Reiniciar contêiner"
+          aria-label={`Reiniciar ${container.name}`}
+          className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md transition-colors duration-150 disabled:opacity-50"
+        >
+          <RotateCw
+            className={`w-3.5 h-3.5 ${activeAction === 'restart' ? 'animate-spin' : ''}`}
+          />
+        </button>
+      )}
 
       {canExpand && (
         <button
@@ -193,22 +222,25 @@ function ActionButtons({
         </button>
       )}
 
-      <button
-        type="button"
-        disabled={isBusy}
-        onClick={() => onDelete(container.name)}
-        title="Remover contêiner"
-        aria-label={`Remover ${container.name}`}
-        className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-rose-700 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 rounded-md transition-colors duration-150 disabled:opacity-50"
-      >
-        <Trash2 className="w-3.5 h-3.5" />
-      </button>
+      {permissions.containersDelete && (
+        <button
+          type="button"
+          disabled={isBusy}
+          onClick={() => onDelete(container.name)}
+          title="Remover contêiner"
+          aria-label={`Remover ${container.name}`}
+          className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-rose-700 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 rounded-md transition-colors duration-150 disabled:opacity-50"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+      )}
     </div>
   );
 }
 
 export function ContainerTable({
   containers,
+  permissions,
   isLoading,
   busyContainers,
   activeLogsName,
@@ -255,15 +287,17 @@ export function ContainerTable({
         <p className="mt-1.5 text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
           Ajuste os filtros de busca ou crie um novo contêiner LXC para começar a operar o ambiente.
         </p>
-        <div className="mt-5">
-          <button
-            type="button"
-            onClick={onCreateFirst}
-            className="inline-flex items-center px-4 py-2 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors duration-150 whitespace-nowrap"
-          >
-            Criar primeiro contêiner
-          </button>
-        </div>
+        {permissions.containersCreate && (
+          <div className="mt-5">
+            <button
+              type="button"
+              onClick={onCreateFirst}
+              className="inline-flex items-center px-4 py-2 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors duration-150 whitespace-nowrap"
+            >
+              Criar primeiro contêiner
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -318,6 +352,7 @@ export function ContainerTable({
               <div className="flex justify-start pt-1">
                 <ActionButtons
                   container={container}
+                  permissions={permissions}
                   activeAction={activeAction}
                   isLogsOpen={isLogsOpen}
                   isTerminalOpen={isTerminalOpen}
@@ -407,6 +442,7 @@ export function ContainerTable({
                   <td className="py-2.5 pl-3 pr-4 whitespace-nowrap text-right">
                     <ActionButtons
                       container={container}
+                      permissions={permissions}
                       activeAction={activeAction}
                       isLogsOpen={isLogsOpen}
                       isTerminalOpen={isTerminalOpen}

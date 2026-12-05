@@ -214,8 +214,80 @@ export interface UpdateContainerConfigPayload {
   restartIfRunning?: boolean;
 }
 
+export interface UserPermissions {
+  containersView: boolean;
+  containersCreate: boolean;
+  containersPower: boolean;
+  containersConfig: boolean;
+  containersDelete: boolean;
+  containersLogs: boolean;
+  containersTerminal: boolean;
+  firewallView: boolean;
+  firewallManage: boolean;
+  hostView: boolean;
+  hostTerminal: boolean;
+  filesRead: boolean;
+  filesWrite: boolean;
+  usersManage: boolean;
+}
+
+export type PermissionKey = keyof UserPermissions;
+
+export type PasswordChangeReason = 'first-login' | 'expired' | null;
+
 export interface AuthUser {
+  id: string;
   username: string;
+  displayName: string;
+  isPrimaryAdmin: boolean;
+  envManaged: boolean;
+  allowedContainers: string[] | null;
+  mustChangePassword: boolean;
+  passwordMaxAgeDays: number;
+  passwordChangedAt: string;
+  passwordExpiresAt: string | null;
+  passwordExpired: boolean;
+  passwordChangeRequired: boolean;
+  passwordChangeReason: PasswordChangeReason;
+  permissions: UserPermissions;
+}
+
+export interface ManagedUser {
+  id: string;
+  username: string;
+  displayName: string;
+  isPrimaryAdmin: boolean;
+  envManaged: boolean;
+  enabled: boolean;
+  allowedContainers: string[] | null;
+  mustChangePassword: boolean;
+  passwordMaxAgeDays: number;
+  passwordChangedAt: string;
+  passwordExpiresAt: string | null;
+  passwordExpired: boolean;
+  permissions: UserPermissions;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateUserPayload {
+  username: string;
+  displayName?: string;
+  password: string;
+  enabled?: boolean;
+  allowedContainers?: string[] | null;
+  mustChangePassword?: boolean;
+  passwordMaxAgeDays?: number;
+  permissions: Partial<UserPermissions>;
+}
+
+export interface UpdateUserPayload {
+  displayName?: string;
+  enabled?: boolean;
+  allowedContainers?: string[] | null;
+  mustChangePassword?: boolean;
+  passwordMaxAgeDays?: number;
+  permissions?: Partial<UserPermissions>;
 }
 
 export interface AuthStatusResponse {
@@ -230,6 +302,67 @@ export interface AuthSessionResponse {
   user: AuthUser;
   envManaged: boolean;
   expiresAt: string;
+}
+
+export type FirewallDirection = 'IN' | 'OUT' | 'FORWARD';
+export type FirewallProtocol = 'tcp' | 'udp' | 'icmp' | 'all';
+export type FirewallAction = 'ACCEPT' | 'DROP' | 'REJECT';
+export type FirewallDefaultPolicy = 'ACCEPT' | 'DROP';
+
+export interface FirewallRule {
+  id: string;
+  containerName: string;
+  direction: FirewallDirection;
+  action: FirewallAction;
+  protocol: FirewallProtocol;
+  port: string;
+  hostPort: string;
+  remoteCidr: string;
+  comment: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ContainerFirewallPolicy {
+  containerName: string;
+  inboundPolicy: FirewallDefaultPolicy;
+  outboundPolicy: FirewallDefaultPolicy;
+  updatedAt: string;
+}
+
+export interface FirewallStateResponse {
+  driver: LxcDriverMode;
+  iptablesAvailable: boolean;
+  appliedToKernel: boolean;
+  lastSyncAt: string | null;
+  lastSyncError: string | null;
+  policies: ContainerFirewallPolicy[];
+  rules: FirewallRule[];
+  iptablesPreview: string[];
+}
+
+export interface CreateFirewallRulePayload {
+  containerName: string;
+  direction: FirewallDirection;
+  action: FirewallAction;
+  protocol: FirewallProtocol;
+  port?: string;
+  hostPort?: string;
+  remoteCidr?: string;
+  comment?: string;
+  enabled?: boolean;
+}
+
+export interface UpdateFirewallRulePayload {
+  direction?: FirewallDirection;
+  action?: FirewallAction;
+  protocol?: FirewallProtocol;
+  port?: string;
+  hostPort?: string;
+  remoteCidr?: string;
+  comment?: string;
+  enabled?: boolean;
 }
 
 export interface HostDiskInfo {

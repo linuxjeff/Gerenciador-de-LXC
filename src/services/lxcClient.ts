@@ -1,17 +1,26 @@
 import type {
   AuthSessionResponse,
   AuthStatusResponse,
+  ContainerFirewallPolicy,
   ContainersListResponse,
   CreateContainerPayload,
+  CreateFirewallRulePayload,
+  CreateUserPayload,
   FileListResponse,
   FileTargetKind,
   FileUploadResult,
+  FirewallDefaultPolicy,
+  FirewallRule,
+  FirewallStateResponse,
   HostMetricsResponse,
   LxcContainer,
   LxcContainerConfig,
   LxcDistroOption,
+  ManagedUser,
   NetworkDefaultsResponse,
   UpdateContainerConfigPayload,
+  UpdateFirewallRulePayload,
+  UpdateUserPayload,
 } from '../types/lxc.ts';
 
 let memoryAccessToken: string | null = null;
@@ -116,6 +125,101 @@ export const lxcClient = {
       method: 'POST',
     });
     return data.ticket;
+  },
+
+  async listUsers(): Promise<ManagedUser[]> {
+    const data = await requestJson<{ users: ManagedUser[] }>('/api/users');
+    return data.users;
+  },
+
+  async createUser(payload: CreateUserPayload): Promise<ManagedUser> {
+    const data = await requestJson<{ user: ManagedUser }>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return data.user;
+  },
+
+  async updateUser(id: string, payload: UpdateUserPayload): Promise<ManagedUser> {
+    const data = await requestJson<{ user: ManagedUser }>(
+      `/api/users/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    );
+    return data.user;
+  },
+
+  async resetUserPassword(
+    id: string,
+    newPassword: string,
+    requireChangeOnNextLogin = true
+  ): Promise<ManagedUser> {
+    const data = await requestJson<{ user: ManagedUser }>(
+      `/api/users/${encodeURIComponent(id)}/reset-password`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ newPassword, requireChangeOnNextLogin }),
+      }
+    );
+    return data.user;
+  },
+
+  async deleteUser(id: string): Promise<void> {
+    await requestJson<{ deleted: boolean }>(`/api/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  getFirewallState(): Promise<FirewallStateResponse> {
+    return requestJson<FirewallStateResponse>('/api/firewall');
+  },
+
+  async createFirewallRule(payload: CreateFirewallRulePayload): Promise<FirewallRule> {
+    const data = await requestJson<{ rule: FirewallRule }>('/api/firewall/rules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return data.rule;
+  },
+
+  async updateFirewallRule(id: string, payload: UpdateFirewallRulePayload): Promise<FirewallRule> {
+    const data = await requestJson<{ rule: FirewallRule }>(
+      `/api/firewall/rules/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    );
+    return data.rule;
+  },
+
+  async deleteFirewallRule(id: string): Promise<void> {
+    await requestJson<{ deleted: boolean }>(`/api/firewall/rules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async setContainerFirewallPolicy(
+    containerName: string,
+    inboundPolicy: FirewallDefaultPolicy,
+    outboundPolicy: FirewallDefaultPolicy
+  ): Promise<ContainerFirewallPolicy> {
+    const data = await requestJson<{ policy: ContainerFirewallPolicy }>(
+      `/api/firewall/containers/${encodeURIComponent(containerName)}/policy`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ inboundPolicy, outboundPolicy }),
+      }
+    );
+    return data.policy;
+  },
+
+  syncFirewall(): Promise<{ applied: boolean; error: string | null }> {
+    return requestJson<{ applied: boolean; error: string | null }>('/api/firewall/sync', {
+      method: 'POST',
+    });
   },
 
   getHostMetrics(): Promise<HostMetricsResponse> {
