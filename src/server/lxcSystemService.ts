@@ -21,6 +21,7 @@ import type {
   UpdateLxcDaemonConfigPayload,
 } from '../types/lxc.ts';
 import { LxcValidationError, lxcService } from './lxcService.ts';
+import { systemLogService } from './systemLogService.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -739,27 +740,51 @@ export const lxcSystemService = {
       }
       // Pre-populate /var/cache/lxc/download via official lxc-download into a temp staging dir
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lxc-img-cache-'));
+      const downloadArgs = [
+        `--path=${tmpRoot}`,
+        `--rootfs=${path.join(tmpRoot, 'rootfs')}`,
+        '--name=__cache_pull__',
+        '--dist',
+        distro,
+        '--release',
+        release,
+        '--arch',
+        arch,
+        '--variant',
+        variant,
+        '--no-validate',
+      ];
+      const pullStartedAt = Date.now();
       try {
-        await execFileAsync(
-          downloadScript,
-          [
-            `--path=${tmpRoot}`,
-            `--rootfs=${path.join(tmpRoot, 'rootfs')}`,
-            '--name=__cache_pull__',
-            '--dist',
-            distro,
-            '--release',
-            release,
-            '--arch',
-            arch,
-            '--variant',
-            variant,
-            '--no-validate',
-          ],
-          { timeout: 180000 }
-        );
+        const { stdout, stderr } = await execFileAsync(downloadScript, downloadArgs, {
+          timeout: 180000,
+        });
+        systemLogService.recordCommand({
+          category: 'lxc',
+          source: 'lxcSystemService.pullCachedImage',
+          cmd: downloadScript,
+          args: downloadArgs,
+          ok: true,
+          exitCode: 0,
+          durationMs: Date.now() - pullStartedAt,
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+          successLevel: 'info',
+        });
       } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Falha ao baixar imagem LXC.';
+        const e = error as { code?: number; stdout?: string; stderr?: string; message?: string };
+        const msg = e.stderr?.trim() || e.message || 'Falha ao baixar imagem LXC.';
+        systemLogService.recordCommand({
+          category: 'lxc',
+          source: 'lxcSystemService.pullCachedImage',
+          cmd: downloadScript,
+          args: downloadArgs,
+          ok: false,
+          exitCode: typeof e.code === 'number' ? e.code : null,
+          durationMs: Date.now() - pullStartedAt,
+          stdout: e.stdout?.trim(),
+          stderr: msg,
+        });
         throw new LxcValidationError(`Falha ao baixar template "${distro}:${release}": ${msg}`, 502);
       } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });

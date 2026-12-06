@@ -23,6 +23,7 @@ import type {
   UpdateContainerConfigPayload,
 } from '../types/lxc.ts';
 import { logService } from './logService.ts';
+import { systemLogService } from './systemLogService.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -201,10 +202,94 @@ export function validateContainerName(name: string): string {
   return trimmed;
 }
 
+function getConfiguredLxcBaseDir(): string {
+  try {
+    if (fs.existsSync('/etc/lxc/lxc.conf')) {
+      const content = fs.readFileSync('/etc/lxc/lxc.conf', 'utf-8');
+      for (const rawLine of content.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const eq = line.indexOf('=');
+        if (eq === -1) continue;
+        const key = line.slice(0, eq).trim();
+        const val = line.slice(eq + 1).trim();
+        if (key === 'lxc.lxcpath' && val.startsWith('/')) {
+          return val.replace(/\/+$/, '') || LXC_BASE_DIR;
+        }
+      }
+    }
+  } catch {
+    // fallback to default /var/lib/lxc
+  }
+  return LXC_BASE_DIR;
+}
+
+function isRunningAsRoot(): boolean {
+  return typeof process.getuid === 'function' && process.getuid() === 0;
+}
+
+interface LxcCmdExecResult {
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+}
+
+async function runLxcCommand(
+  source: string,
+  cmd: string,
+  args: string[],
+  timeoutMs = 15000,
+  successLevel: 'debug' | 'info' = 'info'
+): Promise<LxcCmdExecResult> {
+  const startedAt = Date.now();
+  try {
+    const { stdout, stderr } = await execFileAsync(cmd, args, {
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    const durationMs = Date.now() - startedAt;
+    systemLogService.recordCommand({
+      category: 'lxc',
+      source,
+      cmd,
+      args,
+      ok: true,
+      exitCode: 0,
+      durationMs,
+      stdout: stdout.trim(),
+      stderr: stderr.trim(),
+      successLevel,
+    });
+    return { stdout, stderr, durationMs };
+  } catch (err) {
+    const durationMs = Date.now() - startedAt;
+    const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+    const exitCode = typeof e.code === 'number' ? e.code : null;
+    const stdout = typeof e.stdout === 'string' ? e.stdout.trim() : '';
+    const stderr =
+      typeof e.stderr === 'string' && e.stderr.trim()
+        ? e.stderr.trim()
+        : e.message || String(err);
+    systemLogService.recordCommand({
+      category: 'lxc',
+      source,
+      cmd,
+      args,
+      ok: false,
+      exitCode,
+      durationMs,
+      stdout,
+      stderr,
+    });
+    throw err;
+  }
+}
+
 function resolveContainerDir(name: string): string {
   const validName = validateContainerName(name);
-  const resolved = path.resolve(LXC_BASE_DIR, validName);
-  if (!resolved.startsWith(`${LXC_BASE_DIR}${path.sep}`)) {
+  const baseDir = getConfiguredLxcBaseDir();
+  const resolved = path.resolve(baseDir, validName);
+  if (!resolved.startsWith(`${baseDir}${path.sep}`)) {
     throw new LxcValidationError('Caminho de contêiner inválido.');
   }
   return resolved;
@@ -625,21 +710,61 @@ function inspectLegacyConfigSummary(containerName: string): {
   return defaults;
 }
 
+function buildContainerFromDisk(name: string, state: ContainerState = 'STOPPED'): LxcContainer {
+  const storage = inspectLegacyRootdev(name);
+  const cfg = inspectLegacyConfigSummary(name);
+  let createdAt = new Date().toISOString();
+  try {
+    const st = fs.statSync(resolveContainerDir(name));
+    createdAt = (st.birthtimeMs > 0 ? st.birthtime : st.mtime).toISOString();
+  } catch {
+    // ignore stat failure
+  }
+  return {
+    name,
+    state,
+    image: 'debian:trixie',
+    ipv4: cfg.ipv4,
+    bridge: cfg.bridge,
+    gateway: cfg.gateway,
+    dns: cfg.gateway,
+    architecture: cfg.architecture,
+    cpuLimit: cfg.cpuLimit,
+    memoryLimit: cfg.memoryLimit,
+    swapLimit: cfg.swapLimit,
+    diskQuota: storage.diskQuota,
+    filesystem: storage.filesystem,
+    backingStore: storage.backingStore,
+    autostart: cfg.autostart ?? false,
+    createdAt,
+    lastActionAt: new Date().toISOString(),
+  };
+}
+
 function parseLegacyLxcLsOutput(stdout: string): LxcContainer[] {
   const lines = stdout
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
-  if (lines.length <= 1) return [];
+  if (lines.length === 0) return [];
 
-  const rows = lines.slice(1);
+  const rows = lines.filter((line) => {
+    if (/^NAME\s+STATE\b/i.test(line)) return false;
+    if (/^[-=\s]+$/.test(line)) return false;
+    return true;
+  });
+
   return rows.map((line) => {
     const parts = line.split(/\s+/);
     const name = parts[0] ?? 'sem-nome';
     const state = mapStatus(parts[1]);
-    const rawIp = parts[2];
-    const runtimeIp = rawIp && rawIp !== '-' ? rawIp.replace(/,$/, '') : null;
-    const autostartCol = parts[3] === '1' || parts[3]?.toLowerCase() === 'yes';
+    const lastToken = parts.length >= 4 ? parts[parts.length - 1] : '';
+    const ipTokens = parts.length >= 4 ? parts.slice(2, -1) : parts.slice(2);
+    const firstValidIp = ipTokens
+      .map((tok) => tok.replace(/,$/, ''))
+      .find((tok) => tok && tok !== '-');
+    const runtimeIp = firstValidIp ?? null;
+    const autostartCol = lastToken === '1' || lastToken.toLowerCase() === 'yes';
     const storage = inspectLegacyRootdev(name);
     const cfg = inspectLegacyConfigSummary(name);
 
@@ -1446,20 +1571,72 @@ export const lxcService = {
     const driver = detectDriver();
 
     if (driver === 'lxc-legacy-cli') {
+      const lxcBaseDir = getConfiguredLxcBaseDir();
       try {
-        const { stdout } = await execFileAsync(
+        const { stdout } = await runLxcCommand(
+          'lxcService.listContainers',
           'lxc-ls',
-          ['-f', '-F', 'NAME,STATE,IPV4,AUTOSTART'],
-          { timeout: 8000 }
+          ['-P', lxcBaseDir, '-f', '-F', 'NAME,STATE,IPV4,AUTOSTART'],
+          8000,
+          'debug'
         );
         const containers = parseLegacyLxcLsOutput(stdout);
+        const listedNames = new Set(containers.map((c) => c.name));
+
+        // Reconcile against disk directories containing a config file so containers never go invisible
+        if (fs.existsSync(lxcBaseDir)) {
+          try {
+            const diskEntries = fs.readdirSync(lxcBaseDir, { withFileTypes: true });
+            const missingOnLs: string[] = [];
+            for (const ent of diskEntries) {
+              if (!ent.isDirectory()) continue;
+              if (!CONTAINER_NAME_REGEX.test(ent.name)) continue;
+              if (listedNames.has(ent.name)) continue;
+              const cfgFile = path.join(lxcBaseDir, ent.name, 'config');
+              if (fs.existsSync(cfgFile)) {
+                missingOnLs.push(ent.name);
+                containers.push(buildContainerFromDisk(ent.name, 'STOPPED'));
+              }
+            }
+            if (missingOnLs.length > 0) {
+              systemLogService.record({
+                level: 'warn',
+                category: 'lxc',
+                source: 'lxcService.listContainers',
+                message: `lxc-ls não retornou ${missingOnLs.length} contêiner(es) presente(s) em ${lxcBaseDir}; reconciliado diretamente pelo disco.`,
+                details: {
+                  lxcBaseDir,
+                  missingOnLs,
+                  listedByLxcLs: Array.from(listedNames),
+                },
+              });
+            }
+          } catch (scanErr) {
+            systemLogService.record({
+              level: 'warn',
+              category: 'lxc',
+              source: 'lxcService.listContainers',
+              message: `Não foi possível inspecionar diretório ${lxcBaseDir}: ${
+                scanErr instanceof Error ? scanErr.message : String(scanErr)
+              }`,
+            });
+          }
+        }
+
         return {
           driver,
           driverLabel: getDriverLabel(driver),
           containers,
         };
-      } catch {
-        // Fallback if unprivileged or daemon unavailable
+      } catch (err) {
+        systemLogService.record({
+          level: 'warn',
+          category: 'lxc',
+          source: 'lxcService.listContainers',
+          message: `Falha ao listar via lxc-ls (${lxcBaseDir}); aplicando fallback: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        });
       }
     }
 
@@ -1682,10 +1859,11 @@ export const lxcService = {
     const driver = detectDriver();
 
     if (driver === 'lxc-legacy-cli') {
+      const lxcBaseDir = getConfiguredLxcBaseDir();
       try {
         const { distro, release, variant } = parseImageRef(image);
         const hostArch = getHostLxcArch();
-        const args = ['-n', name, '-B', backingStore];
+        const args = ['-P', lxcBaseDir, '-n', name, '-B', backingStore];
         if (backingStore === 'loop' || backingStore === 'lvm') {
           args.push('--fssize', cliSize);
           if (filesystem !== 'dir') {
@@ -1719,7 +1897,21 @@ export const lxcService = {
           args.push('--force-cache', '--no-validate');
         }
 
-        await execFileAsync('lxc-create', args, { timeout: hasLocalCache ? 60000 : 120000 });
+        systemLogService.record({
+          level: 'info',
+          category: 'lxc',
+          source: 'lxcService.createContainer',
+          message: `Iniciando criação do contêiner LXC "${name}" (${distro}:${release}/${hostArch}, backing=${backingStore}, cacheLocal=${hasLocalCache}).`,
+          details: { name, distro, release, hostArch, variant, backingStore, filesystem, cliSize, lxcBaseDir, hasLocalCache },
+        });
+
+        await runLxcCommand(
+          'lxc-create',
+          'lxc-create',
+          args,
+          hasLocalCache ? 90000 : 180000,
+          'info'
+        );
         logService.recordLifecycleEvent(
           name,
           'stdout',
@@ -1776,15 +1968,22 @@ export const lxcService = {
           if (fs.existsSync(rootdevImg)) {
             const mountTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lxc-net-'));
             try {
-              await execFileAsync('mount', ['-o', 'loop', rootdevImg, mountTmp], {
-                timeout: 10000,
-              });
+              await runLxcCommand('mount-loop', 'mount', ['-o', 'loop', rootdevImg, mountTmp], 10000, 'debug');
               configureGuestNetworkFiles(
                 mountTmp,
                 network.ipv4Cidr,
                 network.gateway,
                 network.dns
               );
+            } catch (mountErr) {
+              systemLogService.record({
+                level: 'warn',
+                category: 'lxc',
+                source: 'lxcService.createContainer',
+                message: `Contêiner "${name}" criado, mas falhou ao configurar rede estática no rootdev: ${
+                  mountErr instanceof Error ? mountErr.message : String(mountErr)
+                }`,
+              });
             } finally {
               await execFileAsync('umount', [mountTmp], { timeout: 10000 }).catch(() => {});
               fs.rmSync(mountTmp, { recursive: true, force: true });
@@ -1800,7 +1999,19 @@ export const lxcService = {
         }
 
         if (startAfterCreate) {
-          await execFileAsync('lxc-start', ['-n', name, '-d'], { timeout: 15000 });
+          try {
+            await runLxcCommand('lxc-start', 'lxc-start', ['-P', lxcBaseDir, '-n', name, '-d'], 15000, 'info');
+          } catch (startErr) {
+            const e = startErr as { stderr?: string; message?: string };
+            systemLogService.record({
+              level: 'error',
+              category: 'lxc',
+              source: 'lxcService.createContainer',
+              message: `Contêiner "${name}" foi criado em ${ctDir}, mas falhou ao iniciar automaticamente: ${
+                e.stderr?.trim() || e.message || String(startErr)
+              }`,
+            });
+          }
         }
 
         const list = await this.listContainers();
@@ -1820,8 +2031,46 @@ export const lxcService = {
             backingStore,
           };
         }
-      } catch {
-        // Fallback when running without root/host LXC access
+
+        systemLogService.record({
+          level: 'warn',
+          category: 'lxc',
+          source: 'lxcService.createContainer',
+          message: `Contêiner "${name}" criado, mas não apareceu na consulta imediata de lxc-ls; retornando registro direto do disco.`,
+          details: { name, ctDir, configExists: fs.existsSync(configPath) },
+        });
+        return {
+          ...buildContainerFromDisk(name, 'STOPPED'),
+          image: `${distro}:${release}`,
+          bridge: network.bridge,
+          gateway: network.gateway,
+          dns: network.dns,
+          cpuLimit,
+          memoryLimit: ram.label,
+          swapLimit: swap.label,
+          diskQuota: backingStore === 'dir' ? 'Compartilhada' : diskQuota,
+          filesystem,
+          backingStore,
+        };
+      } catch (err) {
+        const e = err as { stderr?: string; stdout?: string; message?: string };
+        const detail = e.stderr?.trim() || e.message || String(err);
+        systemLogService.record({
+          level: 'error',
+          category: 'lxc',
+          source: 'lxcService.createContainer',
+          message: `Erro ao criar contêiner LXC "${name}": ${detail}`,
+          stderr: e.stderr?.trim(),
+          stdout: e.stdout?.trim(),
+          details: { name, image, backingStore, filesystem, isRoot: isRunningAsRoot(), lxcBaseDir },
+        });
+        if (isRunningAsRoot()) {
+          throw new LxcValidationError(
+            `Falha ao criar contêiner LXC "${name}" no host: ${detail.slice(0, 320)}`,
+            500
+          );
+        }
+        // Fallback only when running unprivileged in preview without host LXC access
       }
     }
 

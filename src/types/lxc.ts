@@ -755,6 +755,77 @@ export interface BatchImageUpdateResult {
   results: BatchImageUpdateItem[];
 }
 
+export type SystemLogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+export type SystemLogCategory =
+  | 'lxc'
+  | 'docker'
+  | 'api'
+  | 'firewall'
+  | 'files'
+  | 'auth'
+  | 'system';
+
+export interface SystemLogEntry {
+  id: string;
+  timestamp: string;
+  level: SystemLogLevel;
+  category: SystemLogCategory;
+  source: string;
+  message: string;
+  command?: string;
+  exitCode?: number | null;
+  durationMs?: number;
+  stdout?: string;
+  stderr?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface SystemLogsResponse {
+  entries: SystemLogEntry[];
+  totalBuffered: number;
+  logFilePath: string;
+}
+
+export interface LxcDiagnosticCommandOutput {
+  label: string;
+  command: string;
+  ok: boolean;
+  exitCode: number | null;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface SystemDiagnosticsReport {
+  generatedAt: string;
+  hostname: string;
+  platform: string;
+  release: string;
+  arch: string;
+  nodeVersion: string;
+  uid: number | null;
+  gid: number | null;
+  isRoot: boolean;
+  cwd: string;
+  lxcDriver: string;
+  lxcDriverLabel: string;
+  lxcPath: string;
+  lxcConfContent: string | null;
+  lxcDefaultConfContent: string | null;
+  lxcPathEntries: string[];
+  varLibLxcEntries: string[];
+  lxcLogFiles: Array<{ name: string; sizeBytes: number; mtime: string; tail: string }>;
+  commands: LxcDiagnosticCommandOutput[];
+  recentLogsCount: number;
+}
+
+export interface SystemDiagnosticsResponse {
+  report: SystemDiagnosticsReport;
+  textReport: string;
+}
+
+
 
 
 

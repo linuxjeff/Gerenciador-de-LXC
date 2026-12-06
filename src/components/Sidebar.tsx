@@ -8,6 +8,7 @@ import {
   KeyRound,
   LogOut,
   Moon,
+  ScrollText,
   Server,
   Shield,
   Sun,
@@ -24,6 +25,7 @@ export type NavSection =
   | 'images'
   | 'firewall'
   | 'server'
+  | 'logs'
   | 'files'
   | 'users'
   | 'manual';
@@ -111,6 +113,13 @@ export function Sidebar({
     },
     { id: 'firewall', label: 'Firewall', icon: Shield, visible: permissions.firewallView },
     { id: 'server', label: 'Servidor', icon: Server, visible: permissions.hostView },
+    {
+      id: 'logs',
+      label: 'Logs',
+      icon: ScrollText,
+      visible:
+        allowedContainers === null && (permissions.hostView || permissions.containersLogs),
+    },
     { id: 'files', label: 'Arquivos', icon: FolderUp, visible: permissions.filesRead },
     { id: 'users', label: 'Usuários', icon: Users, visible: permissions.usersManage },
     { id: 'manual', label: 'Manual', icon: BookOpen, visible: true },

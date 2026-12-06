@@ -53,6 +53,11 @@ const MANUAL_SECTIONS: readonly ManualSection[] = [
         term: 'Contêineres LXC',
         detail: '/var/lib/lxc/<nome>/ (nunca modificados ou apagados pela reinstalação do painel).',
       },
+      {
+        term: 'Logs detalhados e diagnóstico (aba Logs)',
+        detail:
+          'Registra comandos LXC/Docker, stdout/stderr e eventos HTTP em /var/log/gerenciador-lxc/panel.jsonl (com limite rotativo) e permite copiar ou baixar um relatório completo de diagnóstico LXC em 1 clique.',
+      },
     ],
   },
   {

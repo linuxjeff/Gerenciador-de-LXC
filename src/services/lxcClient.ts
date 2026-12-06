@@ -30,6 +30,8 @@ import type {
   ManagedUser,
   NetworkDefaultsResponse,
   PullLxcImagePayload,
+  SystemDiagnosticsResponse,
+  SystemLogsResponse,
   UpdateContainerConfigPayload,
   UpdateDockerContainerPayload,
   UpdateDockerDaemonConfigPayload,
@@ -619,6 +621,31 @@ export const lxcClient = {
     return requestJson<BatchImageUpdateResult>('/api/docker/images/update-all', {
       method: 'POST',
     });
+  },
+
+  getSystemLogs(params?: {
+    category?: string;
+    level?: string;
+    search?: string;
+    limit?: number;
+  }): Promise<SystemLogsResponse> {
+    const query = new URLSearchParams();
+    if (params?.category && params.category !== 'all') query.set('category', params.category);
+    if (params?.level && params.level !== 'all') query.set('level', params.level);
+    if (params?.search?.trim()) query.set('search', params.search.trim());
+    if (params?.limit) query.set('limit', String(params.limit));
+    const qs = query.toString();
+    return requestJson<SystemLogsResponse>(`/api/system/logs${qs ? `?${qs}` : ''}`);
+  },
+
+  clearSystemLogs(): Promise<{ cleared: boolean }> {
+    return requestJson<{ cleared: boolean }>('/api/system/logs', {
+      method: 'DELETE',
+    });
+  },
+
+  getSystemDiagnostics(): Promise<SystemDiagnosticsResponse> {
+    return requestJson<SystemDiagnosticsResponse>('/api/system/diagnostics');
   },
 };
 

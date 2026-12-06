@@ -12,6 +12,7 @@ import { FileTransferView } from './components/FileTransferView.tsx';
 import { FirewallView } from './components/FirewallView.tsx';
 import { ForcePasswordChangeScreen } from './components/ForcePasswordChangeScreen.tsx';
 import { ImagesView } from './components/ImagesView.tsx';
+import { LogsView } from './components/LogsView.tsx';
 import { LxcView } from './components/LxcView.tsx';
 import { ServerMonitorView } from './components/ServerMonitorView.tsx';
 import { Sidebar, type NavSection } from './components/Sidebar.tsx';
@@ -49,6 +50,7 @@ const SECTION_LABELS: Record<NavSection, string> = {
   images: 'Imagens',
   firewall: 'Firewall',
   server: 'Servidor',
+  logs: 'Logs e Diagnóstico',
   files: 'Arquivos',
   users: 'Usuários',
   manual: 'Manual do Sistema',
@@ -69,6 +71,11 @@ function isSectionAllowed(section: NavSection, user: AuthUser): boolean {
       return user.permissions.firewallView;
     case 'server':
       return user.permissions.hostView;
+    case 'logs':
+      return (
+        user.allowedContainers === null &&
+        (user.permissions.hostView || user.permissions.containersLogs)
+      );
     case 'files':
       return user.permissions.filesRead;
     case 'users':
@@ -576,6 +583,10 @@ export default function App() {
                 setActiveSection('files');
               }}
             />
+          ) : activeSection === 'logs' &&
+            authUser.allowedContainers === null &&
+            (authUser.permissions.hostView || authUser.permissions.containersLogs) ? (
+            <LogsView permissions={authUser.permissions} />
           ) : activeSection === 'files' && authUser.permissions.filesRead ? (
             <FileTransferView
               containers={containers}

@@ -12,12 +12,13 @@ import { logService } from './src/server/logService.ts';
 import { LxcValidationError, lxcService } from './src/server/lxcService.ts';
 import { lxcSystemService } from './src/server/lxcSystemService.ts';
 import { mdnsService } from './src/server/mdnsService.ts';
+import { systemLogService } from './src/server/systemLogService.ts';
 import {
   attachDockerTerminalSession,
   attachHostTerminalSession,
   attachTerminalSession,
 } from './src/server/terminalService.ts';
-import type { AuthUser, FileTargetKind, PermissionKey } from './src/types/lxc.ts';
+import type { AuthUser, FileTargetKind, PermissionKey, SystemLogCategory } from './src/types/lxc.ts';
 
 const PORT = Number(process.env.LXC_PANEL_PORT) || 3000;
 const RELEASE_DIR = path.resolve(process.cwd(), 'release');
@@ -174,6 +175,80 @@ async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
   app.use(express.json({ limit: '1mb' }));
+
+  app.use((req: AuthenticatedRequest, res, next) => {
+    const urlPath = req.path || req.originalUrl || '';
+    if (
+      !urlPath.startsWith('/api/') ||
+      urlPath === '/api/health' ||
+      urlPath === '/api/host/metrics' ||
+      urlPath.startsWith('/api/system/logs')
+    ) {
+      next();
+      return;
+    }
+
+    const startedAt = Date.now();
+    let capturedError: string | undefined;
+    const originalJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (body && typeof body === 'object' && 'error' in (body as Record<string, unknown>)) {
+        const errVal = (body as Record<string, unknown>).error;
+        if (typeof errVal === 'string') {
+          capturedError = errVal;
+        }
+      }
+      return originalJson(body);
+    }) as typeof res.json;
+
+    res.on('finish', () => {
+      const durationMs = Date.now() - startedAt;
+      const status = res.statusCode;
+      const method = req.method.toUpperCase();
+      const isMutation = method !== 'GET' && method !== 'HEAD';
+      const isKeyRead =
+        urlPath === '/api/containers' ||
+        urlPath === '/api/lxc/overview' ||
+        urlPath === '/api/docker/overview';
+
+      if (status < 400 && !isMutation && !isKeyRead) {
+        return;
+      }
+
+      const category: SystemLogCategory = urlPath.startsWith('/api/docker')
+        ? 'docker'
+        : urlPath.startsWith('/api/containers') || urlPath.startsWith('/api/lxc')
+          ? 'lxc'
+          : urlPath.startsWith('/api/firewall')
+            ? 'firewall'
+            : urlPath.startsWith('/api/files')
+              ? 'files'
+              : urlPath.startsWith('/api/auth') || urlPath.startsWith('/api/users')
+                ? 'auth'
+                : 'api';
+
+      const level = status >= 500 ? 'error' : status >= 400 ? 'warn' : isMutation ? 'info' : 'debug';
+
+      systemLogService.record({
+        level,
+        category,
+        source: `${method} ${urlPath}`,
+        message: capturedError
+          ? `${method} ${urlPath} -> HTTP ${status}: ${capturedError}`
+          : `${method} ${urlPath} -> HTTP ${status} (${durationMs}ms)`,
+        durationMs,
+        details: {
+          method,
+          path: urlPath,
+          statusCode: status,
+          user: req.authUser?.username ?? null,
+          scoped: req.authUser ? req.authUser.allowedContainers !== null : null,
+        },
+      });
+    });
+
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'gerenciador-de-lxc' });
@@ -1398,6 +1473,104 @@ async function startServer() {
     }
   );
 
+  // System & Diagnostic Logs (global administrators / operators with hostView or containersLogs)
+  app.get(
+    '/api/system/logs',
+    requireAuth,
+    requireAnyPermission('hostView', 'containersLogs'),
+    (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a um contêiner específico não podem acessar logs globais do sistema.',
+        });
+        return;
+      }
+      const result = systemLogService.list({
+        category: typeof req.query.category === 'string' ? req.query.category : undefined,
+        level: typeof req.query.level === 'string' ? req.query.level : undefined,
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        limit: typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined,
+      });
+      res.json(result);
+    }
+  );
+
+  app.get(
+    '/api/system/logs/stream',
+    requireAuth,
+    requireAnyPermission('hostView', 'containersLogs'),
+    (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a um contêiner específico não podem acessar logs globais do sistema.',
+        });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders();
+
+      const unsubscribe = systemLogService.subscribe((entry) => {
+        res.write(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
+      });
+
+      const keepAliveTimer = setInterval(() => {
+        res.write(': keepalive\n\n');
+      }, 25000);
+
+      req.on('close', () => {
+        clearInterval(keepAliveTimer);
+        unsubscribe();
+        res.end();
+      });
+    }
+  );
+
+  app.delete(
+    '/api/system/logs',
+    requireAuth,
+    requireAnyPermission('usersManage', 'containersConfig', 'hostTerminal'),
+    (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a um contêiner específico não podem limpar logs globais do sistema.',
+        });
+        return;
+      }
+      systemLogService.clear();
+      res.json({ cleared: true });
+    }
+  );
+
+  app.get(
+    '/api/system/diagnostics',
+    requireAuth,
+    requireAnyPermission('hostView', 'containersLogs'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a um contêiner específico não podem executar diagnóstico global do sistema.',
+        });
+        return;
+      }
+      try {
+        const list = await lxcService.listContainers();
+        const diagnostics = await systemLogService.collectDiagnostics(
+          list.driver,
+          list.driverLabel
+        );
+        res.json(diagnostics);
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao coletar diagnóstico do sistema.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1531,6 +1704,18 @@ async function startServer() {
     void firewallService.syncAll();
     const mdns = mdnsService.getStatus();
     console.log(`Gerenciador de LXC em execução na porta ${PORT} (mDNS: ${mdns.url})`);
+    systemLogService.record({
+      level: 'info',
+      category: 'system',
+      source: 'server.start',
+      message: `Gerenciador de LXC iniciado na porta ${PORT} (mDNS: ${mdns.url}).`,
+      details: {
+        port: PORT,
+        node: process.version,
+        uid: typeof process.getuid === 'function' ? process.getuid() : null,
+        mdnsUrl: mdns.url,
+      },
+    });
   });
 
   const handleShutdown = () => {
