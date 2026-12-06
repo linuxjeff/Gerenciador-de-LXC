@@ -8,6 +8,10 @@ export const ALL_PERMISSION_KEYS: readonly PermissionKey[] = [
   'containersDelete',
   'containersLogs',
   'containersTerminal',
+  'dockerView',
+  'dockerManage',
+  'dockerTerminal',
+  'dockerConfig',
   'firewallView',
   'firewallManage',
   'hostView',
@@ -25,6 +29,10 @@ export const FULL_ADMIN_PERMISSIONS: UserPermissions = {
   containersDelete: true,
   containersLogs: true,
   containersTerminal: true,
+  dockerView: true,
+  dockerManage: true,
+  dockerTerminal: true,
+  dockerConfig: true,
   firewallView: true,
   firewallManage: true,
   hostView: true,
@@ -42,6 +50,10 @@ export const SINGLE_CONTAINER_OWNER_PERMISSIONS: UserPermissions = {
   containersDelete: false,
   containersLogs: true,
   containersTerminal: true,
+  dockerView: false,
+  dockerManage: false,
+  dockerTerminal: false,
+  dockerConfig: false,
   firewallView: true,
   firewallManage: true,
   hostView: false,
@@ -59,6 +71,10 @@ export const EMPTY_PERMISSIONS: UserPermissions = {
   containersDelete: false,
   containersLogs: false,
   containersTerminal: false,
+  dockerView: false,
+  dockerManage: false,
+  dockerTerminal: false,
+  dockerConfig: false,
   firewallView: false,
   firewallManage: false,
   hostView: false,
@@ -93,8 +109,8 @@ export const PERMISSION_PRESETS: readonly PermissionPreset[] = [
   },
   {
     id: 'operator',
-    label: 'Operador LXC',
-    description: 'Cria, opera, edita, configura firewall e transfere arquivos em contêineres.',
+    label: 'Operador LXC & Docker',
+    description: 'Cria, opera, edita contêineres LXC e Docker, configura firewall e transfere arquivos.',
     permissions: {
       containersView: true,
       containersCreate: true,
@@ -103,6 +119,10 @@ export const PERMISSION_PRESETS: readonly PermissionPreset[] = [
       containersDelete: false,
       containersLogs: true,
       containersTerminal: true,
+      dockerView: true,
+      dockerManage: true,
+      dockerTerminal: true,
+      dockerConfig: false,
       firewallView: true,
       firewallManage: true,
       hostView: true,
@@ -115,7 +135,7 @@ export const PERMISSION_PRESETS: readonly PermissionPreset[] = [
   {
     id: 'support',
     label: 'Suporte / Diagnóstico',
-    description: 'Visualiza recursos, firewall, logs, terminal de contêineres e baixa arquivos.',
+    description: 'Visualiza LXC, Docker, firewall, logs, terminal de contêineres e baixa arquivos.',
     permissions: {
       containersView: true,
       containersCreate: false,
@@ -124,6 +144,10 @@ export const PERMISSION_PRESETS: readonly PermissionPreset[] = [
       containersDelete: false,
       containersLogs: true,
       containersTerminal: true,
+      dockerView: true,
+      dockerManage: false,
+      dockerTerminal: true,
+      dockerConfig: false,
       firewallView: true,
       firewallManage: false,
       hostView: true,
@@ -136,7 +160,7 @@ export const PERMISSION_PRESETS: readonly PermissionPreset[] = [
   {
     id: 'viewer',
     label: 'Somente leitura',
-    description: 'Consulta contêineres, regras de firewall, métricas do servidor e arquivos.',
+    description: 'Consulta contêineres LXC e Docker, regras de firewall, métricas do servidor e arquivos.',
     permissions: {
       containersView: true,
       containersCreate: false,
@@ -145,6 +169,10 @@ export const PERMISSION_PRESETS: readonly PermissionPreset[] = [
       containersDelete: false,
       containersLogs: true,
       containersTerminal: false,
+      dockerView: true,
+      dockerManage: false,
+      dockerTerminal: false,
+      dockerConfig: false,
       firewallView: true,
       firewallManage: false,
       hostView: true,
@@ -209,6 +237,33 @@ export const PERMISSION_GROUPS: readonly PermissionGroupMeta[] = [
         key: 'containersTerminal',
         label: 'Terminal de contêiner',
         description: 'Abrir sessão interativa via lxc-attach dentro dos contêineres.',
+      },
+    ],
+  },
+  {
+    id: 'docker',
+    title: 'Contêineres Docker',
+    description: 'Gestão de contêineres, imagens, cotas de disco, recursos e configuração do daemon Docker.',
+    items: [
+      {
+        key: 'dockerView',
+        label: 'Visualizar contêineres e logs Docker',
+        description: 'Consultar contêineres Docker, uso de CPU/RAM/disco, imagens e stream de logs.',
+      },
+      {
+        key: 'dockerManage',
+        label: 'Criar, editar, operar e remover Docker',
+        description: 'Criar, iniciar, parar, editar recursos/disco, baixar imagens e remover contêineres Docker.',
+      },
+      {
+        key: 'dockerTerminal',
+        label: 'Terminal de contêiner Docker',
+        description: 'Abrir sessão interativa (docker exec) dentro de contêineres Docker.',
+      },
+      {
+        key: 'dockerConfig',
+        label: 'Configurar daemon e local de dados Docker',
+        description: 'Alterar data-root (/etc/docker/daemon.json), diretório padrão de volumes e storage driver.',
       },
     ],
   },
@@ -300,6 +355,9 @@ export function normalizePermissions(
     result.containersTerminal
   ) {
     result.containersView = true;
+  }
+  if (result.dockerManage || result.dockerTerminal || result.dockerConfig) {
+    result.dockerView = true;
   }
   if (result.firewallManage) {
     result.firewallView = true;

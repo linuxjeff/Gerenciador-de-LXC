@@ -6,6 +6,15 @@ export type ContainerFilesystem = 'ext4' | 'xfs' | 'btrfs' | 'dir';
 
 export type BackingStoreType = 'loop' | 'lvm' | 'dir' | 'btrfs' | 'zfs';
 
+export interface LxcResourceUsage {
+  cpuPercent: number;
+  memoryUsedBytes: number;
+  memoryLimitBytes: number | null;
+  memoryPercent: number | null;
+  diskUsedBytes: number;
+  diskQuotaBytes: number | null;
+}
+
 export interface LxcContainer {
   name: string;
   state: ContainerState;
@@ -22,6 +31,8 @@ export interface LxcContainer {
   filesystem: ContainerFilesystem;
   backingStore: BackingStoreType;
   autostart: boolean;
+  dataPath?: string;
+  usage?: LxcResourceUsage;
   createdAt: string;
   lastActionAt: string;
 }
@@ -67,6 +78,68 @@ export interface ContainersListResponse {
   driver: LxcDriverMode;
   driverLabel: string;
   containers: LxcContainer[];
+}
+
+export interface LxcCachedImage {
+  id: string;
+  distro: string;
+  release: string;
+  arch: string;
+  variant: string;
+  sizeBytes: number;
+  cachePath: string;
+  cachedAt: string;
+  inUseCount: number;
+}
+
+export interface LxcDaemonConfig {
+  lxcPath: string;
+  defaultBridge: string;
+  defaultNetType: LxcNetType;
+  defaultBackingStore: BackingStoreType;
+  defaultFilesystem: ContainerFilesystem;
+  defaultDiskQuota: string;
+  defaultMemoryLimit: string;
+  defaultCpuLimit: string;
+  defaultAutostart: boolean;
+  apparmorProfile: string;
+  logLevel: LxcLogLevel;
+  lxcConfPath: string;
+  defaultConfPath: string;
+  lxcInstalled: boolean;
+  lxcVersion: string | null;
+  lxcPathTotalBytes: number | null;
+  lxcPathUsedBytes: number | null;
+  lxcPathFreeBytes: number | null;
+}
+
+export interface LxcOverviewResponse {
+  driver: LxcDriverMode;
+  driverLabel: string;
+  daemonConfig: LxcDaemonConfig;
+  containers: LxcContainer[];
+  images: LxcCachedImage[];
+}
+
+export interface PullLxcImagePayload {
+  distro: string;
+  release: string;
+  arch?: string;
+  variant?: string;
+}
+
+export interface UpdateLxcDaemonConfigPayload {
+  lxcPath: string;
+  defaultBridge: string;
+  defaultNetType: LxcNetType;
+  defaultBackingStore: BackingStoreType;
+  defaultFilesystem: ContainerFilesystem;
+  defaultDiskQuota: string;
+  defaultMemoryLimit: string;
+  defaultCpuLimit: string;
+  defaultAutostart: boolean;
+  apparmorProfile: string;
+  logLevel: LxcLogLevel;
 }
 
 export type LogStreamChannel = 'stdout' | 'stderr' | 'system';
@@ -222,6 +295,10 @@ export interface UserPermissions {
   containersDelete: boolean;
   containersLogs: boolean;
   containersTerminal: boolean;
+  dockerView: boolean;
+  dockerManage: boolean;
+  dockerTerminal: boolean;
+  dockerConfig: boolean;
   firewallView: boolean;
   firewallManage: boolean;
   hostView: boolean;
@@ -467,5 +544,217 @@ export interface FileUploadResult {
   filename: string;
   sizeBytes: number;
 }
+
+export type DockerDriverMode = 'docker-cli' | 'docker-unavailable' | 'sandbox-store';
+
+export type DockerContainerState = 'RUNNING' | 'STOPPED' | 'PAUSED' | 'RESTARTING';
+
+export type DockerRestartPolicy = 'no' | 'always' | 'unless-stopped' | 'on-failure';
+
+export type DockerDiskQuotaMode = 'none' | 'loop-volume' | 'storage-opt';
+
+export interface DockerPortMapping {
+  id: string;
+  hostIp?: string;
+  hostPort: number;
+  containerPort: number;
+  protocol: 'tcp' | 'udp';
+}
+
+export interface DockerMountMapping {
+  id: string;
+  source: string;
+  target: string;
+  readOnly: boolean;
+}
+
+export interface DockerEnvVar {
+  id: string;
+  key: string;
+  value: string;
+}
+
+export interface DockerResourceUsage {
+  cpuPercent: number;
+  memoryUsedBytes: number;
+  memoryLimitBytes: number | null;
+  memoryPercent: number | null;
+  diskUsedBytes: number;
+  diskQuotaBytes: number | null;
+  netRxBytes: number;
+  netTxBytes: number;
+  pidsCurrent: number;
+}
+
+export interface DockerContainer {
+  id: string;
+  name: string;
+  image: string;
+  state: DockerContainerState;
+  statusText: string;
+  ipv4: string | null;
+  network: string;
+  restartPolicy: DockerRestartPolicy;
+  command: string;
+
+  // Configurable resource limits (matching LXC)
+  cpuLimit: string;
+  cpuWeight: number;
+  cpusetCpus: string;
+  memoryLimit: string;
+  swapLimit: string;
+  pidsLimit: string;
+  ioWeight: number;
+
+  // Configurable storage & disk quota
+  dataPath: string;
+  dataMountTarget: string;
+  diskQuota: string;
+  diskQuotaMode: DockerDiskQuotaMode;
+  mounts: DockerMountMapping[];
+
+  // Ports & environment
+  ports: DockerPortMapping[];
+  environmentVars: DockerEnvVar[];
+
+  // Live resource usage
+  usage: DockerResourceUsage;
+
+  createdAt: string;
+  lastActionAt: string;
+}
+
+export interface DockerImageInfo {
+  id: string;
+  repository: string;
+  tag: string;
+  sizeBytes: number;
+  createdAt: string;
+  inUseCount: number;
+}
+
+export interface DockerDaemonConfig {
+  dataRoot: string;
+  defaultDataBaseDir: string;
+  storageDriver: string;
+  storageDriverActive: string;
+  logMaxSize: string;
+  logMaxFile: string;
+  liveRestore: boolean;
+  daemonJsonPath: string;
+  dockerInstalled: boolean;
+  dockerVersion: string | null;
+  pquotaSupported: boolean;
+  dataRootTotalBytes: number | null;
+  dataRootUsedBytes: number | null;
+  dataRootFreeBytes: number | null;
+  daemonJsonPreview: string;
+}
+
+export interface DockerOverviewResponse {
+  driver: DockerDriverMode;
+  driverLabel: string;
+  daemonRunning: boolean;
+  daemonMessage: string | null;
+  daemonConfig: DockerDaemonConfig;
+  networks: string[];
+  containers: DockerContainer[];
+  images: DockerImageInfo[];
+}
+
+export interface CreateDockerContainerPayload {
+  name: string;
+  image: string;
+  restartPolicy?: DockerRestartPolicy;
+  command?: string;
+
+  cpuLimit?: string;
+  cpuWeight?: number;
+  cpusetCpus?: string;
+  memoryLimit?: string;
+  swapLimit?: string;
+  pidsLimit?: string;
+  ioWeight?: number;
+
+  dataPath?: string;
+  dataMountTarget?: string;
+  diskQuota?: string;
+  diskQuotaMode?: DockerDiskQuotaMode;
+  mounts?: DockerMountMapping[];
+
+  network?: string;
+  staticIpv4?: string;
+  ports?: DockerPortMapping[];
+  environmentVars?: DockerEnvVar[];
+  startAfterCreate?: boolean;
+}
+
+export interface UpdateDockerContainerPayload {
+  image?: string;
+  restartPolicy?: DockerRestartPolicy;
+  command?: string;
+
+  cpuLimit?: string;
+  cpuWeight?: number;
+  cpusetCpus?: string;
+  memoryLimit?: string;
+  swapLimit?: string;
+  pidsLimit?: string;
+  ioWeight?: number;
+
+  dataPath?: string;
+  dataMountTarget?: string;
+  diskQuota?: string;
+  diskQuotaMode?: DockerDiskQuotaMode;
+  mounts?: DockerMountMapping[];
+
+  network?: string;
+  staticIpv4?: string;
+  ports?: DockerPortMapping[];
+  environmentVars?: DockerEnvVar[];
+  recreateIfNeeded?: boolean;
+}
+
+export interface UpdateDockerDaemonConfigPayload {
+  dataRoot: string;
+  defaultDataBaseDir: string;
+  storageDriver: string;
+  logMaxSize: string;
+  logMaxFile: string;
+  liveRestore: boolean;
+  restartDaemon?: boolean;
+}
+
+export interface LxcImageUpdateResult {
+  image: LxcCachedImage;
+  updated: boolean;
+  message: string;
+}
+
+export interface DockerImageUpdateResult {
+  image: DockerImageInfo;
+  updated: boolean;
+  message: string;
+}
+
+export interface BatchImageUpdateItem {
+  id: string;
+  label: string;
+  engine: 'lxc' | 'docker';
+  updated: boolean;
+  ok: boolean;
+  message: string;
+}
+
+export interface BatchImageUpdateResult {
+  engine: 'lxc' | 'docker';
+  total: number;
+  updatedCount: number;
+  upToDateCount: number;
+  failedCount: number;
+  results: BatchImageUpdateItem[];
+}
+
+
 
 

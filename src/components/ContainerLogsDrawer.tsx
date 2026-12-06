@@ -10,10 +10,12 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getAccessToken } from '../services/lxcClient.ts';
-import type { ContainerLogEntry, LxcContainer, LogStreamChannel } from '../types/lxc.ts';
+import type { ContainerLogEntry, LogStreamChannel } from '../types/lxc.ts';
 
 interface ContainerLogsDrawerProps {
-  container: LxcContainer | null;
+  container: { name: string; state: string } | null;
+  streamPathPrefix?: string;
+  sourceSubtitle?: string;
   onClose: () => void;
   onStartContainer: (name: string) => void;
 }
@@ -58,6 +60,8 @@ function StreamChannelTag({ stream }: { stream: LogStreamChannel }) {
 
 export function ContainerLogsDrawer({
   container,
+  streamPathPrefix = '/api/containers',
+  sourceSubtitle = 'Console LXC e sistema',
   onClose,
   onStartContainer,
 }: ContainerLogsDrawerProps) {
@@ -98,7 +102,7 @@ export function ContainerLogsDrawer({
     setConnectionState('connecting');
 
     const seenIds = new Set<string>();
-    const url = `/api/containers/${encodeURIComponent(containerName)}/logs/stream`;
+    const url = `${streamPathPrefix}/${encodeURIComponent(containerName)}/logs/stream`;
     const controller = new AbortController();
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -193,7 +197,7 @@ export function ContainerLogsDrawer({
       if (reconnectTimer) clearTimeout(reconnectTimer);
       controller.abort();
     };
-  }, [containerName]);
+  }, [containerName, streamPathPrefix]);
 
   const filteredEntries = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -262,7 +266,7 @@ export function ContainerLogsDrawer({
             <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
               <span>{container.state === 'RUNNING' ? 'Em execução' : 'Parado'}</span>
               <span aria-hidden="true">·</span>
-              <span>Console LXC e sistema</span>
+              <span>{sourceSubtitle}</span>
               <span aria-hidden="true">·</span>
               {connectionState === 'connected' ? (
                 <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">

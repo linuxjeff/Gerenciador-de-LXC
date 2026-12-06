@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { WebSocket } from 'ws';
-import type { LxcContainer } from '../types/lxc.ts';
+import type { DockerContainer, LxcContainer } from '../types/lxc.ts';
+import { DockerValidationError, dockerService, validateDockerName } from './dockerService.ts';
 import { hostService } from './hostService.ts';
 import { logService } from './logService.ts';
 import { LxcValidationError, lxcService, validateContainerName } from './lxcService.ts';
@@ -34,6 +35,12 @@ if pid == 0:
     elif driver == "lxc-legacy-cli":
         os.execvp("lxc-attach", [
             "lxc-attach", "-n", name, "--",
+            "env", "TERM=xterm-256color", "LANG=C.UTF-8",
+            "/bin/sh", "-c", shell_cmd
+        ])
+    elif driver == "docker-cli":
+        os.execvp("docker", [
+            "docker", "exec", "-it", name,
             "env", "TERM=xterm-256color", "LANG=C.UTF-8",
             "/bin/sh", "-c", shell_cmd
         ])
@@ -839,3 +846,317 @@ export async function attachHostTerminalSession(
     }
   });
 }
+
+function runDockerPreviewCommand(container: DockerContainer, rawCmd: string): {
+  output: string;
+  clear?: boolean;
+  exit?: boolean;
+} {
+  const cmd = rawCmd.trim();
+  if (!cmd) return { output: '' };
+  const [bin, ...args] = cmd.split(/\s+/);
+  const argLine = args.join(' ');
+
+  switch (bin) {
+    case 'help':
+      return {
+        output: [
+          'Comandos disponíveis no terminal Docker (preview):',
+          '  hostname, whoami, id, uname -a, pwd, ls, env, df -h, free -h, ps aux, clear, exit',
+          '',
+          'Em produção no Debian 13, este terminal abre uma sessão PTY real via "docker exec -it".',
+        ].join('\r\n'),
+      };
+    case 'clear':
+      return { output: '', clear: true };
+    case 'exit':
+    case 'logout':
+      return { output: 'exit', exit: true };
+    case 'whoami':
+      return { output: 'root' };
+    case 'id':
+      return { output: 'uid=0(root) gid=0(root) groups=0(root)' };
+    case 'hostname':
+      return { output: container.name };
+    case 'pwd':
+      return { output: container.dataMountTarget || '/' };
+    case 'ls':
+      return { output: 'bin  data  etc  home  tmp  usr  var' };
+    case 'uname':
+      return {
+        output:
+          argLine === '-a'
+            ? `Linux ${container.name} 6.12.0-amd64 #1 SMP Debian 13 x86_64 Linux`
+            : 'Linux',
+      };
+    case 'df':
+      return {
+        output: [
+          'Filesystem      Size  Used Avail Use% Mounted on',
+          `overlay         ${container.diskQuota.padEnd(5)} ${formatMiB(container.usage.diskUsedBytes).padEnd(5)} ${container.diskQuota.padEnd(5)}  14% ${container.dataMountTarget}`,
+        ].join('\r\n'),
+      };
+    case 'free':
+      return {
+        output: [
+          '               total        used        free',
+          `Mem:           ${container.memoryLimit.padEnd(12)} ${formatMiB(container.usage.memoryUsedBytes).padEnd(11)} ${container.memoryLimit}`,
+          `Swap:          ${container.swapLimit.padEnd(12)} 0M          ${container.swapLimit}`,
+        ].join('\r\n'),
+      };
+    case 'ps':
+      return {
+        output: [
+          'PID   USER     TIME  COMMAND',
+          `    1 root      0:01 ${container.command || container.image}`,
+          '   24 root      0:00 /bin/sh',
+        ].join('\r\n'),
+      };
+    case 'env':
+      return {
+        output: [
+          `HOSTNAME=${container.name}`,
+          'TERM=xterm-256color',
+          `DOCKER_IMAGE=${container.image}`,
+          `DATA_MOUNT=${container.dataMountTarget}`,
+          ...container.environmentVars.map((e) => `${e.key}=${e.value}`),
+        ].join('\r\n'),
+      };
+    default:
+      return {
+        output: `sh: ${bin}: no modo preview estão disponíveis comandos de inspeção (digite "help"). No Debian 13 real o shell completo é executado via docker exec -it.`,
+      };
+  }
+}
+
+export async function attachDockerTerminalSession(
+  ws: WebSocket,
+  rawName: string,
+  initialCols = 80,
+  initialRows = 24
+): Promise<void> {
+  let name: string;
+  try {
+    name = validateDockerName(rawName);
+  } catch (error) {
+    sendJson(ws, {
+      type: 'error',
+      message: error instanceof Error ? error.message : 'Nome de contêiner Docker inválido.',
+    });
+    ws.close(1008, 'Invalid container name');
+    return;
+  }
+
+  let context: Awaited<ReturnType<typeof dockerService.getStreamContext>>;
+  try {
+    context = await dockerService.getStreamContext(name);
+  } catch (error) {
+    const message =
+      error instanceof DockerValidationError
+        ? error.message
+        : 'Não foi possível localizar o contêiner Docker.';
+    sendJson(ws, { type: 'error', message });
+    ws.close(1008, 'Container lookup failed');
+    return;
+  }
+
+  const { driver, container } = context;
+
+  if (container.state !== 'RUNNING') {
+    sendJson(ws, {
+      type: 'stopped',
+      message: `O contêiner Docker "${container.name}" está parado. Inicie-o para abrir o terminal.`,
+    });
+    return;
+  }
+
+  const cols = clampDim(initialCols, 20, 400, 80);
+  const rows = clampDim(initialRows, 5, 200, 24);
+
+  if (driver === 'docker-cli') {
+    let child: ChildProcess | null = null;
+    let closed = false;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (child && !child.killed) {
+        child.kill('SIGTERM');
+        setTimeout(() => {
+          if (child && !child.killed) {
+            child.kill('SIGKILL');
+          }
+        }, 1200);
+      }
+    };
+
+    try {
+      child = spawn(
+        'python3',
+        ['-u', '-c', PYTHON_PTY_BRIDGE, 'docker-cli', container.name, String(cols), String(rows)],
+        {
+          shell: false,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            TERM: 'xterm-256color',
+            LANG: 'C.UTF-8',
+          },
+        }
+      );
+
+      logService.recordDockerLifecycleEvent(
+        container.name,
+        'system',
+        `[terminal] Sessão interativa aberta (docker exec -it).`,
+        'console'
+      );
+
+      sendJson(ws, {
+        type: 'ready',
+        driver,
+        containerName: container.name,
+        ptyMode: 'live-pty',
+      });
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        sendJson(ws, { type: 'output', data: chunk.toString('utf-8') });
+      });
+
+      child.stderr?.on('data', (chunk: Buffer) => {
+        sendJson(ws, { type: 'output', data: chunk.toString('utf-8') });
+      });
+
+      child.on('exit', (code) => {
+        if (!closed) {
+          sendJson(ws, {
+            type: 'exit',
+            code,
+            message: `Sessão docker exec encerrada (código ${code ?? 0}).`,
+          });
+        }
+        cleanup();
+      });
+
+      child.on('error', (err) => {
+        sendJson(ws, {
+          type: 'error',
+          message: `Falha ao abrir PTY do contêiner Docker: ${err.message}`,
+        });
+        cleanup();
+      });
+
+      ws.on('message', (raw) => {
+        if (closed || !child?.stdin?.writable) return;
+        try {
+          const parsed = JSON.parse(raw.toString('utf-8')) as ClientTerminalMessage;
+          if (parsed.type === 'input' && typeof parsed.data === 'string') {
+            child.stdin.write(JSON.stringify({ t: 'i', d: parsed.data.slice(0, 8192) }) + '\n');
+          } else if (parsed.type === 'resize') {
+            const c = clampDim(parsed.cols, 20, 400, 80);
+            const r = clampDim(parsed.rows, 5, 200, 24);
+            child.stdin.write(JSON.stringify({ t: 'r', c, r }) + '\n');
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      });
+
+      ws.on('close', cleanup);
+      ws.on('error', cleanup);
+      return;
+    } catch (err) {
+      cleanup();
+      sendJson(ws, {
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Erro ao iniciar PTY Docker.',
+      });
+      return;
+    }
+  }
+
+  // Sandbox preview interactive Docker shell
+  let lineBuffer = '';
+  const history: string[] = [];
+  let historyIdx = -1;
+  const prompt = `\r\n\x1b[1;36mroot@${container.name}\x1b[0m:\x1b[1;34m${container.dataMountTarget}\x1b[0m# `;
+
+  sendJson(ws, {
+    type: 'ready',
+    driver,
+    containerName: container.name,
+    ptyMode: 'preview-shell',
+  });
+
+  sendJson(ws, {
+    type: 'output',
+    data: [
+      `\x1b[36mConectado ao contêiner Docker ${container.name} (${container.image} · ${container.ipv4 ?? container.network})\x1b[0m`,
+      `\x1b[33mModo preview — no Debian 13 real este terminal abre "docker exec -it ${container.name}".\x1b[0m`,
+      `Digite \x1b[1mhelp\x1b[0m para testar comandos de inspeção.`,
+    ].join('\r\n') + prompt,
+  });
+
+  ws.on('message', (raw) => {
+    try {
+      const parsed = JSON.parse(raw.toString('utf-8')) as ClientTerminalMessage;
+      if (parsed.type !== 'input' || typeof parsed.data !== 'string') return;
+      const input = parsed.data.slice(0, 4096);
+
+      if (input === '\x1b[A') {
+        if (history.length === 0) return;
+        historyIdx = historyIdx <= 0 ? history.length - 1 : historyIdx - 1;
+        const prevCmd = history[historyIdx] ?? '';
+        const clearLine = '\b \b'.repeat(lineBuffer.length);
+        lineBuffer = prevCmd;
+        sendJson(ws, { type: 'output', data: clearLine + prevCmd });
+        return;
+      }
+
+      for (const ch of input) {
+        if (ch === '\r' || ch === '\n') {
+          const executed = lineBuffer;
+          lineBuffer = '';
+          historyIdx = -1;
+          if (executed.trim()) {
+            history.push(executed.trim());
+            if (history.length > 50) history.shift();
+          }
+          const result = runDockerPreviewCommand(container, executed);
+          if (result.clear) {
+            sendJson(ws, {
+              type: 'output',
+              data: '\x1b[2J\x1b[H' + prompt.replace(/^\r\n/, ''),
+            });
+            continue;
+          }
+          if (result.exit) {
+            sendJson(ws, { type: 'output', data: '\r\nexit\r\n' });
+            sendJson(ws, {
+              type: 'exit',
+              code: 0,
+              message: 'Sessão encerrada pelo usuário.',
+            });
+            return;
+          }
+          const body = result.output ? `\r\n${result.output}` : '';
+          sendJson(ws, { type: 'output', data: `${body}${prompt}` });
+        } else if (ch === '\x7f' || ch === '\b') {
+          if (lineBuffer.length > 0) {
+            lineBuffer = lineBuffer.slice(0, -1);
+            sendJson(ws, { type: 'output', data: '\b \b' });
+          }
+        } else if (ch === '\x03') {
+          lineBuffer = '';
+          sendJson(ws, { type: 'output', data: `^C${prompt}` });
+        } else if (ch >= ' ') {
+          lineBuffer += ch;
+          sendJson(ws, { type: 'output', data: ch });
+        }
+      }
+    } catch {
+      // Ignore malformed frame
+    }
+  });
+}
+

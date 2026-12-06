@@ -1,0 +1,2621 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type {
+  BatchImageUpdateItem,
+  BatchImageUpdateResult,
+  CreateDockerContainerPayload,
+  DockerContainer,
+  DockerContainerState,
+  DockerDaemonConfig,
+  DockerDiskQuotaMode,
+  DockerDriverMode,
+  DockerEnvVar,
+  DockerImageInfo,
+  DockerImageUpdateResult,
+  DockerMountMapping,
+  DockerOverviewResponse,
+  DockerPortMapping,
+  DockerResourceUsage,
+  DockerRestartPolicy,
+  UpdateDockerContainerPayload,
+  UpdateDockerDaemonConfigPayload,
+} from '../types/lxc.ts';
+import { logService } from './logService.ts';
+import { lxcService } from './lxcService.ts';
+
+const execFileAsync = promisify(execFile);
+
+const DOCKER_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/;
+const IMAGE_REF_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,180}$/;
+const ENV_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const CPUSET_REGEX = /^[0-9]+([,-][0-9]+)*$/;
+const IPV4_REGEX =
+  /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const LOG_SIZE_REGEX = /^[1-9][0-9]{0,4}[kmgKMG]$/;
+const LOG_FILE_REGEX = /^[1-9][0-9]{0,2}$/;
+
+const ALLOWED_RESTART_POLICIES: readonly DockerRestartPolicy[] = [
+  'no',
+  'always',
+  'unless-stopped',
+  'on-failure',
+];
+const ALLOWED_STORAGE_DRIVERS = ['overlay2', 'btrfs', 'zfs', 'vfs', 'fuse-overlayfs'] as const;
+const FORBIDDEN_HOST_PATHS = new Set([
+  '/',
+  '/bin',
+  '/boot',
+  '/dev',
+  '/etc',
+  '/etc/gerenciador-lxc',
+  '/lib',
+  '/lib64',
+  '/proc',
+  '/root/.ssh',
+  '/run',
+  '/sbin',
+  '/sys',
+  '/usr',
+]);
+
+const DAEMON_JSON_PATH = '/etc/docker/daemon.json';
+
+export class DockerValidationError extends Error {
+  statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'DockerValidationError';
+    this.statusCode = statusCode;
+  }
+}
+
+interface StoredContainerMeta {
+  dataPath: string;
+  dataMountTarget: string;
+  diskQuota: string;
+  diskQuotaMode: DockerDiskQuotaMode;
+  loopImagePath?: string;
+  cpuWeight: number;
+  ioWeight: number;
+  cpusetCpus: string;
+  pidsLimit: string;
+}
+
+interface StoredSandboxDaemon {
+  dataRoot: string;
+  defaultDataBaseDir: string;
+  storageDriver: string;
+  logMaxSize: string;
+  logMaxFile: string;
+  liveRestore: boolean;
+}
+
+interface StoredDockerStateFile {
+  schemaVersion: 1;
+  defaultDataBaseDir: string;
+  containerMeta: Record<string, StoredContainerMeta>;
+  sandboxDaemon: StoredSandboxDaemon;
+  sandboxContainers: DockerContainer[];
+  sandboxImages: DockerImageInfo[];
+}
+
+function resolveStateFilePath(): string {
+  const custom = process.env.LXC_DOCKER_STATE_FILE?.trim();
+  if (custom) {
+    return path.resolve(custom);
+  }
+  if (fs.existsSync('/etc/gerenciador-lxc')) {
+    return '/etc/gerenciador-lxc/docker.json';
+  }
+  return path.resolve(process.cwd(), '.lxc-docker-state.json');
+}
+
+function buildDefaultSandboxState(): StoredDockerStateFile {
+  const now = new Date().toISOString();
+  const earlier = new Date(Date.now() - 1000 * 60 * 60 * 24 * 5).toISOString();
+  return {
+    schemaVersion: 1,
+    defaultDataBaseDir: '/srv/docker/containers',
+    containerMeta: {},
+    sandboxDaemon: {
+      dataRoot: '/var/lib/docker',
+      defaultDataBaseDir: '/srv/docker/containers',
+      storageDriver: 'overlay2',
+      logMaxSize: '10m',
+      logMaxFile: '3',
+      liveRestore: true,
+    },
+    sandboxContainers: [
+      {
+        id: 'dck-a1f2b3c4d5e6',
+        name: 'nginx-proxy',
+        image: 'nginx:alpine',
+        state: 'RUNNING',
+        statusText: 'Up 5 days',
+        ipv4: '172.17.0.2',
+        network: 'bridge',
+        restartPolicy: 'unless-stopped',
+        command: 'nginx -g "daemon off;"',
+        cpuLimit: '1 vCPU',
+        cpuWeight: 1024,
+        cpusetCpus: '',
+        memoryLimit: '256 MB',
+        swapLimit: '128 MB',
+        pidsLimit: '128',
+        ioWeight: 500,
+        dataPath: '/srv/docker/containers/nginx-proxy',
+        dataMountTarget: '/usr/share/nginx/html',
+        diskQuota: '5G',
+        diskQuotaMode: 'loop-volume',
+        mounts: [
+          {
+            id: 'mnt-nginx-conf',
+            source: '/srv/docker/containers/nginx-proxy/conf.d',
+            target: '/etc/nginx/conf.d',
+            readOnly: false,
+          },
+        ],
+        ports: [
+          { id: 'prt-8080', hostPort: 8080, containerPort: 80, protocol: 'tcp' },
+          { id: 'prt-8443', hostPort: 8443, containerPort: 443, protocol: 'tcp' },
+        ],
+        environmentVars: [{ id: 'env-tz-1', key: 'TZ', value: 'America/Sao_Paulo' }],
+        usage: {
+          cpuPercent: 1.4,
+          memoryUsedBytes: 28 * 1024 * 1024,
+          memoryLimitBytes: 256 * 1024 * 1024,
+          memoryPercent: 10.9,
+          diskUsedBytes: 420 * 1024 * 1024,
+          diskQuotaBytes: 5 * 1024 * 1024 * 1024,
+          netRxBytes: 148 * 1024 * 1024,
+          netTxBytes: 312 * 1024 * 1024,
+          pidsCurrent: 6,
+        },
+        createdAt: earlier,
+        lastActionAt: earlier,
+      },
+      {
+        id: 'dck-f9e8d7c6b5a4',
+        name: 'postgres-app',
+        image: 'postgres:16-alpine',
+        state: 'RUNNING',
+        statusText: 'Up 3 days',
+        ipv4: '172.17.0.3',
+        network: 'bridge',
+        restartPolicy: 'always',
+        command: 'docker-entrypoint.sh postgres',
+        cpuLimit: '1.5 vCPUs',
+        cpuWeight: 1024,
+        cpusetCpus: '0-1',
+        memoryLimit: '768 MB',
+        swapLimit: '256 MB',
+        pidsLimit: '256',
+        ioWeight: 700,
+        dataPath: '/srv/docker/containers/postgres-app',
+        dataMountTarget: '/var/lib/postgresql/data',
+        diskQuota: '20G',
+        diskQuotaMode: 'loop-volume',
+        mounts: [],
+        ports: [{ id: 'prt-5432', hostPort: 5432, containerPort: 5432, protocol: 'tcp' }],
+        environmentVars: [
+          { id: 'env-pg-db', key: 'POSTGRES_DB', value: 'app_prod' },
+          { id: 'env-pg-user', key: 'POSTGRES_USER', value: 'app' },
+        ],
+        usage: {
+          cpuPercent: 4.8,
+          memoryUsedBytes: 214 * 1024 * 1024,
+          memoryLimitBytes: 768 * 1024 * 1024,
+          memoryPercent: 27.9,
+          diskUsedBytes: 2.8 * 1024 * 1024 * 1024,
+          diskQuotaBytes: 20 * 1024 * 1024 * 1024,
+          netRxBytes: 64 * 1024 * 1024,
+          netTxBytes: 91 * 1024 * 1024,
+          pidsCurrent: 19,
+        },
+        createdAt: earlier,
+        lastActionAt: now,
+      },
+      {
+        id: 'dck-112233445566',
+        name: 'redis-cache',
+        image: 'redis:7-alpine',
+        state: 'STOPPED',
+        statusText: 'Exited (0) 2 hours ago',
+        ipv4: null,
+        network: 'bridge',
+        restartPolicy: 'unless-stopped',
+        command: 'redis-server --appendonly yes',
+        cpuLimit: '0.5 vCPU',
+        cpuWeight: 512,
+        cpusetCpus: '',
+        memoryLimit: '256 MB',
+        swapLimit: '0 MB',
+        pidsLimit: '64',
+        ioWeight: 400,
+        dataPath: '/srv/docker/containers/redis-cache',
+        dataMountTarget: '/data',
+        diskQuota: '4G',
+        diskQuotaMode: 'loop-volume',
+        mounts: [],
+        ports: [{ id: 'prt-6379', hostPort: 6379, containerPort: 6379, protocol: 'tcp' }],
+        environmentVars: [],
+        usage: {
+          cpuPercent: 0,
+          memoryUsedBytes: 0,
+          memoryLimitBytes: 256 * 1024 * 1024,
+          memoryPercent: 0,
+          diskUsedBytes: 185 * 1024 * 1024,
+          diskQuotaBytes: 4 * 1024 * 1024 * 1024,
+          netRxBytes: 0,
+          netTxBytes: 0,
+          pidsCurrent: 0,
+        },
+        createdAt: earlier,
+        lastActionAt: now,
+      },
+    ],
+    sandboxImages: [
+      {
+        id: 'sha256:9c7a54a9a43c',
+        repository: 'nginx',
+        tag: 'alpine',
+        sizeBytes: 43 * 1024 * 1024,
+        createdAt: earlier,
+        inUseCount: 1,
+      },
+      {
+        id: 'sha256:4f8d2b11e6c0',
+        repository: 'postgres',
+        tag: '16-alpine',
+        sizeBytes: 248 * 1024 * 1024,
+        createdAt: earlier,
+        inUseCount: 1,
+      },
+      {
+        id: 'sha256:7d12e89ab410',
+        repository: 'redis',
+        tag: '7-alpine',
+        sizeBytes: 41 * 1024 * 1024,
+        createdAt: earlier,
+        inUseCount: 1,
+      },
+    ],
+  };
+}
+
+function readStateFile(): StoredDockerStateFile {
+  const filePath = resolveStateFilePath();
+  if (!fs.existsSync(filePath)) {
+    return buildDefaultSandboxState();
+  }
+  try {
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<StoredDockerStateFile>;
+    const fallback = buildDefaultSandboxState();
+    return {
+      schemaVersion: 1,
+      defaultDataBaseDir:
+        typeof parsed.defaultDataBaseDir === 'string' && parsed.defaultDataBaseDir.startsWith('/')
+          ? parsed.defaultDataBaseDir
+          : fallback.defaultDataBaseDir,
+      containerMeta:
+        parsed.containerMeta && typeof parsed.containerMeta === 'object'
+          ? parsed.containerMeta
+          : {},
+      sandboxDaemon:
+        parsed.sandboxDaemon && typeof parsed.sandboxDaemon === 'object'
+          ? { ...fallback.sandboxDaemon, ...parsed.sandboxDaemon }
+          : fallback.sandboxDaemon,
+      sandboxContainers: Array.isArray(parsed.sandboxContainers)
+        ? parsed.sandboxContainers
+        : fallback.sandboxContainers,
+      sandboxImages: Array.isArray(parsed.sandboxImages)
+        ? parsed.sandboxImages
+        : fallback.sandboxImages,
+    };
+  } catch {
+    return buildDefaultSandboxState();
+  }
+}
+
+function writeStateFileAtomic(state: StoredDockerStateFile): void {
+  const filePath = resolveStateFilePath();
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2) + '\n', {
+    encoding: 'utf-8',
+    mode: 0o600,
+  });
+  fs.renameSync(tmpPath, filePath);
+}
+
+export function validateDockerName(rawName: unknown): string {
+  const name = typeof rawName === 'string' ? rawName.trim() : '';
+  if (!DOCKER_NAME_REGEX.test(name)) {
+    throw new DockerValidationError(
+      'Nome do contêiner Docker inválido. Use 1-63 caracteres (letras, números, ponto, hífen ou sublinhado, começando por letra ou número).'
+    );
+  }
+  return name;
+}
+
+function validateImageRef(raw: unknown): string {
+  const ref = typeof raw === 'string' ? raw.trim() : '';
+  if (
+    !ref ||
+    ref.startsWith('-') ||
+    ref.includes('..') ||
+    /\s/.test(ref) ||
+    !IMAGE_REF_REGEX.test(ref)
+  ) {
+    throw new DockerValidationError(
+      'Referência de imagem Docker inválida (ex.: nginx:alpine, postgres:16-alpine, ghcr.io/org/app:latest).'
+    );
+  }
+  return ref;
+}
+
+function validateHostPath(raw: unknown, label: string): string {
+  const input = typeof raw === 'string' ? raw.trim() : '';
+  if (
+    !input ||
+    !input.startsWith('/') ||
+    /[\0\r\n]/.test(input) ||
+    input.includes('..') ||
+    /[;&|`$<>]/.test(input)
+  ) {
+    throw new DockerValidationError(
+      `${label} deve ser um caminho absoluto válido no host sem ".." ou caracteres especiais.`
+    );
+  }
+  const normalized = path.posix.normalize(input).replace(/\/+$/, '') || '/';
+  if (FORBIDDEN_HOST_PATHS.has(normalized) || normalized.startsWith('/etc/gerenciador-lxc/')) {
+    throw new DockerValidationError(
+      `${label} não pode apontar para o diretório protegido do sistema "${normalized}".`
+    );
+  }
+  return normalized;
+}
+
+function validateContainerMountTarget(raw: unknown): string {
+  const input = typeof raw === 'string' ? raw.trim() : '';
+  if (!input) return '/data';
+  if (
+    !input.startsWith('/') ||
+    /[\0\r\n]/.test(input) ||
+    input.includes('..') ||
+    /[;&|`$<>]/.test(input)
+  ) {
+    throw new DockerValidationError(
+      'O ponto de montagem dentro do contêiner deve ser um caminho absoluto (ex.: /data).'
+    );
+  }
+  const normalized = path.posix.normalize(input).replace(/\/+$/, '') || '/';
+  if (normalized === '/') {
+    throw new DockerValidationError('O destino do volume dentro do contêiner não pode ser "/".');
+  }
+  return normalized;
+}
+
+function parseCpuLimit(raw: unknown): { label: string; numeric: number | null } {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text || text.toLowerCase() === 'ilimitado' || text === '0') {
+    return { label: 'Ilimitado', numeric: null };
+  }
+  const match = text.match(/^([0-9]+(?:\.[0-9]+)?)\s*(?:vcpus?|cpus?)?$/i);
+  if (!match) {
+    throw new DockerValidationError(
+      'Limite de CPU inválido. Use valores como "0.5 vCPU", "1 vCPU", "2 vCPUs" ou "Ilimitado".'
+    );
+  }
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num < 0.1 || num > 128) {
+    throw new DockerValidationError('O limite de CPU deve estar entre 0.1 e 128 vCPUs.');
+  }
+  const rounded = Math.round(num * 100) / 100;
+  return {
+    label: `${rounded} ${rounded === 1 ? 'vCPU' : 'vCPUs'}`,
+    numeric: rounded,
+  };
+}
+
+function parseMemoryBytes(
+  raw: unknown,
+  allowZero = false,
+  fieldLabel = 'RAM'
+): { label: string; bytes: number | null } {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text || text.toLowerCase() === 'ilimitado') {
+    return { label: 'Ilimitado', bytes: null };
+  }
+  const match = text.match(/^([0-9]+(?:\.[0-9]+)?)\s*(m|mb|mib|g|gb|gib)?$/i);
+  if (!match) {
+    throw new DockerValidationError(
+      `Limite de ${fieldLabel} inválido. Use formatos como "256 MB", "512 MB", "1 GB" ou "Ilimitado".`
+    );
+  }
+  const value = Number(match[1]);
+  const unit = (match[2] || 'MB').toLowerCase();
+  if (!Number.isFinite(value) || value < 0) {
+    throw new DockerValidationError(`Valor inválido para ${fieldLabel}.`);
+  }
+  if (value === 0) {
+    if (allowZero) {
+      return { label: '0 MB', bytes: 0 };
+    }
+    return { label: 'Ilimitado', bytes: null };
+  }
+  const isGb = unit.startsWith('g');
+  const bytes = Math.round(value * (isGb ? 1024 * 1024 * 1024 : 1024 * 1024));
+  if (bytes < 16 * 1024 * 1024) {
+    throw new DockerValidationError(`O limite mínimo de ${fieldLabel} é 16 MB.`);
+  }
+  if (bytes > 512 * 1024 * 1024 * 1024) {
+    throw new DockerValidationError(`O limite máximo suportado de ${fieldLabel} é 512 GB.`);
+  }
+  const formatted = isGb ? `${Math.round(value * 100) / 100} GB` : `${Math.round(value)} MB`;
+  return { label: formatted, bytes };
+}
+
+function parseDiskQuota(raw: unknown): { label: string; gb: number | null; bytes: number | null } {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text || text.toLowerCase() === 'ilimitado' || text === '0' || text === '0G') {
+    return { label: 'Ilimitado', gb: null, bytes: null };
+  }
+  const match = text.match(/^([0-9]+)\s*(g|gb|gib)?$/i);
+  if (!match) {
+    throw new DockerValidationError(
+      'Tamanho de disco inválido. Use um valor inteiro em GB (ex.: 5G, 10G, 20G) ou "Ilimitado".'
+    );
+  }
+  const gb = Number(match[1]);
+  if (!Number.isInteger(gb) || gb < 1 || gb > 4096) {
+    throw new DockerValidationError('A cota de disco deve estar entre 1 GB e 4096 GB.');
+  }
+  return { label: `${gb}G`, gb, bytes: gb * 1024 * 1024 * 1024 };
+}
+
+function validateRestartPolicy(raw: unknown): DockerRestartPolicy {
+  const val = typeof raw === 'string' ? raw.trim() : 'unless-stopped';
+  if ((ALLOWED_RESTART_POLICIES as readonly string[]).includes(val)) {
+    return val as DockerRestartPolicy;
+  }
+  throw new DockerValidationError('Política de reinício inválida.');
+}
+
+function validateDiskQuotaMode(raw: unknown, hasQuota: boolean): DockerDiskQuotaMode {
+  if (!hasQuota) return 'none';
+  if (raw === 'storage-opt' || raw === 'loop-volume' || raw === 'none') {
+    return raw === 'none' ? 'loop-volume' : raw;
+  }
+  return 'loop-volume';
+}
+
+function validateNetwork(raw: unknown): string {
+  const val = typeof raw === 'string' ? raw.trim() : 'bridge';
+  if (!val) return 'bridge';
+  if (!DOCKER_NAME_REGEX.test(val)) {
+    throw new DockerValidationError('Nome da rede Docker inválido.');
+  }
+  return val;
+}
+
+function validateStaticIpv4(raw: unknown): string | null {
+  const val = typeof raw === 'string' ? raw.trim() : '';
+  if (!val) return null;
+  if (!IPV4_REGEX.test(val)) {
+    throw new DockerValidationError('Endereço IPv4 estático inválido.');
+  }
+  return val;
+}
+
+function validatePorts(raw: unknown): DockerPortMapping[] {
+  if (!Array.isArray(raw)) return [];
+  const result: DockerPortMapping[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<DockerPortMapping>;
+    const hostPort = Number(rec.hostPort);
+    const containerPort = Number(rec.containerPort);
+    if (
+      !Number.isInteger(hostPort) ||
+      hostPort < 1 ||
+      hostPort > 65535 ||
+      !Number.isInteger(containerPort) ||
+      containerPort < 1 ||
+      containerPort > 65535
+    ) {
+      throw new DockerValidationError('As portas mapeadas devem ser inteiros entre 1 e 65535.');
+    }
+    const protocol = rec.protocol === 'udp' ? 'udp' : 'tcp';
+    let hostIp: string | undefined;
+    if (typeof rec.hostIp === 'string' && rec.hostIp.trim()) {
+      const ip = rec.hostIp.trim();
+      if (!IPV4_REGEX.test(ip)) {
+        throw new DockerValidationError(`IP de bind inválido na porta ${hostPort}: "${ip}".`);
+      }
+      hostIp = ip;
+    }
+    result.push({
+      id: typeof rec.id === 'string' && rec.id ? rec.id : `prt-${crypto.randomBytes(4).toString('hex')}`,
+      hostIp,
+      hostPort,
+      containerPort,
+      protocol,
+    });
+  }
+  return result;
+}
+
+function validateMounts(raw: unknown): DockerMountMapping[] {
+  if (!Array.isArray(raw)) return [];
+  const result: DockerMountMapping[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<DockerMountMapping>;
+    const sourceRaw = typeof rec.source === 'string' ? rec.source.trim() : '';
+    const targetRaw = typeof rec.target === 'string' ? rec.target.trim() : '';
+    if (!sourceRaw && !targetRaw) continue;
+    const source = sourceRaw.startsWith('/')
+      ? validateHostPath(sourceRaw, 'Origem do volume')
+      : validateDockerName(sourceRaw);
+    const target = validateContainerMountTarget(targetRaw);
+    result.push({
+      id: typeof rec.id === 'string' && rec.id ? rec.id : `mnt-${crypto.randomBytes(4).toString('hex')}`,
+      source,
+      target,
+      readOnly: Boolean(rec.readOnly),
+    });
+  }
+  return result;
+}
+
+function validateEnvVars(raw: unknown): DockerEnvVar[] {
+  if (!Array.isArray(raw)) return [];
+  const result: DockerEnvVar[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<DockerEnvVar>;
+    const key = typeof rec.key === 'string' ? rec.key.trim() : '';
+    const value = typeof rec.value === 'string' ? rec.value : '';
+    if (!key) continue;
+    if (!ENV_KEY_REGEX.test(key)) {
+      throw new DockerValidationError(`Nome de variável de ambiente inválido: "${key}".`);
+    }
+    if (/[\0\r\n]/.test(value)) {
+      throw new DockerValidationError(`Valor inválido na variável "${key}".`);
+    }
+    result.push({
+      id: typeof rec.id === 'string' && rec.id ? rec.id : `env-${crypto.randomBytes(4).toString('hex')}`,
+      key,
+      value,
+    });
+  }
+  return result;
+}
+
+function splitCommandArgs(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (/[\0\r\n]/.test(trimmed)) {
+    throw new DockerValidationError('Comando customizado contém caracteres inválidos.');
+  }
+  const tokens: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current);
+        current = '';
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(num)));
+}
+
+function validatePidsLimit(raw: unknown): string {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text || text.toLowerCase() === 'ilimitado' || text === '0' || text === '-1') {
+    return 'Ilimitado';
+  }
+  const num = Number(text);
+  if (!Number.isInteger(num) || num < 8 || num > 65536) {
+    throw new DockerValidationError('Limite de PIDs deve ser entre 8 e 65536 (ou Ilimitado).');
+  }
+  return String(num);
+}
+
+function validateCpuset(raw: unknown): string {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) return '';
+  if (!CPUSET_REGEX.test(text)) {
+    throw new DockerValidationError(
+      'Cpuset inválido. Use índices de núcleo separados por vírgula ou hífen (ex.: 0, 0-1).'
+    );
+  }
+  return text;
+}
+
+function buildDaemonJsonPreview(cfg: {
+  dataRoot: string;
+  storageDriver: string;
+  logMaxSize: string;
+  logMaxFile: string;
+  liveRestore: boolean;
+}): string {
+  const obj: Record<string, unknown> = {
+    'data-root': cfg.dataRoot,
+    'storage-driver': cfg.storageDriver,
+    'live-restore': cfg.liveRestore,
+    'log-driver': 'json-file',
+    'log-opts': {
+      'max-size': cfg.logMaxSize,
+      'max-file': cfg.logMaxFile,
+    },
+  };
+  return JSON.stringify(obj, null, 2);
+}
+
+function parseHumanBytes(raw: string): number {
+  const cleaned = raw.trim();
+  const match = cleaned.match(/^([0-9]+(?:\.[0-9]+)?)\s*(B|kB|KB|KiB|MB|MiB|GB|GiB|TB|TiB)?$/i);
+  if (!match) return 0;
+  const val = Number(match[1]);
+  const unit = (match[2] || 'B').toLowerCase();
+  if (!Number.isFinite(val)) return 0;
+  if (unit === 'b') return Math.round(val);
+  if (unit === 'kb') return Math.round(val * 1000);
+  if (unit === 'kib') return Math.round(val * 1024);
+  if (unit === 'mb') return Math.round(val * 1000 * 1000);
+  if (unit === 'mib') return Math.round(val * 1024 * 1024);
+  if (unit === 'gb') return Math.round(val * 1000 * 1000 * 1000);
+  if (unit === 'gib') return Math.round(val * 1024 * 1024 * 1024);
+  if (unit === 'tb') return Math.round(val * 1000 * 1000 * 1000 * 1000);
+  if (unit === 'tib') return Math.round(val * 1024 * 1024 * 1024 * 1024);
+  return Math.round(val);
+}
+
+async function execCmd(
+  bin: string,
+  args: string[],
+  timeoutMs = 30000
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, args, {
+      timeout: timeoutMs,
+      maxBuffer: 12 * 1024 * 1024,
+    });
+    return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' };
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    return {
+      ok: false,
+      stdout: e.stdout ?? '',
+      stderr: e.stderr || e.message || 'Comando falhou.',
+    };
+  }
+}
+
+async function getDiskStatsForPath(targetPath: string): Promise<{
+  totalBytes: number | null;
+  usedBytes: number | null;
+  freeBytes: number | null;
+}> {
+  let probe = targetPath;
+  while (probe !== '/' && !fs.existsSync(probe)) {
+    probe = path.posix.dirname(probe);
+  }
+  const res = await execCmd('df', ['-B1', '--output=size,used,avail', probe], 5000);
+  if (!res.ok) return { totalBytes: null, usedBytes: null, freeBytes: null };
+  const lines = res.stdout.trim().split('\n');
+  const last = lines[lines.length - 1]?.trim().split(/\s+/);
+  if (!last || last.length < 3) return { totalBytes: null, usedBytes: null, freeBytes: null };
+  const totalBytes = Number(last[0]);
+  const usedBytes = Number(last[1]);
+  const freeBytes = Number(last[2]);
+  return {
+    totalBytes: Number.isFinite(totalBytes) ? totalBytes : null,
+    usedBytes: Number.isFinite(usedBytes) ? usedBytes : null,
+    freeBytes: Number.isFinite(freeBytes) ? freeBytes : null,
+  };
+}
+
+async function getDirectoryUsageBytes(dirPath: string): Promise<number> {
+  if (!dirPath || !fs.existsSync(dirPath)) return 0;
+  const res = await execCmd('du', ['-sb', dirPath], 5000);
+  if (!res.ok) return 0;
+  const firstToken = res.stdout.trim().split(/\s+/)[0];
+  const bytes = Number(firstToken);
+  return Number.isFinite(bytes) ? bytes : 0;
+}
+
+interface DockerEnvironmentInfo {
+  driver: DockerDriverMode;
+  driverLabel: string;
+  dockerInstalled: boolean;
+  daemonRunning: boolean;
+  daemonMessage: string | null;
+  dockerVersion: string | null;
+  activeDataRoot: string;
+  activeStorageDriver: string;
+  pquotaSupported: boolean;
+}
+
+async function detectDockerEnvironment(): Promise<DockerEnvironmentInfo> {
+  const versionRes = await execCmd('docker', ['--version'], 4000);
+  if (versionRes.ok) {
+    const versionMatch = versionRes.stdout.match(/Docker version\s+([^,\s]+)/i);
+    const dockerVersion = versionMatch?.[1] ?? versionRes.stdout.trim();
+    const infoRes = await execCmd('docker', ['info', '--format', '{{json .}}'], 8000);
+    if (infoRes.ok) {
+      try {
+        const parsed = JSON.parse(infoRes.stdout) as {
+          DockerRootDir?: string;
+          Driver?: string;
+          DriverStatus?: Array<[string, string]>;
+          ServerVersion?: string;
+        };
+        const driverName = parsed.Driver || 'overlay2';
+        const backingFs =
+          parsed.DriverStatus?.find(([k]) => k.toLowerCase().includes('backing filesystem'))?.[1] ||
+          '';
+        const pquotaSupported =
+          driverName === 'btrfs' ||
+          driverName === 'zfs' ||
+          (driverName === 'overlay2' && backingFs.toLowerCase().includes('xfs'));
+        return {
+          driver: 'docker-cli',
+          driverLabel: `Docker Engine ${parsed.ServerVersion || dockerVersion}`,
+          dockerInstalled: true,
+          daemonRunning: true,
+          daemonMessage: null,
+          dockerVersion: parsed.ServerVersion || dockerVersion,
+          activeDataRoot: parsed.DockerRootDir || '/var/lib/docker',
+          activeStorageDriver: driverName,
+          pquotaSupported,
+        };
+      } catch {
+        // Fall through
+      }
+    }
+    return {
+      driver: 'docker-unavailable',
+      driverLabel: 'Docker CLI instalado (daemon parado)',
+      dockerInstalled: true,
+      daemonRunning: false,
+      daemonMessage:
+        'O daemon docker.service não está respondendo. Inicie com: sudo systemctl enable --now docker',
+      dockerVersion,
+      activeDataRoot: '/var/lib/docker',
+      activeStorageDriver: 'overlay2',
+      pquotaSupported: false,
+    };
+  }
+
+  // Check if we are on a real Linux LXC host without Docker installed vs sandbox preview
+  const lxcInfo = await lxcService.listContainers();
+  if (lxcInfo.driver !== 'sandbox-store') {
+    return {
+      driver: 'docker-unavailable',
+      driverLabel: 'Docker não instalado no host',
+      dockerInstalled: false,
+      daemonRunning: false,
+      daemonMessage:
+        'Docker não foi encontrado neste servidor Debian. A instalação é opcional: execute "sudo apt update && sudo apt install -y docker.io docker-compose-v2" e recarregue esta aba.',
+      dockerVersion: null,
+      activeDataRoot: '/var/lib/docker',
+      activeStorageDriver: 'overlay2',
+      pquotaSupported: false,
+    };
+  }
+
+  return {
+    driver: 'sandbox-store',
+    driverLabel: 'Sandbox Preview (simulação persistente)',
+    dockerInstalled: true,
+    daemonRunning: true,
+    daemonMessage: null,
+    dockerVersion: '26.1.5+dfsg1 (Debian 13 preview)',
+    activeDataRoot: '/var/lib/docker',
+    activeStorageDriver: 'overlay2',
+    pquotaSupported: true,
+  };
+}
+
+function readRealDaemonJson(fallbackDataRoot: string, fallbackDriver: string): {
+  dataRoot: string;
+  storageDriver: string;
+  logMaxSize: string;
+  logMaxFile: string;
+  liveRestore: boolean;
+  rawObject: Record<string, unknown>;
+} {
+  let rawObject: Record<string, unknown> = {};
+  if (fs.existsSync(DAEMON_JSON_PATH)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(DAEMON_JSON_PATH, 'utf-8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        rawObject = parsed as Record<string, unknown>;
+      }
+    } catch {
+      rawObject = {};
+    }
+  }
+  const logOpts =
+    rawObject['log-opts'] && typeof rawObject['log-opts'] === 'object'
+      ? (rawObject['log-opts'] as Record<string, unknown>)
+      : {};
+  return {
+    dataRoot:
+      typeof rawObject['data-root'] === 'string' && rawObject['data-root'].trim()
+        ? rawObject['data-root'].trim()
+        : fallbackDataRoot,
+    storageDriver:
+      typeof rawObject['storage-driver'] === 'string' && rawObject['storage-driver'].trim()
+        ? rawObject['storage-driver'].trim()
+        : fallbackDriver,
+    logMaxSize:
+      typeof logOpts['max-size'] === 'string' && logOpts['max-size'].trim()
+        ? logOpts['max-size'].trim()
+        : '10m',
+    logMaxFile:
+      typeof logOpts['max-file'] === 'string' && logOpts['max-file'].trim()
+        ? logOpts['max-file'].trim()
+        : '3',
+    liveRestore: rawObject['live-restore'] !== false,
+    rawObject,
+  };
+}
+
+async function prepareLoopDiskVolume(
+  name: string,
+  dataPath: string,
+  sizeGb: number
+): Promise<string> {
+  const parentDir = path.posix.dirname(dataPath);
+  const loopImgPath = path.posix.join(parentDir, `.${name}.disk.img`);
+  fs.mkdirSync(dataPath, { recursive: true, mode: 0o755 });
+
+  // Check if already mounted
+  const mountCheck = await execCmd('mountpoint', ['-q', dataPath], 4000);
+  if (mountCheck.ok) {
+    return loopImgPath;
+  }
+
+  if (!fs.existsSync(loopImgPath)) {
+    const trunc = await execCmd('truncate', ['-s', `${sizeGb}G`, loopImgPath], 10000);
+    if (!trunc.ok) {
+      throw new DockerValidationError(
+        `Falha ao criar arquivo de disco virtual (${sizeGb}G): ${trunc.stderr}`,
+        500
+      );
+    }
+    const mkfs = await execCmd('mkfs.ext4', ['-F', '-q', loopImgPath], 30000);
+    if (!mkfs.ok) {
+      throw new DockerValidationError(
+        `Falha ao formatar volume ext4 de ${sizeGb}G: ${mkfs.stderr}`,
+        500
+      );
+    }
+  }
+
+  const mnt = await execCmd('mount', ['-o', 'loop', loopImgPath, dataPath], 10000);
+  if (!mnt.ok) {
+    throw new DockerValidationError(
+      `Falha ao montar volume de disco em "${dataPath}": ${mnt.stderr}`,
+      500
+    );
+  }
+  return loopImgPath;
+}
+
+async function expandLoopDiskVolume(
+  dataPath: string,
+  loopImagePath: string,
+  newSizeGb: number
+): Promise<void> {
+  if (!fs.existsSync(loopImagePath)) {
+    throw new DockerValidationError(
+      `Arquivo de imagem loop não encontrado em "${loopImagePath}".`,
+      404
+    );
+  }
+  const trunc = await execCmd('truncate', ['-s', `${newSizeGb}G`, loopImagePath], 10000);
+  if (!trunc.ok) {
+    throw new DockerValidationError(`Erro ao expandir arquivo de disco: ${trunc.stderr}`, 500);
+  }
+  const losetupFind = await execCmd('losetup', ['-j', loopImagePath], 5000);
+  const loopDev = losetupFind.ok ? losetupFind.stdout.split(':')[0]?.trim() : '';
+  if (loopDev && loopDev.startsWith('/dev/loop')) {
+    await execCmd('losetup', ['-c', loopDev], 5000);
+    const resize = await execCmd('resize2fs', [loopDev], 30000);
+    if (!resize.ok) {
+      throw new DockerValidationError(`Erro no resize2fs online: ${resize.stderr}`, 500);
+    }
+  } else {
+    await execCmd('e2fsck', ['-f', '-p', loopImagePath], 30000);
+    const resize = await execCmd('resize2fs', [loopImagePath], 30000);
+    if (!resize.ok) {
+      throw new DockerValidationError(`Erro no resize2fs offline: ${resize.stderr}`, 500);
+    }
+    if (fs.existsSync(dataPath)) {
+      await execCmd('mount', ['-o', 'loop', loopImagePath, dataPath], 8000);
+    }
+  }
+}
+
+async function unmountLoopIfPresent(dataPath: string): Promise<void> {
+  if (!dataPath || !fs.existsSync(dataPath)) return;
+  const check = await execCmd('mountpoint', ['-q', dataPath], 4000);
+  if (check.ok) {
+    await execCmd('umount', [dataPath], 10000);
+  }
+}
+
+function buildRunArgs(
+  name: string,
+  params: {
+    image: string;
+    restartPolicy: DockerRestartPolicy;
+    command: string;
+    cpuNumeric: number | null;
+    cpuWeight: number;
+    cpusetCpus: string;
+    memoryBytes: number | null;
+    swapBytes: number | null;
+    pidsLimit: string;
+    ioWeight: number;
+    dataPath: string;
+    dataMountTarget: string;
+    diskQuotaGb: number | null;
+    diskQuotaMode: DockerDiskQuotaMode;
+    mounts: DockerMountMapping[];
+    network: string;
+    staticIpv4: string | null;
+    ports: DockerPortMapping[];
+    environmentVars: DockerEnvVar[];
+  },
+  subcommand: 'run' | 'create'
+): string[] {
+  const args: string[] = [subcommand];
+  if (subcommand === 'run') {
+    args.push('-d');
+  }
+  args.push('--name', name);
+  args.push('--restart', params.restartPolicy);
+
+  if (params.cpuNumeric !== null) {
+    args.push('--cpus', String(params.cpuNumeric));
+  }
+  if (params.cpuWeight > 0) {
+    args.push('--cpu-shares', String(params.cpuWeight));
+  }
+  if (params.cpusetCpus) {
+    args.push('--cpuset-cpus', params.cpusetCpus);
+  }
+  if (params.memoryBytes !== null) {
+    args.push('--memory', String(params.memoryBytes));
+    if (params.swapBytes !== null) {
+      // Docker --memory-swap is total (RAM + Swap)
+      args.push('--memory-swap', String(params.memoryBytes + params.swapBytes));
+    } else {
+      args.push('--memory-swap', '-1');
+    }
+  }
+  if (params.pidsLimit !== 'Ilimitado') {
+    args.push('--pids-limit', params.pidsLimit);
+  }
+  if (params.ioWeight >= 10 && params.ioWeight <= 1000) {
+    args.push('--blkio-weight', String(params.ioWeight));
+  }
+
+  if (params.diskQuotaMode === 'storage-opt' && params.diskQuotaGb !== null) {
+    args.push('--storage-opt', `size=${params.diskQuotaGb}G`);
+  }
+
+  if (params.network && params.network !== 'bridge') {
+    args.push('--network', params.network);
+  }
+  if (params.staticIpv4 && params.network !== 'host' && params.network !== 'none') {
+    args.push('--ip', params.staticIpv4);
+  }
+
+  for (const p of params.ports) {
+    const prefix = p.hostIp ? `${p.hostIp}:` : '';
+    args.push('-p', `${prefix}${p.hostPort}:${p.containerPort}/${p.protocol}`);
+  }
+
+  if (params.dataPath && params.dataMountTarget) {
+    args.push('-v', `${params.dataPath}:${params.dataMountTarget}`);
+  }
+
+  for (const m of params.mounts) {
+    if (m.target === params.dataMountTarget) continue;
+    args.push('-v', `${m.source}:${m.target}${m.readOnly ? ':ro' : ''}`);
+  }
+
+  for (const env of params.environmentVars) {
+    args.push('-e', `${env.key}=${env.value}`);
+  }
+
+  args.push(params.image);
+
+  const cmdArgs = splitCommandArgs(params.command);
+  if (cmdArgs.length > 0) {
+    args.push(...cmdArgs);
+  }
+
+  return args;
+}
+
+interface DockerStatsRaw {
+  Name?: string;
+  ID?: string;
+  CPUPerc?: string;
+  MemUsage?: string;
+  MemPerc?: string;
+  NetIO?: string;
+  PIDs?: string;
+}
+
+interface DockerInspectRaw {
+  Id?: string;
+  Name?: string;
+  Created?: string;
+  Config?: {
+    Image?: string;
+    Env?: string[];
+    Cmd?: string[];
+  };
+  State?: {
+    Status?: string;
+    Running?: boolean;
+    Paused?: boolean;
+    Restarting?: boolean;
+    StartedAt?: string;
+    FinishedAt?: string;
+  };
+  HostConfig?: {
+    NanoCpus?: number;
+    CpuShares?: number;
+    CpusetCpus?: string;
+    Memory?: number;
+    MemorySwap?: number;
+    PidsLimit?: number | null;
+    BlkioWeight?: number;
+    NetworkMode?: string;
+    RestartPolicy?: { Name?: string };
+    StorageOpt?: Record<string, string> | null;
+    PortBindings?: Record<string, Array<{ HostIp?: string; HostPort?: string }> | null>;
+  };
+  Mounts?: Array<{
+    Type?: string;
+    Source?: string;
+    Destination?: string;
+    RW?: boolean;
+  }>;
+  NetworkSettings?: {
+    IPAddress?: string;
+    Networks?: Record<string, { IPAddress?: string }>;
+  };
+}
+
+function formatBytesLimit(bytes: number): string {
+  if (!bytes || bytes <= 0) return 'Ilimitado';
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1 && Math.abs(gb - Math.round(gb * 10) / 10) < 0.01) {
+    return `${Math.round(gb * 10) / 10} GB`;
+  }
+  return `${Math.round(bytes / (1024 * 1024))} MB`;
+}
+
+function mapDockerState(rawState?: DockerInspectRaw['State']): DockerContainerState {
+  if (rawState?.Paused) return 'PAUSED';
+  if (rawState?.Restarting) return 'RESTARTING';
+  if (rawState?.Running) return 'RUNNING';
+  return 'STOPPED';
+}
+
+async function listRealDockerContainers(stateFile: StoredDockerStateFile): Promise<DockerContainer[]> {
+  const psRes = await execCmd('docker', ['ps', '-a', '--no-trunc', '--format', '{{.ID}}\t{{.Status}}'], 8000);
+  if (!psRes.ok || !psRes.stdout.trim()) return [];
+
+  const statusById = new Map<string, string>();
+  const ids: string[] = [];
+  for (const line of psRes.stdout.trim().split('\n')) {
+    const [id, statusText] = line.split('\t');
+    if (id) {
+      ids.push(id.trim());
+      statusById.set(id.trim(), statusText?.trim() || '');
+    }
+  }
+  if (ids.length === 0) return [];
+
+  const [inspectRes, statsRes] = await Promise.all([
+    execCmd('docker', ['inspect', ...ids], 10000),
+    execCmd('docker', ['stats', '--no-stream', '--format', '{{json .}}'], 12000),
+  ]);
+
+  if (!inspectRes.ok) return [];
+
+  const statsByName = new Map<string, DockerStatsRaw>();
+  if (statsRes.ok && statsRes.stdout.trim()) {
+    for (const line of statsRes.stdout.trim().split('\n')) {
+      try {
+        const stat = JSON.parse(line) as DockerStatsRaw;
+        if (stat.Name) {
+          statsByName.set(stat.Name.replace(/^\//, ''), stat);
+        }
+      } catch {
+        // Ignore malformed line
+      }
+    }
+  }
+
+  let inspected: DockerInspectRaw[] = [];
+  try {
+    inspected = JSON.parse(inspectRes.stdout) as DockerInspectRaw[];
+  } catch {
+    return [];
+  }
+
+  const containers: DockerContainer[] = [];
+  for (const item of inspected) {
+    const name = (item.Name || '').replace(/^\//, '');
+    if (!name) continue;
+    const id = (item.Id || '').slice(0, 12);
+    const meta = stateFile.containerMeta[name];
+    const state = mapDockerState(item.State);
+
+    const nanoCpus = item.HostConfig?.NanoCpus || 0;
+    const cpuNum = nanoCpus > 0 ? Math.round((nanoCpus / 1e9) * 100) / 100 : null;
+    const cpuLimit = cpuNum !== null ? `${cpuNum} ${cpuNum === 1 ? 'vCPU' : 'vCPUs'}` : 'Ilimitado';
+
+    const memBytes = item.HostConfig?.Memory || 0;
+    const memoryLimit = formatBytesLimit(memBytes);
+    const memSwapRaw = item.HostConfig?.MemorySwap ?? 0;
+    let swapLimit = 'Ilimitado';
+    if (memBytes > 0 && memSwapRaw > 0) {
+      const swapOnly = Math.max(0, memSwapRaw - memBytes);
+      swapLimit = swapOnly === 0 ? '0 MB' : formatBytesLimit(swapOnly);
+    }
+
+    const networkMode = item.HostConfig?.NetworkMode || 'bridge';
+    let ipv4: string | null = item.NetworkSettings?.IPAddress || null;
+    if (!ipv4 && item.NetworkSettings?.Networks) {
+      const firstNet = Object.values(item.NetworkSettings.Networks).find((n) => n?.IPAddress);
+      ipv4 = firstNet?.IPAddress || null;
+    }
+
+    const ports: DockerPortMapping[] = [];
+    const bindings = item.HostConfig?.PortBindings || {};
+    for (const [containerKey, hostList] of Object.entries(bindings)) {
+      const [cPortStr, protoRaw] = containerKey.split('/');
+      const cPort = Number(cPortStr);
+      const protocol = protoRaw === 'udp' ? 'udp' : 'tcp';
+      if (!Number.isInteger(cPort) || !Array.isArray(hostList)) continue;
+      for (const b of hostList) {
+        const hPort = Number(b.HostPort);
+        if (!Number.isInteger(hPort)) continue;
+        ports.push({
+          id: `prt-${hPort}-${cPort}-${protocol}`,
+          hostIp: b.HostIp && b.HostIp !== '0.0.0.0' ? b.HostIp : undefined,
+          hostPort: hPort,
+          containerPort: cPort,
+          protocol,
+        });
+      }
+    }
+
+    const rawMounts = item.Mounts || [];
+    const primaryDataPath =
+      meta?.dataPath ||
+      rawMounts[0]?.Source ||
+      path.posix.join(stateFile.defaultDataBaseDir, name);
+    const primaryDataTarget = meta?.dataMountTarget || rawMounts[0]?.Destination || '/data';
+
+    const mounts: DockerMountMapping[] = rawMounts
+      .filter((m) => m.Source && m.Destination && m.Destination !== primaryDataTarget)
+      .map((m, idx) => ({
+        id: `mnt-${idx}-${m.Destination}`,
+        source: m.Source!,
+        target: m.Destination!,
+        readOnly: m.RW === false,
+      }));
+
+    const environmentVars: DockerEnvVar[] = (item.Config?.Env || [])
+      .filter((entry) => entry.includes('=') && !entry.startsWith('PATH='))
+      .map((entry, idx) => {
+        const eqIdx = entry.indexOf('=');
+        return {
+          id: `env-${idx}`,
+          key: entry.slice(0, eqIdx),
+          value: entry.slice(eqIdx + 1),
+        };
+      });
+
+    const storageOptSize = item.HostConfig?.StorageOpt?.size || '';
+    const diskQuota = meta?.diskQuota || (storageOptSize ? storageOptSize.toUpperCase() : 'Ilimitado');
+    const diskQuotaMode: DockerDiskQuotaMode =
+      meta?.diskQuotaMode || (storageOptSize ? 'storage-opt' : 'none');
+    const quotaParsed = parseDiskQuota(diskQuota);
+
+    const rawStat = statsByName.get(name);
+    let cpuPercent = 0;
+    let memoryUsedBytes = 0;
+    let memoryLimitBytes: number | null = memBytes > 0 ? memBytes : null;
+    let memoryPercent: number | null = null;
+    let netRxBytes = 0;
+    let netTxBytes = 0;
+    let pidsCurrent = 0;
+
+    if (rawStat && state === 'RUNNING') {
+      cpuPercent = Number.parseFloat((rawStat.CPUPerc || '0').replace('%', '')) || 0;
+      if (rawStat.MemUsage && rawStat.MemUsage.includes('/')) {
+        const [usedPart, limitPart] = rawStat.MemUsage.split('/');
+        memoryUsedBytes = parseHumanBytes(usedPart);
+        const parsedLim = parseHumanBytes(limitPart);
+        if (!memoryLimitBytes && parsedLim > 0) {
+          memoryLimitBytes = parsedLim;
+        }
+      }
+      memoryPercent = Number.parseFloat((rawStat.MemPerc || '0').replace('%', '')) || 0;
+      if (rawStat.NetIO && rawStat.NetIO.includes('/')) {
+        const [rxPart, txPart] = rawStat.NetIO.split('/');
+        netRxBytes = parseHumanBytes(rxPart);
+        netTxBytes = parseHumanBytes(txPart);
+      }
+      pidsCurrent = Number.parseInt(rawStat.PIDs || '0', 10) || 0;
+    }
+
+    const diskUsedBytes = await getDirectoryUsageBytes(primaryDataPath);
+
+    const rpName = (item.HostConfig?.RestartPolicy?.Name || 'no') as DockerRestartPolicy;
+    const restartPolicy: DockerRestartPolicy = (ALLOWED_RESTART_POLICIES as readonly string[]).includes(
+      rpName
+    )
+      ? rpName
+      : 'no';
+
+    const pidsRaw = item.HostConfig?.PidsLimit;
+    const pidsLimit =
+      meta?.pidsLimit ||
+      (typeof pidsRaw === 'number' && pidsRaw > 0 ? String(pidsRaw) : 'Ilimitado');
+
+    containers.push({
+      id,
+      name,
+      image: item.Config?.Image || 'unknown',
+      state,
+      statusText: statusById.get(item.Id || '') || item.State?.Status || state,
+      ipv4,
+      network: networkMode === 'default' ? 'bridge' : networkMode,
+      restartPolicy,
+      command: Array.isArray(item.Config?.Cmd) ? item.Config!.Cmd!.join(' ') : '',
+      cpuLimit,
+      cpuWeight: item.HostConfig?.CpuShares || meta?.cpuWeight || 1024,
+      cpusetCpus: item.HostConfig?.CpusetCpus || meta?.cpusetCpus || '',
+      memoryLimit,
+      swapLimit,
+      pidsLimit,
+      ioWeight: item.HostConfig?.BlkioWeight || meta?.ioWeight || 500,
+      dataPath: primaryDataPath,
+      dataMountTarget: primaryDataTarget,
+      diskQuota,
+      diskQuotaMode,
+      mounts,
+      ports,
+      environmentVars,
+      usage: {
+        cpuPercent,
+        memoryUsedBytes,
+        memoryLimitBytes,
+        memoryPercent,
+        diskUsedBytes,
+        diskQuotaBytes: quotaParsed.bytes,
+        netRxBytes,
+        netTxBytes,
+        pidsCurrent,
+      },
+      createdAt: item.Created || new Date().toISOString(),
+      lastActionAt: item.State?.StartedAt || item.Created || new Date().toISOString(),
+    });
+  }
+
+  return containers.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function listRealDockerImages(containers: DockerContainer[]): Promise<DockerImageInfo[]> {
+  const res = await execCmd(
+    'docker',
+    ['images', '--no-trunc', '--format', '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedAt}}'],
+    8000
+  );
+  if (!res.ok || !res.stdout.trim()) return [];
+  const usedCounts = new Map<string, number>();
+  for (const c of containers) {
+    usedCounts.set(c.image, (usedCounts.get(c.image) ?? 0) + 1);
+  }
+  const seen = new Set<string>();
+  const images: DockerImageInfo[] = [];
+  for (const line of res.stdout.trim().split('\n')) {
+    const [id, repository, tag, sizeStr, createdAt] = line.split('\t');
+    if (!id) continue;
+    const key = `${id}-${repository}:${tag}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const fullRef = tag && tag !== '<none>' ? `${repository}:${tag}` : repository;
+    images.push({
+      id: id.trim().slice(0, 19),
+      repository: repository || '<none>',
+      tag: tag || '<none>',
+      sizeBytes: parseHumanBytes(sizeStr || '0B'),
+      createdAt: createdAt || '',
+      inUseCount: usedCounts.get(fullRef) ?? 0,
+    });
+  }
+  return images;
+}
+
+async function listRealDockerNetworks(): Promise<string[]> {
+  const res = await execCmd('docker', ['network', 'ls', '--format', '{{.Name}}'], 5000);
+  if (!res.ok || !res.stdout.trim()) return ['bridge', 'host', 'none'];
+  const names = res.stdout
+    .trim()
+    .split('\n')
+    .map((n) => n.trim())
+    .filter(Boolean);
+  return Array.from(new Set(['bridge', 'host', 'none', ...names]));
+}
+
+function jitterSandboxUsage(container: DockerContainer): DockerResourceUsage {
+  if (container.state !== 'RUNNING') {
+    return {
+      ...container.usage,
+      cpuPercent: 0,
+      memoryUsedBytes: 0,
+      memoryPercent: container.usage.memoryLimitBytes ? 0 : null,
+      pidsCurrent: 0,
+    };
+  }
+  const memParsed = parseMemoryBytes(container.memoryLimit, false, 'RAM');
+  const quotaParsed = parseDiskQuota(container.diskQuota);
+  const deltaCpu = (Math.random() - 0.48) * 0.6;
+  const cpuPercent = Math.max(0.1, Math.min(98, Math.round((container.usage.cpuPercent + deltaCpu) * 10) / 10));
+  const limitBytes = memParsed.bytes;
+  const baseMem = Math.max(18 * 1024 * 1024, container.usage.memoryUsedBytes || 36 * 1024 * 1024);
+  const memUsed = limitBytes ? Math.min(Math.round(limitBytes * 0.92), baseMem) : baseMem;
+  const memPct = limitBytes ? Math.round((memUsed / limitBytes) * 1000) / 10 : null;
+  return {
+    ...container.usage,
+    cpuPercent,
+    memoryUsedBytes: memUsed,
+    memoryLimitBytes: limitBytes,
+    memoryPercent: memPct,
+    diskQuotaBytes: quotaParsed.bytes,
+  };
+}
+
+function syncSandboxImageCounts(state: StoredDockerStateFile): void {
+  const counts = new Map<string, number>();
+  for (const c of state.sandboxContainers) {
+    counts.set(c.image, (counts.get(c.image) ?? 0) + 1);
+  }
+  for (const img of state.sandboxImages) {
+    const ref = `${img.repository}:${img.tag}`;
+    img.inUseCount = counts.get(ref) ?? 0;
+  }
+}
+
+export const dockerService = {
+  async getOverview(): Promise<DockerOverviewResponse> {
+    const env = await detectDockerEnvironment();
+    const state = readStateFile();
+
+    if (env.driver === 'docker-cli') {
+      const daemonFile = readRealDaemonJson(env.activeDataRoot, env.activeStorageDriver);
+      const [diskStats, containers, networks] = await Promise.all([
+        getDiskStatsForPath(daemonFile.dataRoot),
+        listRealDockerContainers(state),
+        listRealDockerNetworks(),
+      ]);
+      const images = await listRealDockerImages(containers);
+
+      const daemonConfig: DockerDaemonConfig = {
+        dataRoot: daemonFile.dataRoot,
+        defaultDataBaseDir: state.defaultDataBaseDir,
+        storageDriver: daemonFile.storageDriver,
+        storageDriverActive: env.activeStorageDriver,
+        logMaxSize: daemonFile.logMaxSize,
+        logMaxFile: daemonFile.logMaxFile,
+        liveRestore: daemonFile.liveRestore,
+        daemonJsonPath: DAEMON_JSON_PATH,
+        dockerInstalled: true,
+        dockerVersion: env.dockerVersion,
+        pquotaSupported: env.pquotaSupported,
+        dataRootTotalBytes: diskStats.totalBytes,
+        dataRootUsedBytes: diskStats.usedBytes,
+        dataRootFreeBytes: diskStats.freeBytes,
+        daemonJsonPreview: buildDaemonJsonPreview(daemonFile),
+      };
+
+      return {
+        driver: 'docker-cli',
+        driverLabel: env.driverLabel,
+        daemonRunning: true,
+        daemonMessage: null,
+        daemonConfig,
+        networks,
+        containers,
+        images,
+      };
+    }
+
+    if (env.driver === 'docker-unavailable') {
+      const daemonFile = readRealDaemonJson(env.activeDataRoot, env.activeStorageDriver);
+      const diskStats = await getDiskStatsForPath(daemonFile.dataRoot);
+      const daemonConfig: DockerDaemonConfig = {
+        dataRoot: daemonFile.dataRoot,
+        defaultDataBaseDir: state.defaultDataBaseDir,
+        storageDriver: daemonFile.storageDriver,
+        storageDriverActive: env.activeStorageDriver,
+        logMaxSize: daemonFile.logMaxSize,
+        logMaxFile: daemonFile.logMaxFile,
+        liveRestore: daemonFile.liveRestore,
+        daemonJsonPath: DAEMON_JSON_PATH,
+        dockerInstalled: env.dockerInstalled,
+        dockerVersion: env.dockerVersion,
+        pquotaSupported: env.pquotaSupported,
+        dataRootTotalBytes: diskStats.totalBytes,
+        dataRootUsedBytes: diskStats.usedBytes,
+        dataRootFreeBytes: diskStats.freeBytes,
+        daemonJsonPreview: buildDaemonJsonPreview(daemonFile),
+      };
+      return {
+        driver: 'docker-unavailable',
+        driverLabel: env.driverLabel,
+        daemonRunning: false,
+        daemonMessage: env.daemonMessage,
+        daemonConfig,
+        networks: ['bridge', 'host', 'none'],
+        containers: [],
+        images: [],
+      };
+    }
+
+    // Sandbox preview store
+    syncSandboxImageCounts(state);
+    const containers = state.sandboxContainers.map((c) => ({
+      ...c,
+      usage: jitterSandboxUsage(c),
+    }));
+    const diskStats = await getDiskStatsForPath('/');
+
+    const daemonConfig: DockerDaemonConfig = {
+      dataRoot: state.sandboxDaemon.dataRoot,
+      defaultDataBaseDir: state.sandboxDaemon.defaultDataBaseDir,
+      storageDriver: state.sandboxDaemon.storageDriver,
+      storageDriverActive: state.sandboxDaemon.storageDriver,
+      logMaxSize: state.sandboxDaemon.logMaxSize,
+      logMaxFile: state.sandboxDaemon.logMaxFile,
+      liveRestore: state.sandboxDaemon.liveRestore,
+      daemonJsonPath: DAEMON_JSON_PATH,
+      dockerInstalled: true,
+      dockerVersion: env.dockerVersion,
+      pquotaSupported: true,
+      dataRootTotalBytes: diskStats.totalBytes ?? 120 * 1024 * 1024 * 1024,
+      dataRootUsedBytes: diskStats.usedBytes ?? 34 * 1024 * 1024 * 1024,
+      dataRootFreeBytes: diskStats.freeBytes ?? 86 * 1024 * 1024 * 1024,
+      daemonJsonPreview: buildDaemonJsonPreview(state.sandboxDaemon),
+    };
+
+    return {
+      driver: 'sandbox-store',
+      driverLabel: env.driverLabel,
+      daemonRunning: true,
+      daemonMessage: null,
+      daemonConfig,
+      networks: ['bridge', 'host', 'none', 'app-net'],
+      containers,
+      images: state.sandboxImages,
+    };
+  },
+
+  async createContainer(payload: CreateDockerContainerPayload): Promise<DockerContainer> {
+    const env = await detectDockerEnvironment();
+    if (env.driver === 'docker-unavailable') {
+      throw new DockerValidationError(
+        env.daemonMessage || 'Docker não está ativo neste servidor.',
+        503
+      );
+    }
+
+    const state = readStateFile();
+    const name = validateDockerName(payload?.name);
+    const image = validateImageRef(payload?.image);
+    const restartPolicy = validateRestartPolicy(payload?.restartPolicy);
+    const command = typeof payload?.command === 'string' ? payload.command.trim().slice(0, 512) : '';
+    const cpu = parseCpuLimit(payload?.cpuLimit ?? '1 vCPU');
+    const cpuWeight = clampInt(payload?.cpuWeight, 2, 10000, 1024);
+    const cpusetCpus = validateCpuset(payload?.cpusetCpus);
+    const memory = parseMemoryBytes(payload?.memoryLimit ?? '512 MB', false, 'RAM');
+    const swap = parseMemoryBytes(payload?.swapLimit ?? '256 MB', true, 'Swap');
+    const pidsLimit = validatePidsLimit(payload?.pidsLimit ?? '256');
+    const ioWeight = clampInt(payload?.ioWeight, 10, 1000, 500);
+
+    const baseDir =
+      env.driver === 'sandbox-store'
+        ? state.sandboxDaemon.defaultDataBaseDir
+        : state.defaultDataBaseDir;
+    const defaultDataPath = path.posix.join(baseDir, name);
+    const dataPath = validateHostPath(payload?.dataPath || defaultDataPath, 'Local de dados do contêiner');
+    const dataMountTarget = validateContainerMountTarget(payload?.dataMountTarget || '/data');
+    const disk = parseDiskQuota(payload?.diskQuota ?? '10G');
+    const diskQuotaMode = validateDiskQuotaMode(payload?.diskQuotaMode, disk.gb !== null);
+
+    const network = validateNetwork(payload?.network ?? 'bridge');
+    const staticIpv4 = validateStaticIpv4(payload?.staticIpv4);
+    const ports = validatePorts(payload?.ports);
+    const mounts = validateMounts(payload?.mounts);
+    const environmentVars = validateEnvVars(payload?.environmentVars);
+    const startAfterCreate = payload?.startAfterCreate !== false;
+
+    if (env.driver === 'docker-cli') {
+      let loopImagePath: string | undefined;
+      if (diskQuotaMode === 'loop-volume' && disk.gb !== null) {
+        loopImagePath = await prepareLoopDiskVolume(name, dataPath, disk.gb);
+      } else {
+        fs.mkdirSync(dataPath, { recursive: true, mode: 0o755 });
+      }
+
+      const args = buildRunArgs(
+        name,
+        {
+          image,
+          restartPolicy,
+          command,
+          cpuNumeric: cpu.numeric,
+          cpuWeight,
+          cpusetCpus,
+          memoryBytes: memory.bytes,
+          swapBytes: swap.bytes,
+          pidsLimit,
+          ioWeight,
+          dataPath,
+          dataMountTarget,
+          diskQuotaGb: disk.gb,
+          diskQuotaMode,
+          mounts,
+          network,
+          staticIpv4,
+          ports,
+          environmentVars,
+        },
+        startAfterCreate ? 'run' : 'create'
+      );
+
+      const localImageCheck = await execCmd('docker', ['image', 'inspect', image], 5000);
+      const imageWasCached = localImageCheck.ok;
+
+      const res = await execCmd('docker', args, imageWasCached ? 90000 : 180000);
+      if (!res.ok) {
+        throw new DockerValidationError(
+          `Erro ao criar contêiner Docker "${name}": ${res.stderr.trim()}`,
+          400
+        );
+      }
+
+      state.containerMeta[name] = {
+        dataPath,
+        dataMountTarget,
+        diskQuota: disk.label,
+        diskQuotaMode,
+        loopImagePath,
+        cpuWeight,
+        ioWeight,
+        cpusetCpus,
+        pidsLimit,
+      };
+      writeStateFileAtomic(state);
+
+      logService.recordDockerLifecycleEvent(
+        name,
+        'system',
+        `[docker] Contêiner "${name}" criado (${image}${imageWasCached ? ' · imagem local reutilizada, download ignorado' : ' · imagem baixada do registry'} · dados: ${dataPath} · disco: ${disk.label}).`
+      );
+
+      const overview = await this.getOverview();
+      const created = overview.containers.find((c) => c.name === name);
+      if (!created) {
+        throw new DockerValidationError('Contêiner criado, mas não localizado ao inspecionar.', 500);
+      }
+      return created;
+    }
+
+    // Sandbox store mode
+    if (state.sandboxContainers.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
+      throw new DockerValidationError(`Já existe um contêiner Docker com o nome "${name}".`, 409);
+    }
+
+    const nowIso = new Date().toISOString();
+    const usedIps = new Set(state.sandboxContainers.map((c) => c.ipv4).filter(Boolean));
+    let assignedIp: string | null = null;
+    if (startAfterCreate && network !== 'none') {
+      if (staticIpv4) {
+        assignedIp = staticIpv4;
+      } else if (network === 'host') {
+        assignedIp = '127.0.0.1';
+      } else {
+        for (let octet = 4; octet < 250; octet += 1) {
+          const candidate = `172.17.0.${octet}`;
+          if (!usedIps.has(candidate)) {
+            assignedIp = candidate;
+            break;
+          }
+        }
+      }
+    }
+
+    const created: DockerContainer = {
+      id: `dck-${crypto.randomBytes(6).toString('hex')}`,
+      name,
+      image,
+      state: startAfterCreate ? 'RUNNING' : 'STOPPED',
+      statusText: startAfterCreate ? 'Up 1 second' : 'Created',
+      ipv4: assignedIp,
+      network,
+      restartPolicy,
+      command,
+      cpuLimit: cpu.label,
+      cpuWeight,
+      cpusetCpus,
+      memoryLimit: memory.label,
+      swapLimit: swap.label,
+      pidsLimit,
+      ioWeight,
+      dataPath,
+      dataMountTarget,
+      diskQuota: disk.label,
+      diskQuotaMode,
+      mounts,
+      ports,
+      environmentVars,
+      usage: {
+        cpuPercent: startAfterCreate ? 0.8 : 0,
+        memoryUsedBytes: startAfterCreate ? 34 * 1024 * 1024 : 0,
+        memoryLimitBytes: memory.bytes,
+        memoryPercent:
+          startAfterCreate && memory.bytes
+            ? Math.round(((34 * 1024 * 1024) / memory.bytes) * 1000) / 10
+            : 0,
+        diskUsedBytes: 64 * 1024 * 1024,
+        diskQuotaBytes: disk.bytes,
+        netRxBytes: 0,
+        netTxBytes: 0,
+        pidsCurrent: startAfterCreate ? 5 : 0,
+      },
+      createdAt: nowIso,
+      lastActionAt: nowIso,
+    };
+
+    state.sandboxContainers.push(created);
+
+    // Ensure image exists in sandbox image list
+    const [repoPart, tagPart] = image.includes(':')
+      ? [image.slice(0, image.lastIndexOf(':')), image.slice(image.lastIndexOf(':') + 1)]
+      : [image, 'latest'];
+    if (!state.sandboxImages.some((i) => i.repository === repoPart && i.tag === tagPart)) {
+      state.sandboxImages.push({
+        id: `sha256:${crypto.randomBytes(6).toString('hex')}`,
+        repository: repoPart,
+        tag: tagPart,
+        sizeBytes: 112 * 1024 * 1024,
+        createdAt: nowIso,
+        inUseCount: 1,
+      });
+    }
+    syncSandboxImageCounts(state);
+    writeStateFileAtomic(state);
+
+    logService.recordDockerLifecycleEvent(
+      name,
+      'system',
+      `[docker] Contêiner "${name}" criado (${image} · dados: ${dataPath} · cota: ${disk.label}).`
+    );
+
+    return created;
+  },
+
+  async powerAction(
+    rawName: string,
+    action: 'start' | 'stop' | 'restart' | 'pause' | 'unpause'
+  ): Promise<DockerContainer> {
+    const env = await detectDockerEnvironment();
+    if (env.driver === 'docker-unavailable') {
+      throw new DockerValidationError(
+        env.daemonMessage || 'Docker não está ativo neste servidor.',
+        503
+      );
+    }
+    const name = validateDockerName(rawName);
+
+    if (env.driver === 'docker-cli') {
+      const res = await execCmd('docker', [action, name], 30000);
+      if (!res.ok) {
+        throw new DockerValidationError(
+          `Erro ao executar "${action}" no contêiner "${name}": ${res.stderr.trim()}`,
+          400
+        );
+      }
+      logService.recordDockerLifecycleEvent(
+        name,
+        'system',
+        `[docker] Ação "${action}" executada em "${name}".`
+      );
+      const overview = await this.getOverview();
+      const found = overview.containers.find((c) => c.name === name);
+      if (!found) {
+        throw new DockerValidationError(`Contêiner "${name}" não encontrado.`, 404);
+      }
+      return found;
+    }
+
+    const state = readStateFile();
+    const target = state.sandboxContainers.find((c) => c.name === name);
+    if (!target) {
+      throw new DockerValidationError(`Contêiner Docker "${name}" não encontrado.`, 404);
+    }
+
+    const nowIso = new Date().toISOString();
+    if (action === 'start' || action === 'restart' || action === 'unpause') {
+      target.state = 'RUNNING';
+      target.statusText = action === 'restart' ? 'Up 1 second' : 'Up just now';
+      if (!target.ipv4 && target.network !== 'none') {
+        target.ipv4 = target.network === 'host' ? '127.0.0.1' : '172.17.0.12';
+      }
+      target.usage = {
+        ...target.usage,
+        cpuPercent: 1.2,
+        memoryUsedBytes: 42 * 1024 * 1024,
+        pidsCurrent: 8,
+      };
+    } else if (action === 'pause') {
+      if (target.state !== 'RUNNING') {
+        throw new DockerValidationError('Apenas contêineres em execução podem ser pausados.');
+      }
+      target.state = 'PAUSED';
+      target.statusText = 'Up (Paused)';
+    } else if (action === 'stop') {
+      target.state = 'STOPPED';
+      target.statusText = 'Exited (0) just now';
+      target.ipv4 = null;
+      target.usage = {
+        ...target.usage,
+        cpuPercent: 0,
+        memoryUsedBytes: 0,
+        memoryPercent: target.usage.memoryLimitBytes ? 0 : null,
+        pidsCurrent: 0,
+      };
+    }
+
+    target.lastActionAt = nowIso;
+    writeStateFileAtomic(state);
+    logService.recordDockerLifecycleEvent(
+      name,
+      'system',
+      `[docker] Ação "${action}" aplicada ao contêiner "${name}" (estado: ${target.state}).`
+    );
+    return target;
+  },
+
+  async updateContainer(
+    rawName: string,
+    payload: UpdateDockerContainerPayload
+  ): Promise<DockerContainer> {
+    const env = await detectDockerEnvironment();
+    if (env.driver === 'docker-unavailable') {
+      throw new DockerValidationError(
+        env.daemonMessage || 'Docker não está ativo neste servidor.',
+        503
+      );
+    }
+
+    const name = validateDockerName(rawName);
+    const overview = await this.getOverview();
+    const existing = overview.containers.find((c) => c.name === name);
+    if (!existing) {
+      throw new DockerValidationError(`Contêiner Docker "${name}" não encontrado.`, 404);
+    }
+
+    const image = payload.image !== undefined ? validateImageRef(payload.image) : existing.image;
+    const restartPolicy =
+      payload.restartPolicy !== undefined
+        ? validateRestartPolicy(payload.restartPolicy)
+        : existing.restartPolicy;
+    const command =
+      payload.command !== undefined ? payload.command.trim().slice(0, 512) : existing.command;
+    const cpu = parseCpuLimit(payload.cpuLimit ?? existing.cpuLimit);
+    const cpuWeight =
+      payload.cpuWeight !== undefined
+        ? clampInt(payload.cpuWeight, 2, 10000, existing.cpuWeight)
+        : existing.cpuWeight;
+    const cpusetCpus =
+      payload.cpusetCpus !== undefined ? validateCpuset(payload.cpusetCpus) : existing.cpusetCpus;
+    const memory = parseMemoryBytes(payload.memoryLimit ?? existing.memoryLimit, false, 'RAM');
+    const swap = parseMemoryBytes(payload.swapLimit ?? existing.swapLimit, true, 'Swap');
+    const pidsLimit =
+      payload.pidsLimit !== undefined ? validatePidsLimit(payload.pidsLimit) : existing.pidsLimit;
+    const ioWeight =
+      payload.ioWeight !== undefined
+        ? clampInt(payload.ioWeight, 10, 1000, existing.ioWeight)
+        : existing.ioWeight;
+    const dataPath =
+      payload.dataPath !== undefined
+        ? validateHostPath(payload.dataPath, 'Local de dados do contêiner')
+        : existing.dataPath;
+    const dataMountTarget =
+      payload.dataMountTarget !== undefined
+        ? validateContainerMountTarget(payload.dataMountTarget)
+        : existing.dataMountTarget;
+    const disk = parseDiskQuota(payload.diskQuota ?? existing.diskQuota);
+    const diskQuotaMode = validateDiskQuotaMode(
+      payload.diskQuotaMode ?? existing.diskQuotaMode,
+      disk.gb !== null
+    );
+    const network =
+      payload.network !== undefined ? validateNetwork(payload.network) : existing.network;
+    const staticIpv4 =
+      payload.staticIpv4 !== undefined ? validateStaticIpv4(payload.staticIpv4) : null;
+    const ports = payload.ports !== undefined ? validatePorts(payload.ports) : existing.ports;
+    const mounts = payload.mounts !== undefined ? validateMounts(payload.mounts) : existing.mounts;
+    const environmentVars =
+      payload.environmentVars !== undefined
+        ? validateEnvVars(payload.environmentVars)
+        : existing.environmentVars;
+
+    if (env.driver === 'docker-cli') {
+      const state = readStateFile();
+      const structuralChanged =
+        image !== existing.image ||
+        command !== existing.command ||
+        dataPath !== existing.dataPath ||
+        dataMountTarget !== existing.dataMountTarget ||
+        network !== existing.network ||
+        diskQuotaMode !== existing.diskQuotaMode ||
+        JSON.stringify(ports) !== JSON.stringify(existing.ports) ||
+        JSON.stringify(mounts) !== JSON.stringify(existing.mounts) ||
+        JSON.stringify(environmentVars) !== JSON.stringify(existing.environmentVars);
+
+      if (!structuralChanged) {
+        const updateArgs = ['update', '--restart', restartPolicy];
+        if (cpu.numeric !== null) updateArgs.push('--cpus', String(cpu.numeric));
+        if (cpuWeight > 0) updateArgs.push('--cpu-shares', String(cpuWeight));
+        if (cpusetCpus) updateArgs.push('--cpuset-cpus', cpusetCpus);
+        if (memory.bytes !== null) {
+          updateArgs.push('--memory', String(memory.bytes));
+          updateArgs.push(
+            '--memory-swap',
+            swap.bytes !== null ? String(memory.bytes + swap.bytes) : '-1'
+          );
+        }
+        if (pidsLimit !== 'Ilimitado') {
+          updateArgs.push('--pids-limit', pidsLimit);
+        }
+        if (ioWeight >= 10 && ioWeight <= 1000) {
+          updateArgs.push('--blkio-weight', String(ioWeight));
+        }
+        updateArgs.push(name);
+
+        const res = await execCmd('docker', updateArgs, 20000);
+        if (!res.ok) {
+          throw new DockerValidationError(
+            `Erro ao atualizar limites do contêiner "${name}": ${res.stderr.trim()}`,
+            400
+          );
+        }
+      } else {
+        const wasRunning = existing.state === 'RUNNING';
+        let loopImagePath = state.containerMeta[name]?.loopImagePath;
+        if (diskQuotaMode === 'loop-volume' && disk.gb !== null) {
+          loopImagePath = await prepareLoopDiskVolume(name, dataPath, disk.gb);
+        } else {
+          fs.mkdirSync(dataPath, { recursive: true, mode: 0o755 });
+        }
+
+        await execCmd('docker', ['stop', name], 20000);
+        const rmRes = await execCmd('docker', ['rm', name], 20000);
+        if (!rmRes.ok) {
+          throw new DockerValidationError(
+            `Erro ao recriar contêiner "${name}": ${rmRes.stderr.trim()}`,
+            400
+          );
+        }
+
+        const runArgs = buildRunArgs(
+          name,
+          {
+            image,
+            restartPolicy,
+            command,
+            cpuNumeric: cpu.numeric,
+            cpuWeight,
+            cpusetCpus,
+            memoryBytes: memory.bytes,
+            swapBytes: swap.bytes,
+            pidsLimit,
+            ioWeight,
+            dataPath,
+            dataMountTarget,
+            diskQuotaGb: disk.gb,
+            diskQuotaMode,
+            mounts,
+            network,
+            staticIpv4,
+            ports,
+            environmentVars,
+          },
+          wasRunning ? 'run' : 'create'
+        );
+        const recreateRes = await execCmd('docker', runArgs, 180000);
+        if (!recreateRes.ok) {
+          throw new DockerValidationError(
+            `Erro ao recriar contêiner "${name}" com nova configuração: ${recreateRes.stderr.trim()}`,
+            400
+          );
+        }
+
+        state.containerMeta[name] = {
+          dataPath,
+          dataMountTarget,
+          diskQuota: disk.label,
+          diskQuotaMode,
+          loopImagePath,
+          cpuWeight,
+          ioWeight,
+          cpusetCpus,
+          pidsLimit,
+        };
+      }
+
+      state.containerMeta[name] = {
+        ...(state.containerMeta[name] ?? {}),
+        dataPath,
+        dataMountTarget,
+        diskQuota: disk.label,
+        diskQuotaMode,
+        cpuWeight,
+        ioWeight,
+        cpusetCpus,
+        pidsLimit,
+      };
+      writeStateFileAtomic(state);
+
+      logService.recordDockerLifecycleEvent(
+        name,
+        'system',
+        `[docker] Configuração de "${name}" atualizada (CPU: ${cpu.label} · RAM: ${memory.label} · Disco: ${disk.label}).`
+      );
+
+      const refreshed = await this.getOverview();
+      const updated = refreshed.containers.find((c) => c.name === name);
+      if (!updated) {
+        throw new DockerValidationError(`Contêiner "${name}" não encontrado após atualização.`, 500);
+      }
+      return updated;
+    }
+
+    // Sandbox store mode
+    const state = readStateFile();
+    const idx = state.sandboxContainers.findIndex((c) => c.name === name);
+    if (idx === -1) {
+      throw new DockerValidationError(`Contêiner Docker "${name}" não encontrado.`, 404);
+    }
+    const prev = state.sandboxContainers[idx];
+    const nowIso = new Date().toISOString();
+    const updated: DockerContainer = {
+      ...prev,
+      image,
+      restartPolicy,
+      command,
+      cpuLimit: cpu.label,
+      cpuWeight,
+      cpusetCpus,
+      memoryLimit: memory.label,
+      swapLimit: swap.label,
+      pidsLimit,
+      ioWeight,
+      dataPath,
+      dataMountTarget,
+      diskQuota: disk.label,
+      diskQuotaMode,
+      mounts,
+      network,
+      ipv4: staticIpv4 ?? prev.ipv4,
+      ports,
+      environmentVars,
+      usage: {
+        ...prev.usage,
+        memoryLimitBytes: memory.bytes,
+        diskQuotaBytes: disk.bytes,
+      },
+      lastActionAt: nowIso,
+    };
+    state.sandboxContainers[idx] = updated;
+    syncSandboxImageCounts(state);
+    writeStateFileAtomic(state);
+
+    logService.recordDockerLifecycleEvent(
+      name,
+      'system',
+      `[docker] Configuração de "${name}" atualizada (CPU: ${cpu.label} · RAM: ${memory.label} · Disco: ${disk.label} · Dados: ${dataPath}).`
+    );
+
+    return updated;
+  },
+
+  async expandContainerDisk(rawName: string, newSizeGbRaw: unknown): Promise<DockerContainer> {
+    const env = await detectDockerEnvironment();
+    if (env.driver === 'docker-unavailable') {
+      throw new DockerValidationError(
+        env.daemonMessage || 'Docker não está ativo neste servidor.',
+        503
+      );
+    }
+
+    const name = validateDockerName(rawName);
+    const newSizeGb = Number(newSizeGbRaw);
+    if (!Number.isInteger(newSizeGb) || newSizeGb < 1 || newSizeGb > 4096) {
+      throw new DockerValidationError('Informe um novo tamanho inteiro entre 1 GB e 4096 GB.');
+    }
+
+    const overview = await this.getOverview();
+    const existing = overview.containers.find((c) => c.name === name);
+    if (!existing) {
+      throw new DockerValidationError(`Contêiner Docker "${name}" não encontrado.`, 404);
+    }
+
+    const currentQuota = parseDiskQuota(existing.diskQuota);
+    if (currentQuota.gb !== null && newSizeGb <= currentQuota.gb) {
+      throw new DockerValidationError(
+        `O novo tamanho (${newSizeGb}G) deve ser maior que a cota atual (${currentQuota.gb}G).`
+      );
+    }
+
+    const state = readStateFile();
+
+    if (env.driver === 'docker-cli') {
+      const meta = state.containerMeta[name];
+      if (meta?.loopImagePath && fs.existsSync(meta.loopImagePath)) {
+        await expandLoopDiskVolume(meta.dataPath, meta.loopImagePath, newSizeGb);
+      } else if (existing.diskQuotaMode === 'loop-volume') {
+        const imgPath = await prepareLoopDiskVolume(name, existing.dataPath, newSizeGb);
+        state.containerMeta[name] = {
+          ...(meta ?? {
+            dataPath: existing.dataPath,
+            dataMountTarget: existing.dataMountTarget,
+            diskQuota: `${newSizeGb}G`,
+            diskQuotaMode: 'loop-volume',
+            cpuWeight: existing.cpuWeight,
+            ioWeight: existing.ioWeight,
+            cpusetCpus: existing.cpusetCpus,
+            pidsLimit: existing.pidsLimit,
+          }),
+          loopImagePath: imgPath,
+        };
+      }
+
+      state.containerMeta[name] = {
+        ...(state.containerMeta[name] ?? {
+          dataPath: existing.dataPath,
+          dataMountTarget: existing.dataMountTarget,
+          diskQuota: `${newSizeGb}G`,
+          diskQuotaMode: existing.diskQuotaMode === 'none' ? 'loop-volume' : existing.diskQuotaMode,
+          cpuWeight: existing.cpuWeight,
+          ioWeight: existing.ioWeight,
+          cpusetCpus: existing.cpusetCpus,
+          pidsLimit: existing.pidsLimit,
+        }),
+        diskQuota: `${newSizeGb}G`,
+      };
+      writeStateFileAtomic(state);
+
+      logService.recordDockerLifecycleEvent(
+        name,
+        'system',
+        `[docker] Disco do contêiner "${name}" expandido para ${newSizeGb}G.`
+      );
+
+      const refreshed = await this.getOverview();
+      const updated = refreshed.containers.find((c) => c.name === name);
+      if (!updated) {
+        throw new DockerValidationError(`Contêiner "${name}" não encontrado.`, 404);
+      }
+      return updated;
+    }
+
+    // Sandbox store mode
+    const idx = state.sandboxContainers.findIndex((c) => c.name === name);
+    if (idx === -1) {
+      throw new DockerValidationError(`Contêiner Docker "${name}" não encontrado.`, 404);
+    }
+    const target = state.sandboxContainers[idx];
+    target.diskQuota = `${newSizeGb}G`;
+    if (target.diskQuotaMode === 'none') {
+      target.diskQuotaMode = 'loop-volume';
+    }
+    target.usage.diskQuotaBytes = newSizeGb * 1024 * 1024 * 1024;
+    target.lastActionAt = new Date().toISOString();
+    writeStateFileAtomic(state);
+
+    logService.recordDockerLifecycleEvent(
+      name,
+      'system',
+      `[docker] Disco do contêiner "${name}" expandido para ${newSizeGb}G.`
+    );
+    return target;
+  },
+
+  async deleteContainer(rawName: string, removeData = false): Promise<void> {
+    const env = await detectDockerEnvironment();
+    if (env.driver === 'docker-unavailable') {
+      throw new DockerValidationError(
+        env.daemonMessage || 'Docker não está ativo neste servidor.',
+        503
+      );
+    }
+    const name = validateDockerName(rawName);
+    const state = readStateFile();
+
+    if (env.driver === 'docker-cli') {
+      const res = await execCmd('docker', ['rm', '-f', name], 30000);
+      if (!res.ok) {
+        throw new DockerValidationError(
+          `Erro ao remover contêiner "${name}": ${res.stderr.trim()}`,
+          400
+        );
+      }
+      const meta = state.containerMeta[name];
+      if (removeData && meta?.dataPath) {
+        try {
+          const safePath = validateHostPath(meta.dataPath, 'Local de dados');
+          await unmountLoopIfPresent(safePath);
+          if (meta.loopImagePath && fs.existsSync(meta.loopImagePath)) {
+            fs.rmSync(meta.loopImagePath, { force: true });
+          }
+          if (fs.existsSync(safePath)) {
+            fs.rmSync(safePath, { recursive: true, force: true });
+          }
+        } catch {
+          // Keep removal resilient even if path already deleted
+        }
+      }
+      delete state.containerMeta[name];
+      writeStateFileAtomic(state);
+      logService.recordDockerLifecycleEvent(
+        name,
+        'system',
+        `[docker] Contêiner "${name}" removido${removeData ? ' (incluindo pasta de dados)' : ' (dados preservados)'}.`
+      );
+      return;
+    }
+
+    const exists = state.sandboxContainers.some((c) => c.name === name);
+    if (!exists) {
+      throw new DockerValidationError(`Contêiner Docker "${name}" não encontrado.`, 404);
+    }
+    state.sandboxContainers = state.sandboxContainers.filter((c) => c.name !== name);
+    syncSandboxImageCounts(state);
+    writeStateFileAtomic(state);
+    logService.recordDockerLifecycleEvent(
+      name,
+      'system',
+      `[docker] Contêiner "${name}" removido${removeData ? ' (incluindo dados)' : ' (dados preservados)'}.`
+    );
+  },
+
+  async pullImage(rawImage: unknown): Promise<DockerImageInfo> {
+    const env = await detectDockerEnvironment();
+    if (env.driver === 'docker-unavailable') {
+      throw new DockerValidationError(
+        env.daemonMessage || 'Docker não está ativo neste servidor.',
+        503
+      );
+    }
+    const imageRef = validateImageRef(rawImage);
+
+    if (env.driver === 'docker-cli') {
+      const res = await execCmd('docker', ['pull', imageRef], 240000);
+      if (!res.ok) {
+        throw new DockerValidationError(
+          `Erro ao baixar imagem "${imageRef}": ${res.stderr.trim()}`,
+          400
+        );
+      }
+      const overview = await this.getOverview();
+      const [repo, tag] = imageRef.includes(':')
+        ? [imageRef.slice(0, imageRef.lastIndexOf(':')), imageRef.slice(imageRef.lastIndexOf(':') + 1)]
+        : [imageRef, 'latest'];
+      const found = overview.images.find((i) => i.repository === repo && i.tag === tag);
+      return (
+        found ?? {
+          id: `sha256:${crypto.randomBytes(6).toString('hex')}`,
+          repository: repo,
+          tag,
+          sizeBytes: 0,
+          createdAt: new Date().toISOString(),
+          inUseCount: 0,
+        }
+      );
+    }
+
+    const state = readStateFile();
+    const [repository, tag] = imageRef.includes(':')
+      ? [imageRef.slice(0, imageRef.lastIndexOf(':')), imageRef.slice(imageRef.lastIndexOf(':') + 1)]
+      : [imageRef, 'latest'];
+    const existing = state.sandboxImages.find(
+      (i) => i.repository === repository && i.tag === tag
+    );
+    if (existing) {
+      return existing;
+    }
+    const created: DockerImageInfo = {
+      id: `sha256:${crypto.randomBytes(6).toString('hex')}`,
+      repository,
+      tag,
+      sizeBytes: 96 * 1024 * 1024,
+      createdAt: new Date().toISOString(),
+      inUseCount: 0,
+    };
+    state.sandboxImages.push(created);
+    writeStateFileAtomic(state);
+    return created;
+  },
+
+  async updateImage(rawImage: unknown): Promise<DockerImageUpdateResult> {
+    const env = await detectDockerEnvironment();
+    if (env.driver === 'docker-unavailable') {
+      throw new DockerValidationError(
+        env.daemonMessage || 'Docker não está ativo neste servidor.',
+        503
+      );
+    }
+    const imageRef = validateImageRef(rawImage);
+    const [repository, tag] = imageRef.includes(':')
+      ? [imageRef.slice(0, imageRef.lastIndexOf(':')), imageRef.slice(imageRef.lastIndexOf(':') + 1)]
+      : [imageRef, 'latest'];
+
+    if (env.driver === 'docker-cli') {
+      const beforeInspect = await execCmd(
+        'docker',
+        ['image', 'inspect', '--format', '{{.Id}}', imageRef],
+        5000
+      );
+      const prevId = beforeInspect.ok ? beforeInspect.stdout.trim() : '';
+
+      const res = await execCmd('docker', ['pull', imageRef], 240000);
+      if (!res.ok) {
+        throw new DockerValidationError(
+          `Erro ao atualizar imagem "${imageRef}": ${res.stderr.trim()}`,
+          400
+        );
+      }
+
+      const afterInspect = await execCmd(
+        'docker',
+        ['image', 'inspect', '--format', '{{.Id}}', imageRef],
+        5000
+      );
+      const nextId = afterInspect.ok ? afterInspect.stdout.trim() : '';
+      const updated = !prevId || (Boolean(nextId) && prevId !== nextId);
+
+      const overview = await this.getOverview();
+      const found = overview.images.find((i) => i.repository === repository && i.tag === tag);
+      const image: DockerImageInfo = found ?? {
+        id: nextId ? nextId.slice(0, 19) : `sha256:${crypto.randomBytes(6).toString('hex')}`,
+        repository,
+        tag,
+        sizeBytes: 0,
+        createdAt: new Date().toISOString(),
+        inUseCount: 0,
+      };
+
+      return {
+        image,
+        updated,
+        message: updated
+          ? `Nova versão da imagem ${repository}:${tag} baixada.`
+          : `Imagem ${repository}:${tag} já está na versão mais recente.`,
+      };
+    }
+
+    const state = readStateFile();
+    const existingIdx = state.sandboxImages.findIndex(
+      (i) => i.repository === repository && i.tag === tag
+    );
+    const nowIso = new Date().toISOString();
+    let updatedImg: DockerImageInfo;
+
+    if (existingIdx !== -1) {
+      const prev = state.sandboxImages[existingIdx];
+      updatedImg = {
+        ...prev,
+        id: `sha256:${crypto.randomBytes(6).toString('hex')}`,
+        createdAt: nowIso,
+      };
+      state.sandboxImages[existingIdx] = updatedImg;
+    } else {
+      updatedImg = {
+        id: `sha256:${crypto.randomBytes(6).toString('hex')}`,
+        repository,
+        tag,
+        sizeBytes: 96 * 1024 * 1024,
+        createdAt: nowIso,
+        inUseCount: 0,
+      };
+      state.sandboxImages.push(updatedImg);
+    }
+
+    syncSandboxImageCounts(state);
+    writeStateFileAtomic(state);
+
+    return {
+      image: updatedImg,
+      updated: true,
+      message: `Imagem ${repository}:${tag} atualizada no repositório local.`,
+    };
+  },
+
+  async updateAllImages(): Promise<BatchImageUpdateResult> {
+    const overview = await this.getOverview();
+    const updatable = overview.images.filter(
+      (img) =>
+        img.repository &&
+        img.repository !== '<none>' &&
+        img.tag &&
+        img.tag !== '<none>'
+    );
+
+    const results: BatchImageUpdateItem[] = [];
+    let updatedCount = 0;
+    let upToDateCount = 0;
+    let failedCount = 0;
+
+    for (const img of updatable) {
+      const ref = `${img.repository}:${img.tag}`;
+      try {
+        const res = await this.updateImage(ref);
+        if (res.updated) {
+          updatedCount += 1;
+        } else {
+          upToDateCount += 1;
+        }
+        results.push({
+          id: res.image.id,
+          label: ref,
+          engine: 'docker',
+          updated: res.updated,
+          ok: true,
+          message: res.message,
+        });
+      } catch (error) {
+        failedCount += 1;
+        results.push({
+          id: img.id,
+          label: ref,
+          engine: 'docker',
+          updated: false,
+          ok: false,
+          message: error instanceof Error ? error.message : 'Erro ao atualizar imagem Docker.',
+        });
+      }
+    }
+
+    return {
+      engine: 'docker',
+      total: updatable.length,
+      updatedCount,
+      upToDateCount,
+      failedCount,
+      results,
+    };
+  },
+
+  async removeImage(rawId: string): Promise<void> {
+    const env = await detectDockerEnvironment();
+    if (env.driver === 'docker-unavailable') {
+      throw new DockerValidationError(
+        env.daemonMessage || 'Docker não está ativo neste servidor.',
+        503
+      );
+    }
+    const imageId = rawId.trim();
+    if (!imageId || imageId.startsWith('-') || !/^[a-zA-Z0-9:._/-]{4,128}$/.test(imageId)) {
+      throw new DockerValidationError('ID de imagem Docker inválido.');
+    }
+
+    if (env.driver === 'docker-cli') {
+      const res = await execCmd('docker', ['rmi', imageId], 30000);
+      if (!res.ok) {
+        throw new DockerValidationError(
+          `Não foi possível remover a imagem: ${res.stderr.trim()}`,
+          400
+        );
+      }
+      return;
+    }
+
+    const state = readStateFile();
+    const found = state.sandboxImages.find((i) => i.id === imageId);
+    if (!found) {
+      throw new DockerValidationError('Imagem Docker não encontrada.', 404);
+    }
+    syncSandboxImageCounts(state);
+    if (found.inUseCount > 0) {
+      throw new DockerValidationError(
+        `A imagem "${found.repository}:${found.tag}" está em uso por ${found.inUseCount} contêiner(es). Remova os contêineres antes.`,
+        409
+      );
+    }
+    state.sandboxImages = state.sandboxImages.filter((i) => i.id !== imageId);
+    writeStateFileAtomic(state);
+  },
+
+  async updateDaemonConfig(
+    payload: UpdateDockerDaemonConfigPayload
+  ): Promise<{ daemonConfig: DockerDaemonConfig; restarted: boolean; warning: string | null }> {
+    const env = await detectDockerEnvironment();
+    const state = readStateFile();
+
+    const dataRoot = validateHostPath(payload?.dataRoot, 'Diretório data-root do Docker');
+    const defaultDataBaseDir = validateHostPath(
+      payload?.defaultDataBaseDir,
+      'Diretório base padrão dos contêineres'
+    );
+    const storageDriver =
+      typeof payload?.storageDriver === 'string' ? payload.storageDriver.trim() : 'overlay2';
+    if (!(ALLOWED_STORAGE_DRIVERS as readonly string[]).includes(storageDriver)) {
+      throw new DockerValidationError(
+        `Storage driver inválido. Use: ${ALLOWED_STORAGE_DRIVERS.join(', ')}.`
+      );
+    }
+    const logMaxSize =
+      typeof payload?.logMaxSize === 'string' ? payload.logMaxSize.trim() : '10m';
+    if (!LOG_SIZE_REGEX.test(logMaxSize)) {
+      throw new DockerValidationError(
+        'Tamanho máximo de log inválido (ex.: 10m, 25m, 100m, 1g).'
+      );
+    }
+    const logMaxFile =
+      typeof payload?.logMaxFile === 'string' ? payload.logMaxFile.trim() : '3';
+    if (!LOG_FILE_REGEX.test(logMaxFile)) {
+      throw new DockerValidationError('Quantidade de arquivos de log deve ser entre 1 e 999.');
+    }
+    const liveRestore = payload?.liveRestore !== false;
+    const restartDaemon = Boolean(payload?.restartDaemon);
+
+    state.defaultDataBaseDir = defaultDataBaseDir;
+
+    if (env.driver === 'sandbox-store') {
+      state.sandboxDaemon = {
+        dataRoot,
+        defaultDataBaseDir,
+        storageDriver,
+        logMaxSize,
+        logMaxFile,
+        liveRestore,
+      };
+      writeStateFileAtomic(state);
+      const overview = await this.getOverview();
+      return {
+        daemonConfig: overview.daemonConfig,
+        restarted: restartDaemon,
+        warning: null,
+      };
+    }
+
+    // Real Linux host: write /etc/docker/daemon.json preserving unknown user keys
+    const existingDaemon = readRealDaemonJson(env.activeDataRoot, env.activeStorageDriver);
+    const merged: Record<string, unknown> = {
+      ...existingDaemon.rawObject,
+      'data-root': dataRoot,
+      'storage-driver': storageDriver,
+      'live-restore': liveRestore,
+      'log-driver': 'json-file',
+      'log-opts': {
+        ...(existingDaemon.rawObject['log-opts'] &&
+        typeof existingDaemon.rawObject['log-opts'] === 'object'
+          ? (existingDaemon.rawObject['log-opts'] as Record<string, unknown>)
+          : {}),
+        'max-size': logMaxSize,
+        'max-file': logMaxFile,
+      },
+    };
+
+    try {
+      fs.mkdirSync(path.dirname(DAEMON_JSON_PATH), { recursive: true, mode: 0o755 });
+      fs.mkdirSync(dataRoot, { recursive: true, mode: 0o755 });
+      fs.mkdirSync(defaultDataBaseDir, { recursive: true, mode: 0o755 });
+
+      const tmp = `${DAEMON_JSON_PATH}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(merged, null, 2) + '\n', {
+        encoding: 'utf-8',
+        mode: 0o644,
+      });
+      fs.renameSync(tmp, DAEMON_JSON_PATH);
+    } catch (err) {
+      throw new DockerValidationError(
+        `Falha ao gravar ${DAEMON_JSON_PATH}: ${err instanceof Error ? err.message : 'sem permissão.'}`,
+        500
+      );
+    }
+
+    writeStateFileAtomic(state);
+
+    let restarted = false;
+    let warning: string | null = null;
+    if (restartDaemon && env.dockerInstalled) {
+      const restartRes = await execCmd('systemctl', ['restart', 'docker'], 30000);
+      if (restartRes.ok) {
+        restarted = true;
+      } else {
+        warning = `Arquivo ${DAEMON_JSON_PATH} salvo, mas o reinício do docker.service retornou: ${restartRes.stderr.trim()}`;
+      }
+    } else if (dataRoot !== env.activeDataRoot || storageDriver !== env.activeStorageDriver) {
+      warning =
+        'Alterações de data-root ou storage-driver passam a valer após reiniciar o serviço docker (systemctl restart docker).';
+    }
+
+    const overview = await this.getOverview();
+    return {
+      daemonConfig: overview.daemonConfig,
+      restarted,
+      warning,
+    };
+  },
+
+  async getStreamContext(rawName: string): Promise<{
+    isDockerCli: boolean;
+    isRunning: boolean;
+    container: DockerContainer;
+    driver: DockerDriverMode;
+  }> {
+    const name = validateDockerName(rawName);
+    const overview = await this.getOverview();
+    const found = overview.containers.find((c) => c.name === name);
+    if (!found) {
+      throw new DockerValidationError(`Contêiner Docker "${name}" não encontrado.`, 404);
+    }
+    return {
+      isDockerCli: overview.driver === 'docker-cli',
+      isRunning: found.state === 'RUNNING',
+      container: found,
+      driver: overview.driver,
+    };
+  },
+};

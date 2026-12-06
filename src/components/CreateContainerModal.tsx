@@ -1,9 +1,10 @@
-import { Sparkles, X } from 'lucide-react';
-import { useEffect, useState, type FormEvent } from 'react';
+import { CheckCircle2, HardDriveDownload, Sparkles, X } from 'lucide-react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import type {
   BackingStoreType,
   ContainerFilesystem,
   CreateContainerPayload,
+  LxcCachedImage,
   LxcDistroOption,
   NetworkDefaultsResponse,
 } from '../types/lxc.ts';
@@ -13,7 +14,10 @@ interface CreateContainerModalProps {
   isSubmitting: boolean;
   errorMessage: string | null;
   distros: LxcDistroOption[];
+  cachedImages?: LxcCachedImage[];
+  initialImage?: string | null;
   networkDefaults: NetworkDefaultsResponse;
+  onManageImages?: () => void;
   onClose: () => void;
   onSubmit: (payload: CreateContainerPayload) => Promise<void>;
 }
@@ -56,7 +60,10 @@ export function CreateContainerModal({
   isSubmitting,
   errorMessage,
   distros,
+  cachedImages = [],
+  initialImage = null,
   networkDefaults,
+  onManageImages,
   onClose,
   onSubmit,
 }: CreateContainerModalProps) {
@@ -80,6 +87,32 @@ export function CreateContainerModal({
   const [autostart, setAutostart] = useState(false);
   const [startAfterCreate, setStartAfterCreate] = useState(true);
 
+  const cachedOptionList = useMemo(() => {
+    const seen = new Set<string>();
+    const items: Array<{ id: string; label: string; sizeMb: number }> = [];
+    for (const img of cachedImages) {
+      const optionId = `${img.distro}|${img.release}|${img.variant || 'default'}`;
+      if (seen.has(optionId)) continue;
+      seen.add(optionId);
+      items.push({
+        id: optionId,
+        label: `${img.distro}:${img.release} (${img.arch} · em cache local)`,
+        sizeMb: Math.round((img.sizeBytes || 0) / (1024 * 1024)),
+      });
+    }
+    return items;
+  }, [cachedImages]);
+
+  const cachedKeySet = useMemo(
+    () => new Set(cachedOptionList.map((item) => item.id.toLowerCase())),
+    [cachedOptionList]
+  );
+
+  const remoteDistros = useMemo(
+    () => distros.filter((d) => !cachedKeySet.has(d.id.toLowerCase())),
+    [distros, cachedKeySet]
+  );
+
   useEffect(() => {
     if (isOpen) {
       setActiveTab('system');
@@ -88,10 +121,26 @@ export function CreateContainerModal({
       setIpv4Cidr(networkDefaults.suggestedIpCidr);
       setGateway(networkDefaults.gateway);
       setDns(networkDefaults.dns);
+
+      if (initialImage) {
+        const normalized = initialImage.trim().toLowerCase();
+        const colonMatch = normalized.match(/^([^:/|]+)[:/]([^:/|]+)(?:[:/]([^:/|]+))?$/);
+        if (colonMatch) {
+          setSelectedDistroId(`${colonMatch[1]}|${colonMatch[2]}|${colonMatch[3] || 'default'}`);
+        } else {
+          setSelectedDistroId(initialImage);
+        }
+      } else if (cachedOptionList.length > 0) {
+        setSelectedDistroId(cachedOptionList[0].id);
+      } else if (distros.length > 0) {
+        setSelectedDistroId(distros[0].id);
+      }
     }
-  }, [isOpen, networkDefaults]);
+  }, [isOpen, networkDefaults, initialImage, cachedOptionList, distros]);
 
   if (!isOpen) return null;
+
+  const isSelectedCached = cachedKeySet.has(selectedDistroId.toLowerCase());
 
   const handleFilesystemChange = (nextFs: ContainerFilesystem) => {
     setFilesystem(nextFs);
@@ -215,24 +264,71 @@ export function CreateContainerModal({
               </div>
 
               <div>
-                <label
-                  htmlFor="lxc-distro"
-                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
-                >
-                  Distribuição do repositório LXC
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label
+                    htmlFor="lxc-distro"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Imagem / Distribuição LXC
+                  </label>
+                  {onManageImages && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onManageImages();
+                      }}
+                      className="inline-flex items-center gap-1 text-xs text-sky-700 dark:text-sky-400 hover:underline"
+                    >
+                      <HardDriveDownload className="w-3 h-3" />
+                      <span>Gerenciar imagens</span>
+                    </button>
+                  )}
+                </div>
                 <select
                   id="lxc-distro"
                   value={selectedDistroId}
                   onChange={(e) => setSelectedDistroId(e.target.value)}
                   className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
                 >
-                  {distros.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.label}
-                    </option>
-                  ))}
+                  {cachedOptionList.length > 0 && (
+                    <optgroup label="Em cache local (criação rápida — pula download)">
+                      {cachedOptionList.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.label}
+                          {item.sizeMb > 0 ? ` · ${item.sizeMb} MB` : ''}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <optgroup label="Repositório remoto (baixa ao criar)">
+                    {remoteDistros.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </optgroup>
                 </select>
+                <p
+                  className={`mt-1.5 text-xs flex items-center gap-1.5 ${
+                    isSelectedCached
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {isSelectedCached ? (
+                    <>
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        Imagem já disponível no cache local — o download será pulado na criação.
+                      </span>
+                    </>
+                  ) : (
+                    <span>
+                      Será baixada da internet ao criar. Baixe antes na aba Imagens para criação instantânea.
+                    </span>
+                  )}
+                </p>
               </div>
 
               <div className="space-y-2.5 pt-1">

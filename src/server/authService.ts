@@ -49,8 +49,8 @@ interface StoredUserRecord {
   updatedAt: string;
 }
 
-interface StoredAuthFileV3 {
-  schemaVersion: 3;
+interface StoredAuthFileV4 {
+  schemaVersion: 4;
   users: StoredUserRecord[];
 }
 
@@ -209,7 +209,7 @@ function toManagedUser(record: StoredUserRecord): ManagedUser {
   };
 }
 
-function writeStoreAtomic(store: StoredAuthFileV3, exclusive = false): void {
+function writeStoreAtomic(store: StoredAuthFileV4, exclusive = false): void {
   const filePath = resolveAuthFilePath();
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) {
@@ -265,6 +265,24 @@ function sanitizeStoredUser(
     }
   }
 
+  // Backfill new v4 Docker permissions cleanly when upgrading from v1/v2/v3 (v1.0.0..v1.2.0)
+  // Admins receive full Docker access automatically; non-admin users stay opted-out until granted.
+  if (fromLegacySchemaVersion < 4) {
+    const isAdmin = Boolean(isPrimaryAdmin || normalizedPerms.usersManage);
+    if (typeof rawPerms.dockerConfig !== 'boolean') {
+      normalizedPerms.dockerConfig = isAdmin;
+    }
+    if (typeof rawPerms.dockerManage !== 'boolean') {
+      normalizedPerms.dockerManage = isAdmin;
+    }
+    if (typeof rawPerms.dockerTerminal !== 'boolean') {
+      normalizedPerms.dockerTerminal = isAdmin;
+    }
+    if (typeof rawPerms.dockerView !== 'boolean') {
+      normalizedPerms.dockerView = isAdmin;
+    }
+  }
+
   let allowedContainers: string[] | null = null;
   if (Array.isArray(raw.allowedContainers)) {
     const validNames = raw.allowedContainers
@@ -309,10 +327,10 @@ function sanitizeStoredUser(
 }
 
 /**
- * Reads auth.json with automatic, zero-downtime migration from v1 (1.0.0 single-admin)
- * and v2 (1.1.0 multi-user) to v3 (multi-user + container scope + password policy).
+ * Reads auth.json with automatic, zero-downtime migration from v1 (1.0.0 single-admin),
+ * v2 (1.1.0 multi-user) and v3 (1.2.0 firewall + container scope) to v4 (1.3.0 Docker RBAC).
  */
-function readAuthStore(): StoredAuthFileV3 | null {
+function readAuthStore(): StoredAuthFileV4 | null {
   const filePath = resolveAuthFilePath();
   if (!fs.existsSync(filePath)) {
     return null;
@@ -323,9 +341,9 @@ function readAuthStore(): StoredAuthFileV3 | null {
       { schemaVersion?: number; users?: Partial<StoredUserRecord>[] } & LegacyStoredAuthRecordV1
     >;
 
-    // Schema v3 (current) or Schema v2 (v1.1.0 -> auto-migrate to v3)
+    // Schema v4 (current) or Schema v2/v3 (v1.1.0 / v1.2.0 -> auto-migrate to v4)
     if (
-      (parsed.schemaVersion === 3 || parsed.schemaVersion === 2) &&
+      (parsed.schemaVersion === 4 || parsed.schemaVersion === 3 || parsed.schemaVersion === 2) &&
       Array.isArray(parsed.users)
     ) {
       const sourceVersion = parsed.schemaVersion;
@@ -335,8 +353,8 @@ function readAuthStore(): StoredAuthFileV3 | null {
       if (users.length === 0) {
         return null;
       }
-      const store: StoredAuthFileV3 = { schemaVersion: 3, users };
-      if (sourceVersion < 3) {
+      const store: StoredAuthFileV4 = { schemaVersion: 4, users };
+      if (sourceVersion < 4) {
         try {
           writeStoreAtomic(store, false);
         } catch {
@@ -358,8 +376,8 @@ function readAuthStore(): StoredAuthFileV3 | null {
       const nowIso = new Date().toISOString();
       const createdAt = parsed.createdAt || nowIso;
       const updatedAt = parsed.updatedAt || nowIso;
-      const migratedStore: StoredAuthFileV3 = {
-        schemaVersion: 3,
+      const migratedStore: StoredAuthFileV4 = {
+        schemaVersion: 4,
         users: [
           {
             id: `usr_${crypto.randomBytes(8).toString('hex')}`,
@@ -689,7 +707,7 @@ export const authService = {
     };
 
     try {
-      writeStoreAtomic({ schemaVersion: 3, users: [adminRecord] }, true);
+      writeStoreAtomic({ schemaVersion: 4, users: [adminRecord] }, true);
     } catch {
       throw new AuthError('O administrador já foi configurado por outra requisição.', 409);
     }
@@ -883,11 +901,15 @@ export const authService = {
     );
     const permissions = normalizePermissions(payload?.permissions, EMPTY_PERMISSIONS);
 
-    // Container-scoped users cannot manage global users or host shell
+    // Container-scoped users cannot manage global users, host shell, or global Docker daemon/containers
     if (allowedContainers && allowedContainers.length > 0) {
       permissions.usersManage = false;
       permissions.containersCreate = false;
       permissions.hostTerminal = false;
+      permissions.dockerView = false;
+      permissions.dockerManage = false;
+      permissions.dockerTerminal = false;
+      permissions.dockerConfig = false;
     }
 
     const envCreds = getEnvCredentials();
@@ -898,7 +920,7 @@ export const authService = {
       );
     }
 
-    const store: StoredAuthFileV3 = readAuthStore() ?? { schemaVersion: 3, users: [] };
+    const store: StoredAuthFileV4 = readAuthStore() ?? { schemaVersion: 4, users: [] };
     if (store.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
       throw new AuthError(`Já existe um usuário cadastrado com o login "${username}".`, 409);
     }
@@ -963,6 +985,10 @@ export const authService = {
       nextPermissions.usersManage = false;
       nextPermissions.containersCreate = false;
       nextPermissions.hostTerminal = false;
+      nextPermissions.dockerView = false;
+      nextPermissions.dockerManage = false;
+      nextPermissions.dockerTerminal = false;
+      nextPermissions.dockerConfig = false;
     }
 
     const nextDisplayName =

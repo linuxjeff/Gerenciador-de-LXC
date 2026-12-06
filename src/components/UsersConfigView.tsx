@@ -64,6 +64,10 @@ const SCOPED_BLOCKED_PERMISSIONS = new Set<PermissionKey>([
   'usersManage',
   'containersCreate',
   'hostTerminal',
+  'dockerView',
+  'dockerManage',
+  'dockerTerminal',
+  'dockerConfig',
 ]);
 
 function formatShortDate(iso: string | null): string {
@@ -143,6 +147,10 @@ export function UsersConfigView({
       usersManage: false,
       containersCreate: false,
       hostTerminal: false,
+      dockerView: false,
+      dockerManage: false,
+      dockerTerminal: false,
+      dockerConfig: false,
     };
   };
 
@@ -219,6 +227,11 @@ export function UsersConfigView({
       }
       if (!nextValue && key === 'firewallView') {
         draft.firewallManage = false;
+      }
+      if (!nextValue && key === 'dockerView') {
+        draft.dockerManage = false;
+        draft.dockerTerminal = false;
+        draft.dockerConfig = false;
       }
 
       return sanitizeForScope(normalizePermissions(draft, EMPTY_PERMISSIONS), formScopeMode);

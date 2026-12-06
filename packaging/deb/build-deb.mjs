@@ -4,8 +4,8 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 
 const PKG_NAME = 'gerenciador-lxc';
-const rawVersion = (process.env.PKG_VERSION || '1.2.0').trim().replace(/^v/i, '');
-const PKG_VERSION = /^[0-9][0-9A-Za-z.+~-]*$/.test(rawVersion) ? rawVersion : '1.2.0';
+const rawVersion = (process.env.PKG_VERSION || '1.3.0').trim().replace(/^v/i, '');
+const PKG_VERSION = /^[0-9][0-9A-Za-z.+~-]*$/.test(rawVersion) ? rawVersion : '1.3.0';
 const PKG_ARCH = 'all';
 const DEB_FILENAME = `${PKG_NAME}_${PKG_VERSION}_${PKG_ARCH}.deb`;
 
@@ -117,6 +117,8 @@ LXC_PANEL_PORT=80
 LXC_MDNS_HOSTNAME=gerenciado-lxc.local
 LXC_AUTH_FILE=/etc/gerenciador-lxc/auth.json
 LXC_FIREWALL_FILE=/etc/gerenciador-lxc/firewall.json
+LXC_DOCKER_STATE_FILE=/etc/gerenciador-lxc/docker.json
+LXC_DAEMON_CONFIG_FILE=/etc/gerenciador-lxc/lxc-daemon.json
 # Opcional: defina uma chave fixa (>= 16 caracteres) para manter sessões web ativas após reiniciar ou atualizar o pacote
 # LXC_SESSION_SECRET=
 # Opcional: defina usuário e senha fixos por variável de ambiente (além das contas cadastradas em /etc/gerenciador-lxc/auth.json)
@@ -171,11 +173,13 @@ Priority: optional
 Architecture: ${PKG_ARCH}
 Maintainer: Equipe LXC <dev@gerenciador-lxc.local>
 Depends: nodejs (>= 20.0.0), lxc, lxc-templates, bridge-utils, uidmap, dnsmasq-base, iptables, openssl, xfsprogs, btrfs-progs, e2fsprogs, git, util-linux, python3, avahi-daemon, avahi-utils, libnss-mdns
-Description: Gerenciador Web de Conteineres LXC para Debian 13
+Suggests: docker.io | docker-ce, docker-compose-v2
+Description: Gerenciador Web de Conteineres LXC e Docker para Debian 13
  Painel web leve em Express + React para listar, criar, configurar,
- transferir arquivos, acessar via terminal interativo, monitorar recursos
- do host, logs em tempo real e expandir discos virtuais de conteineres
- LXC no Debian 13 com descoberta mDNS (gerenciado-lxc.local).
+ transferir arquivos, gerenciar firewall, acessar via terminal interativo,
+ monitorar recursos do host, logs em tempo real e expandir discos virtuais
+ de conteineres LXC e Docker no Debian 13 com descoberta mDNS
+ (gerenciado-lxc.local).
 `;
 fs.writeFileSync(path.join(debianDir, 'control'), controlContent, 'utf-8');
 
@@ -197,6 +201,12 @@ if [ "$1" = "configure" ]; then
   if [ -f /etc/gerenciador-lxc/firewall.json ]; then
     chmod 600 /etc/gerenciador-lxc/firewall.json || true
   fi
+  if [ -f /etc/gerenciador-lxc/docker.json ]; then
+    chmod 600 /etc/gerenciador-lxc/docker.json || true
+  fi
+  if [ -f /etc/gerenciador-lxc/lxc-daemon.json ]; then
+    chmod 600 /etc/gerenciador-lxc/lxc-daemon.json || true
+  fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
     systemctl enable avahi-daemon.service >/dev/null 2>&1 || true
@@ -209,7 +219,7 @@ if [ "$1" = "configure" ]; then
   echo "Gerenciador de LXC v${PKG_VERSION} instalado e em execucao na porta 80:"
   echo "  -> http://gerenciado-lxc.local/ (mDNS)"
   echo "  -> http://<IP-DO-HOST>/"
-  echo "Contas e regras de firewall preservadas em /etc/gerenciador-lxc/."
+  echo "Contas, firewall e configuracoes Docker preservados em /etc/gerenciador-lxc/ (auth.json, firewall.json e docker.json)."
   echo "Para alterar porta, mDNS ou credenciais fixas, edite /etc/default/gerenciador-lxc e reinicie o servico."
 fi
 

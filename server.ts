@@ -4,13 +4,16 @@ import http from 'node:http';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { AuthError, authService, canAccessContainer } from './src/server/authService.ts';
+import { DockerValidationError, dockerService } from './src/server/dockerService.ts';
 import { FileTransferError, fileService } from './src/server/fileService.ts';
 import { FirewallValidationError, firewallService } from './src/server/firewallService.ts';
 import { hostService } from './src/server/hostService.ts';
 import { logService } from './src/server/logService.ts';
 import { LxcValidationError, lxcService } from './src/server/lxcService.ts';
+import { lxcSystemService } from './src/server/lxcSystemService.ts';
 import { mdnsService } from './src/server/mdnsService.ts';
 import {
+  attachDockerTerminalSession,
   attachHostTerminalSession,
   attachTerminalSession,
 } from './src/server/terminalService.ts';
@@ -18,7 +21,7 @@ import type { AuthUser, FileTargetKind, PermissionKey } from './src/types/lxc.ts
 
 const PORT = Number(process.env.LXC_PANEL_PORT) || 3000;
 const RELEASE_DIR = path.resolve(process.cwd(), 'release');
-const DEFAULT_DEB_FILENAME = 'gerenciador-lxc_1.2.0_all.deb';
+const DEFAULT_DEB_FILENAME = 'gerenciador-lxc_1.3.0_all.deb';
 
 function resolveLatestDebFile(): { filename: string; filePath: string; sizeBytes: number } | null {
   try {
@@ -236,7 +239,7 @@ async function startServer() {
   app.post(
     '/api/auth/ws-ticket',
     requireAuth,
-    requireAnyPermission('containersTerminal', 'hostTerminal'),
+    requireAnyPermission('containersTerminal', 'hostTerminal', 'dockerTerminal'),
     (req: AuthenticatedRequest, res) => {
       const ticket = authService.issueWsTicket(req.authUser!.username);
       res.json({ ticket });
@@ -466,6 +469,155 @@ async function startServer() {
       res.status(500).json({ error: message });
     }
   });
+
+  app.get(
+    '/api/lxc/overview',
+    requireAuth,
+    requirePermission('containersView'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const overview = await lxcSystemService.getOverview(req.authUser!.allowedContainers);
+        res.json(overview);
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao consultar visão geral do LXC.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/lxc/images/pull',
+    requireAuth,
+    requirePermission('containersCreate'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a um contêiner específico não podem baixar imagens globais do LXC.',
+        });
+        return;
+      }
+      try {
+        const image = await lxcSystemService.pullCachedImage(req.body ?? {});
+        res.status(201).json({ image });
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao baixar imagem LXC.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/lxc/images/update-all',
+    requireAuth,
+    requirePermission('containersCreate'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error:
+            'Contas restritas a um contêiner específico não podem atualizar imagens globais do LXC.',
+        });
+        return;
+      }
+      try {
+        const result = await lxcSystemService.updateAllCachedImages();
+        res.json(result);
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar imagens LXC em lote.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/lxc/images/:id/update',
+    requireAuth,
+    requirePermission('containersCreate'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error:
+            'Contas restritas a um contêiner específico não podem atualizar imagens globais do LXC.',
+        });
+        return;
+      }
+      try {
+        const result = await lxcSystemService.updateCachedImage(req.params.id);
+        res.json(result);
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao atualizar imagem LXC.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/lxc/images/:id',
+    requireAuth,
+    requirePermission('containersCreate'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a um contêiner específico não podem remover imagens globais do LXC.',
+        });
+        return;
+      }
+      try {
+        await lxcSystemService.removeCachedImage(req.params.id);
+        res.json({ deleted: true });
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao remover imagem LXC.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.put(
+    '/api/lxc/daemon-config',
+    requireAuth,
+    requirePermission('containersConfig'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a um contêiner específico não podem alterar a configuração global do daemon LXC.',
+        });
+        return;
+      }
+      try {
+        const result = await lxcSystemService.updateDaemonConfig(req.body ?? {});
+        res.json(result);
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao salvar configuração global do LXC.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
 
   app.get(
     '/api/containers/:name/config',
@@ -755,6 +907,301 @@ async function startServer() {
     }
   );
 
+  // Docker Container Management (configurable data-root, disk quotas, resources, live stats)
+  app.get(
+    '/api/docker/overview',
+    requireAuth,
+    requirePermission('dockerView'),
+    async (_req, res) => {
+      try {
+        const overview = await dockerService.getOverview();
+        res.json(overview);
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao consultar ambiente Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/docker/containers',
+    requireAuth,
+    requirePermission('dockerManage'),
+    async (req, res) => {
+      try {
+        const container = await dockerService.createContainer(req.body ?? {});
+        res.status(201).json({ container });
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao criar contêiner Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  for (const action of ['start', 'stop', 'restart', 'pause', 'unpause'] as const) {
+    app.post(
+      `/api/docker/containers/:name/${action}`,
+      requireAuth,
+      requirePermission('dockerManage'),
+      async (req, res) => {
+        try {
+          const container = await dockerService.powerAction(req.params.name, action);
+          res.json({ container });
+        } catch (error) {
+          if (error instanceof DockerValidationError) {
+            res.status(error.statusCode).json({ error: error.message });
+            return;
+          }
+          const message =
+            error instanceof Error ? error.message : `Erro ao executar ${action} no contêiner Docker.`;
+          res.status(500).json({ error: message });
+        }
+      }
+    );
+  }
+
+  app.put(
+    '/api/docker/containers/:name',
+    requireAuth,
+    requirePermission('dockerManage'),
+    async (req, res) => {
+      try {
+        const container = await dockerService.updateContainer(req.params.name, req.body ?? {});
+        res.json({ container });
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar contêiner Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/docker/containers/:name/expand-disk',
+    requireAuth,
+    requirePermission('dockerManage'),
+    async (req, res) => {
+      try {
+        const container = await dockerService.expandContainerDisk(
+          req.params.name,
+          req.body?.newSizeGb
+        );
+        res.json({ container });
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao expandir disco do contêiner Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/docker/containers/:name',
+    requireAuth,
+    requirePermission('dockerManage'),
+    async (req, res) => {
+      try {
+        const removeData = req.query.removeData === 'true';
+        await dockerService.deleteContainer(req.params.name, removeData);
+        res.json({ deleted: true });
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao remover contêiner Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.get(
+    '/api/docker/containers/:name/logs/stream',
+    requireAuth,
+    requirePermission('dockerView'),
+    async (req, res) => {
+      try {
+        const containerName = req.params.name;
+        const context = await dockerService.getStreamContext(containerName);
+
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders();
+
+        const unsubscribe = logService.subscribeDockerLogs(
+          containerName,
+          { isDockerCli: context.isDockerCli, isRunning: context.isRunning },
+          (entry) => {
+            res.write(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
+          }
+        );
+
+        const keepAliveTimer = setInterval(() => {
+          res.write(': keepalive\n\n');
+        }, 25000);
+
+        req.on('close', () => {
+          clearInterval(keepAliveTimer);
+          unsubscribe();
+          res.end();
+        });
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao abrir stream de logs Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/docker/images/pull',
+    requireAuth,
+    requirePermission('dockerManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error:
+            'Contas restritas a um contêiner específico não podem baixar imagens globais do Docker.',
+        });
+        return;
+      }
+      try {
+        const image = await dockerService.pullImage(req.body?.image);
+        res.status(201).json({ image });
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao baixar imagem Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/docker/images/update',
+    requireAuth,
+    requirePermission('dockerManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error:
+            'Contas restritas a um contêiner específico não podem atualizar imagens globais do Docker.',
+        });
+        return;
+      }
+      try {
+        const result = await dockerService.updateImage(req.body?.image);
+        res.json(result);
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar imagem Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/docker/images/update-all',
+    requireAuth,
+    requirePermission('dockerManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error:
+            'Contas restritas a um contêiner específico não podem atualizar imagens globais do Docker.',
+        });
+        return;
+      }
+      try {
+        const result = await dockerService.updateAllImages();
+        res.json(result);
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar imagens Docker em lote.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/docker/images/:id',
+    requireAuth,
+    requirePermission('dockerManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error:
+            'Contas restritas a um contêiner específico não podem remover imagens globais do Docker.',
+        });
+        return;
+      }
+      try {
+        await dockerService.removeImage(req.params.id);
+        res.json({ deleted: true });
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao remover imagem Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.put(
+    '/api/docker/daemon-config',
+    requireAuth,
+    requirePermission('dockerConfig'),
+    async (req, res) => {
+      try {
+        const result = await dockerService.updateDaemonConfig(req.body ?? {});
+        res.json(result);
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao salvar configuração do daemon Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
   app.get('/api/package/deb/status', requireAuth, (_req, res) => {
     const latest = resolveLatestDebFile();
     if (!latest) {
@@ -981,9 +1428,10 @@ async function startServer() {
   httpServer.on('upgrade', (req, socket, head) => {
     const parsedUrl = new URL(req.url || '/', 'http://localhost');
     const containerMatch = parsedUrl.pathname.match(/^\/api\/containers\/([^/]+)\/terminal$/);
+    const dockerMatch = parsedUrl.pathname.match(/^\/api\/docker\/containers\/([^/]+)\/terminal$/);
     const isHostTerminal = parsedUrl.pathname === '/api/host/terminal';
 
-    if (!containerMatch && !isHostTerminal) {
+    if (!containerMatch && !dockerMatch && !isHostTerminal) {
       for (const listener of existingUpgradeListeners) {
         (listener as (...args: unknown[]) => void).call(httpServer, req, socket, head);
       }
@@ -1033,7 +1481,11 @@ async function startServer() {
       return;
     }
 
-    const requiredWsPerm: PermissionKey = isHostTerminal ? 'hostTerminal' : 'containersTerminal';
+    const requiredWsPerm: PermissionKey = isHostTerminal
+      ? 'hostTerminal'
+      : dockerMatch
+        ? 'dockerTerminal'
+        : 'containersTerminal';
     if (!authedUser.permissions[requiredWsPerm]) {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
@@ -1051,6 +1503,14 @@ async function startServer() {
       }
       terminalWss.handleUpgrade(req, socket, head, (ws) => {
         void attachHostTerminalSession(ws, cols, rows, PORT);
+      });
+      return;
+    }
+
+    if (dockerMatch) {
+      const dockerName = decodeURIComponent(dockerMatch[1]);
+      terminalWss.handleUpgrade(req, socket, head, (ws) => {
+        void attachDockerTerminalSession(ws, dockerName, cols, rows);
       });
       return;
     }

@@ -1,11 +1,18 @@
 import type {
   AuthSessionResponse,
   AuthStatusResponse,
+  BatchImageUpdateResult,
   ContainerFirewallPolicy,
   ContainersListResponse,
   CreateContainerPayload,
+  CreateDockerContainerPayload,
   CreateFirewallRulePayload,
   CreateUserPayload,
+  DockerContainer,
+  DockerDaemonConfig,
+  DockerImageInfo,
+  DockerImageUpdateResult,
+  DockerOverviewResponse,
   FileListResponse,
   FileTargetKind,
   FileUploadResult,
@@ -13,13 +20,21 @@ import type {
   FirewallRule,
   FirewallStateResponse,
   HostMetricsResponse,
+  LxcCachedImage,
   LxcContainer,
   LxcContainerConfig,
+  LxcDaemonConfig,
   LxcDistroOption,
+  LxcImageUpdateResult,
+  LxcOverviewResponse,
   ManagedUser,
   NetworkDefaultsResponse,
+  PullLxcImagePayload,
   UpdateContainerConfigPayload,
+  UpdateDockerContainerPayload,
+  UpdateDockerDaemonConfigPayload,
   UpdateFirewallRulePayload,
+  UpdateLxcDaemonConfigPayload,
   UpdateUserPayload,
 } from '../types/lxc.ts';
 
@@ -251,6 +266,36 @@ export const lxcClient = {
     return requestJson<ContainersListResponse>('/api/containers');
   },
 
+  getLxcOverview(): Promise<LxcOverviewResponse> {
+    return requestJson<LxcOverviewResponse>('/api/lxc/overview');
+  },
+
+  async pullLxcImage(payload: PullLxcImagePayload): Promise<LxcCachedImage> {
+    const data = await requestJson<{ image: LxcCachedImage }>('/api/lxc/images/pull', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return data.image;
+  },
+
+  async removeLxcImage(id: string): Promise<void> {
+    await requestJson<{ deleted: boolean }>(`/api/lxc/images/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  updateLxcDaemonConfig(
+    payload: UpdateLxcDaemonConfigPayload
+  ): Promise<{ daemonConfig: LxcDaemonConfig; warning: string | null }> {
+    return requestJson<{ daemonConfig: LxcDaemonConfig; warning: string | null }>(
+      '/api/lxc/daemon-config',
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
   async listDistros(): Promise<LxcDistroOption[]> {
     const data = await requestJson<{ distros: LxcDistroOption[] }>('/api/distros');
     return data.distros;
@@ -464,4 +509,116 @@ export const lxcClient = {
       method: 'DELETE',
     });
   },
+
+  // Docker API methods
+  getDockerOverview(): Promise<DockerOverviewResponse> {
+    return requestJson<DockerOverviewResponse>('/api/docker/overview');
+  },
+
+  async createDockerContainer(payload: CreateDockerContainerPayload): Promise<DockerContainer> {
+    const data = await requestJson<{ container: DockerContainer }>('/api/docker/containers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return data.container;
+  },
+
+  async dockerPowerAction(
+    name: string,
+    action: 'start' | 'stop' | 'restart' | 'pause' | 'unpause'
+  ): Promise<DockerContainer> {
+    const data = await requestJson<{ container: DockerContainer }>(
+      `/api/docker/containers/${encodeURIComponent(name)}/${action}`,
+      { method: 'POST' }
+    );
+    return data.container;
+  },
+
+  async updateDockerContainer(
+    name: string,
+    payload: UpdateDockerContainerPayload
+  ): Promise<DockerContainer> {
+    const data = await requestJson<{ container: DockerContainer }>(
+      `/api/docker/containers/${encodeURIComponent(name)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    );
+    return data.container;
+  },
+
+  async expandDockerDisk(name: string, newSizeGb: number): Promise<DockerContainer> {
+    const data = await requestJson<{ container: DockerContainer }>(
+      `/api/docker/containers/${encodeURIComponent(name)}/expand-disk`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ newSizeGb }),
+      }
+    );
+    return data.container;
+  },
+
+  async deleteDockerContainer(name: string, removeData = false): Promise<void> {
+    const query = removeData ? '?removeData=true' : '';
+    await requestJson<{ deleted: boolean }>(
+      `/api/docker/containers/${encodeURIComponent(name)}${query}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  async pullDockerImage(image: string): Promise<DockerImageInfo> {
+    const data = await requestJson<{ image: DockerImageInfo }>('/api/docker/images/pull', {
+      method: 'POST',
+      body: JSON.stringify({ image }),
+    });
+    return data.image;
+  },
+
+  async removeDockerImage(id: string): Promise<void> {
+    await requestJson<{ deleted: boolean }>(
+      `/api/docker/images/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  updateDockerDaemonConfig(
+    payload: UpdateDockerDaemonConfigPayload
+  ): Promise<{ daemonConfig: DockerDaemonConfig; restarted: boolean; warning: string | null }> {
+    return requestJson<{
+      daemonConfig: DockerDaemonConfig;
+      restarted: boolean;
+      warning: string | null;
+    }>('/api/docker/daemon-config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateLxcImage(id: string): Promise<LxcImageUpdateResult> {
+    return requestJson<LxcImageUpdateResult>(
+      `/api/lxc/images/${encodeURIComponent(id)}/update`,
+      { method: 'POST' }
+    );
+  },
+
+  updateAllLxcImages(): Promise<BatchImageUpdateResult> {
+    return requestJson<BatchImageUpdateResult>('/api/lxc/images/update-all', {
+      method: 'POST',
+    });
+  },
+
+  updateDockerImage(image: string): Promise<DockerImageUpdateResult> {
+    return requestJson<DockerImageUpdateResult>('/api/docker/images/update', {
+      method: 'POST',
+      body: JSON.stringify({ image }),
+    });
+  },
+
+  updateAllDockerImages(): Promise<BatchImageUpdateResult> {
+    return requestJson<BatchImageUpdateResult>('/api/docker/images/update-all', {
+      method: 'POST',
+    });
+  },
 };
+

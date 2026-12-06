@@ -12,6 +12,7 @@ import type {
 const MAX_HISTORY_PER_CONTAINER = 200;
 const LXC_LOG_BASE_DIR = '/var/log/lxc';
 const CONTAINER_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
+const DOCKER_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/;
 
 const emitter = new EventEmitter();
 emitter.setMaxListeners(100);
@@ -28,6 +29,14 @@ function validateName(rawName: string): string {
   const trimmed = rawName.trim();
   if (!CONTAINER_NAME_REGEX.test(trimmed)) {
     throw new Error('Nome de contêiner inválido.');
+  }
+  return trimmed;
+}
+
+function validateDockerLogName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!DOCKER_NAME_REGEX.test(trimmed)) {
+    throw new Error('Nome de contêiner Docker inválido.');
   }
   return trimmed;
 }
@@ -266,4 +275,105 @@ export const logService = {
       }
     };
   },
+
+  recordDockerLifecycleEvent(
+    rawName: string,
+    stream: LogStreamChannel,
+    message: string,
+    source: LogSourceType = 'lifecycle'
+  ): void {
+    const name = validateDockerLogName(rawName);
+    const key = `docker:${name}`;
+    const entry: ContainerLogEntry = {
+      id: nextId(),
+      containerName: name,
+      timestamp: new Date().toISOString(),
+      stream,
+      source,
+      message,
+    };
+    const existing = historyByContainer.get(key) ?? [];
+    existing.push(entry);
+    if (existing.length > MAX_HISTORY_PER_CONTAINER) {
+      existing.splice(0, existing.length - MAX_HISTORY_PER_CONTAINER);
+    }
+    historyByContainer.set(key, existing);
+    emitter.emit(`log:${key}`, entry);
+  },
+
+  subscribeDockerLogs(
+    rawName: string,
+    options: {
+      isDockerCli: boolean;
+      isRunning: boolean;
+    },
+    onEntry: (entry: ContainerLogEntry) => void
+  ): () => void {
+    const name = validateDockerLogName(rawName);
+    const key = `docker:${name}`;
+    const children: ChildProcess[] = [];
+    let closed = false;
+
+    let history = historyByContainer.get(key);
+    if (!history) {
+      const baseTime = Date.now() - 120_000;
+      history = [
+        {
+          id: nextId(),
+          containerName: name,
+          timestamp: new Date(baseTime).toISOString(),
+          stream: 'system',
+          source: 'console',
+          message: `[docker] Stream conectado ao contêiner "${name}".`,
+        },
+        {
+          id: nextId(),
+          containerName: name,
+          timestamp: new Date(baseTime + 1200).toISOString(),
+          stream: 'stdout',
+          source: 'console',
+          message: options.isRunning
+            ? `[${name}] Serviço ativo e escutando requisições.`
+            : `[${name}] Contêiner parado no momento.`,
+        },
+      ];
+      historyByContainer.set(key, history);
+    }
+
+    for (const entry of history) {
+      onEntry(entry);
+    }
+
+    const onLiveEvent = (entry: ContainerLogEntry) => {
+      if (!closed) {
+        onEntry(entry);
+      }
+    };
+    emitter.on(`log:${key}`, onLiveEvent);
+
+    if (options.isDockerCli) {
+      const dockerProc = spawn('docker', ['logs', '-f', '--tail', '80', name], {
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      children.push(dockerProc);
+      pipeProcessLines(dockerProc, name, 'console', (entry) => {
+        if (!closed) onEntry(entry);
+      });
+      dockerProc.on('error', () => {
+        // Ignore spawn failure
+      });
+    }
+
+    return () => {
+      closed = true;
+      emitter.off(`log:${key}`, onLiveEvent);
+      for (const child of children) {
+        if (!child.killed) {
+          child.kill('SIGTERM');
+        }
+      }
+    };
+  },
 };
+

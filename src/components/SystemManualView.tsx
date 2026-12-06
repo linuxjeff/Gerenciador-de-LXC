@@ -46,6 +46,10 @@ const MANUAL_SECTIONS: readonly ManualSection[] = [
         detail: '/etc/gerenciador-lxc/firewall.json (permissão 0600, reaplicado automaticamente no iptables ao iniciar o serviço).',
       },
       {
+        term: 'Metadados e configuração Docker',
+        detail: '/etc/gerenciador-lxc/docker.json (permissão 0600) e /etc/docker/daemon.json (preservado entre atualizações).',
+      },
+      {
         term: 'Contêineres LXC',
         detail: '/var/lib/lxc/<nome>/ (nunca modificados ou apagados pela reinstalação do painel).',
       },
@@ -77,11 +81,51 @@ const MANUAL_SECTIONS: readonly ManualSection[] = [
         detail:
           'Disponível para discos baseados em imagem loop, LVM, Btrfs ou ZFS (contêineres em modo dir usam o espaço livre do disco raiz do host).',
       },
+      {
+        term: 'Cache e atualização de imagens (aba Imagens)',
+        detail:
+          'Permite baixar e atualizar antecipadamente templates LXC (/var/cache/lxc/download) e imagens Docker. Ao criar um contêiner com uma imagem já presente em cache, o download da internet é pulado automaticamente.',
+      },
+    ],
+  },
+  {
+    id: 'conteineres-docker',
+    index: '03.',
+    title: 'Contêineres Docker (Opcional e Configurável)',
+    summary:
+      'Gestão completa de contêineres Docker, imagens, local de dados persistentes, cota/expansão de disco e limites de recursos.',
+    paragraphs: [
+      'A aba Docker integra o gerenciamento de contêineres Docker com o mesmo nível de controle dos contêineres LXC: limites de CPU (--cpus, --cpu-shares, --cpuset-cpus), RAM (--memory), Swap (--memory-swap), PIDs (--pids-limit), peso de I/O (--blkio-weight), portas, volumes, logs ao vivo (SSE) e terminal interativo (docker exec -it).',
+      'O Docker é mantido como dependência opcional (Suggests) no pacote .deb para não sobrecarregar servidores leves caso você não utilize Docker. Se o daemon não estiver instalado, a aba exibe o comando de instalação sem gerar erros no sistema.',
+    ],
+    bulletPoints: [
+      {
+        term: 'Local de dados configurável (data-root e volumes)',
+        detail:
+          'Na sub-aba Armazenamento e Daemon você pode apontar o data-root global (/etc/docker/daemon.json) e a pasta base padrão (ex.: /srv/docker/containers ou um HD secundário em /mnt/dados) e ainda escolher uma pasta individual por contêiner.',
+      },
+      {
+        term: 'Cota e expansão de disco por contêiner',
+        detail:
+          'Suporta cota real via Volume Loop ext4 (funciona em qualquer sistema de arquivos Debian e permite expandir o disco posteriormente sem perder dados) ou via --storage-opt size= quando o servidor usa XFS com pquota, Btrfs ou ZFS.',
+      },
+      {
+        term: 'Monitoramento sob demanda (baixo consumo)',
+        detail:
+          'O painel consulta docker stats apenas quando a aba Docker está aberta ou atualizada, mantendo o consumo de CPU próximo de zero em segundo plano (ideal para AMD C-60).',
+      },
+    ],
+    commands: [
+      {
+        label: 'Instalar Docker opcionalmente no Debian 13',
+        command:
+          'sudo apt update && sudo apt install -y docker.io docker-compose-v2 && sudo systemctl enable --now docker',
+      },
     ],
   },
   {
     id: 'firewall-conteineres',
-    index: '03.',
+    index: '04.',
     title: 'Firewall de Contêineres (iptables)',
     summary:
       'Políticas padrão por contêiner, liberação/bloqueio de portas e redirecionamento DNAT do host sem interferir nas demais regras do Debian.',
@@ -115,7 +159,7 @@ const MANUAL_SECTIONS: readonly ManualSection[] = [
   },
   {
     id: 'servidor-host',
-    index: '04.',
+    index: '05.',
     title: 'Servidor Host e Monitoramento',
     summary:
       'Acompanhamento de hardware em tempo real e acesso direto ao terminal do Debian.',
@@ -138,7 +182,7 @@ const MANUAL_SECTIONS: readonly ManualSection[] = [
   },
   {
     id: 'arquivos',
-    index: '05.',
+    index: '06.',
     title: 'Transferência de Arquivos',
     summary:
       'Envio e download de arquivos via streaming para o servidor host ou dentro de contêineres LXC.',
@@ -160,12 +204,12 @@ const MANUAL_SECTIONS: readonly ManualSection[] = [
   },
   {
     id: 'usuarios-permissoes',
-    index: '06.',
+    index: '07.',
     title: 'Usuários, Escopo Único e Política de Senha',
     summary:
       'Controle granular de acesso por conta, usuários dedicados a 1 contêiner, senhas fortes obrigatórias e validade configurável.',
     paragraphs: [
-      'Na aba Usuários, administradores podem criar contas individuais e escolher entre perfis rápidos (Administrador total, Dono de 1 Contêiner, Operador LXC, Suporte / Diagnóstico, Somente leitura) ou marcar livremente qualquer combinação das 14 permissões disponíveis.',
+      'Na aba Usuários, administradores podem criar contas individuais e escolher entre perfis rápidos (Administrador total, Dono de 1 Contêiner, Operador LXC & Docker, Suporte / Diagnóstico, Somente leitura) ou marcar livremente qualquer combinação das 18 permissões disponíveis.',
       'Também é possível vincular uma conta a um único contêiner específico: nesse modo, o usuário pode gerenciar totalmente aquele contêiner (iniciar/parar, editar parâmetros, logs, terminal, arquivos e firewall) sem enxergar ou interferir em outros contêineres nem no servidor host.',
     ],
     bulletPoints: [
@@ -193,7 +237,7 @@ const MANUAL_SECTIONS: readonly ManualSection[] = [
   },
   {
     id: 'mdns-rede',
-    index: '07.',
+    index: '08.',
     title: 'Rede Local e mDNS (gerenciado-lxc.local)',
     summary:
       'Acesso simplificado pelo nome local sem precisar memorizar o endereço IP do servidor.',
@@ -214,19 +258,19 @@ const MANUAL_SECTIONS: readonly ManualSection[] = [
   },
   {
     id: 'atualizacao-reinstalacao',
-    index: '08.',
+    index: '09.',
     title: 'Atualização e Reinstalação do Pacote .deb',
     summary:
       'Impacto de instalar novas versões por cima de versões anteriores e como atualizar sem erros.',
     paragraphs: [
-      'Reinstalar ou atualizar o pacote .deb por cima de uma instalação existente é seguro e não apaga seus contêineres LXC, contas ou regras de firewall. Durante o upgrade, o dpkg substitui apenas os arquivos da aplicação em /opt/gerenciador-lxc, preserva /etc/default/gerenciador-lxc e /etc/avahi/services/gerenciador-lxc.service (conffiles), mantém /etc/gerenciador-lxc/auth.json e firewall.json intactos e reinicia o serviço automaticamente.',
-      'Ao atualizar da versão 1.0.0 ou 1.1.0 para a 1.2.0, o arquivo /etc/gerenciador-lxc/auth.json é migrado automaticamente para o esquema v3 mantendo todos os usuários, senhas existentes (mesmo antigas) e permissões preservadas, adicionando a política padrão de 30 dias e permissões de firewall para contas administrativas.',
+      'Reinstalar ou atualizar o pacote .deb por cima de uma instalação existente é seguro e não apaga seus contêineres LXC, contêineres Docker, contas ou regras de firewall. Durante o upgrade, o dpkg substitui apenas os arquivos da aplicação em /opt/gerenciador-lxc, preserva /etc/default/gerenciador-lxc e /etc/avahi/services/gerenciador-lxc.service (conffiles), mantém /etc/gerenciador-lxc/auth.json, firewall.json e docker.json intactos e reinicia o serviço automaticamente.',
+      'Ao atualizar das versões 1.0.0, 1.1.0 ou 1.2.0 para a 1.3.0, o arquivo /etc/gerenciador-lxc/auth.json é migrado automaticamente para o esquema v4 mantendo todos os usuários, senhas existentes e permissões preservadas, liberando as permissões Docker automaticamente para administradores (e mantendo usuários comuns restritos até liberação manual). O Docker permanece opcional (Suggests), portanto servidores sem Docker instalado atualizam sem qualquer erro.',
     ],
     bulletPoints: [
       {
-        term: 'Nova versão (ex: 1.0.0 ou 1.1.0 -> 1.2.0)',
+        term: 'Nova versão (ex: 1.0.0 / 1.1.0 / 1.2.0 -> 1.3.0)',
         detail:
-          'Use sudo apt install ./gerenciador-lxc_1.2.0_all.deb. O apt reconhece o upgrade automaticamente.',
+          'Use sudo apt install ./gerenciador-lxc_1.3.0_all.deb. O apt reconhece o upgrade automaticamente.',
       },
       {
         term: 'Mesma versão (reinstalação forçada)',
@@ -241,28 +285,28 @@ const MANUAL_SECTIONS: readonly ManualSection[] = [
       {
         term: 'Downgrade (voltar para versão anterior)',
         detail:
-          'Faça backup de /etc/gerenciador-lxc antes de testar downgrades, pois versões antigas não reconhecem os novos campos do esquema v3 ou firewall.json.',
+          'Faça backup de /etc/gerenciador-lxc antes de testar downgrades, pois versões antigas não reconhecem os novos campos do esquema v4 ou docker.json.',
       },
     ],
     commands: [
       {
-        label: 'Backup rápido de configurações, usuários e firewall antes de atualizar',
+        label: 'Backup rápido de configurações, usuários, firewall e Docker antes de atualizar',
         command:
           'sudo tar -czf ~/backup-gerenciador-lxc-$(date +%F).tar.gz /etc/gerenciador-lxc /etc/default/gerenciador-lxc',
       },
       {
         label: 'Atualizar para uma nova versão do .deb',
-        command: 'sudo apt update && sudo apt install ./gerenciador-lxc_1.2.0_all.deb',
+        command: 'sudo apt update && sudo apt install ./gerenciador-lxc_1.3.0_all.deb',
       },
       {
         label: 'Reinstalar por cima da mesma versão',
-        command: 'sudo apt install --reinstall ./gerenciador-lxc_1.2.0_all.deb',
+        command: 'sudo apt install --reinstall ./gerenciador-lxc_1.3.0_all.deb',
       },
     ],
   },
   {
     id: 'diagnostico',
-    index: '09.',
+    index: '10.',
     title: 'Diagnóstico e Recuperação de Acesso',
     summary:
       'Comandos essenciais para inspecionar logs do serviço e recuperar acesso caso esqueça a senha.',

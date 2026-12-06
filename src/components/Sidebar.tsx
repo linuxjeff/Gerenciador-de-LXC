@@ -1,8 +1,10 @@
 import {
   BookOpen,
   Boxes,
+  Container,
   Download,
   FolderUp,
+  HardDriveDownload,
   KeyRound,
   LogOut,
   Moon,
@@ -16,7 +18,15 @@ import { useEffect, useState } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
 import type { UserPermissions } from '../types/lxc.ts';
 
-export type NavSection = 'containers' | 'firewall' | 'server' | 'files' | 'users' | 'manual';
+export type NavSection =
+  | 'containers'
+  | 'docker'
+  | 'images'
+  | 'firewall'
+  | 'server'
+  | 'files'
+  | 'users'
+  | 'manual';
 
 interface DebStatus {
   available: boolean;
@@ -29,6 +39,7 @@ interface SidebarProps {
   onSelectSection: (section: NavSection) => void;
   username: string;
   permissions: UserPermissions;
+  allowedContainers: string[] | null;
   onOpenChangePassword: () => void;
   onLogout: () => void;
   isDark: boolean;
@@ -42,6 +53,7 @@ export function Sidebar({
   onSelectSection,
   username,
   permissions,
+  allowedContainers,
   onOpenChangePassword,
   onLogout,
   isDark,
@@ -89,6 +101,14 @@ export function Sidebar({
     visible: boolean;
   }> = [
     { id: 'containers', label: 'Contêineres', icon: Boxes, visible: permissions.containersView },
+    { id: 'docker', label: 'Docker', icon: Container, visible: permissions.dockerView },
+    {
+      id: 'images',
+      label: 'Imagens',
+      icon: HardDriveDownload,
+      visible:
+        allowedContainers === null && (permissions.containersView || permissions.dockerView),
+    },
     { id: 'firewall', label: 'Firewall', icon: Shield, visible: permissions.firewallView },
     { id: 'server', label: 'Servidor', icon: Server, visible: permissions.hostView },
     { id: 'files', label: 'Arquivos', icon: FolderUp, visible: permissions.filesRead },

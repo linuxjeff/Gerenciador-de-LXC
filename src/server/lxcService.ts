@@ -1692,6 +1692,16 @@ export const lxcService = {
             args.push('--fstype', filesystem);
           }
         }
+        const cachedRootfsPath = path.join(
+          '/var/cache/lxc/download',
+          distro,
+          release,
+          hostArch,
+          variant,
+          'rootfs.tar.xz'
+        );
+        const hasLocalCache = fs.existsSync(cachedRootfsPath);
+
         args.push(
           '-t',
           'download',
@@ -1705,8 +1715,19 @@ export const lxcService = {
           '--variant',
           variant
         );
+        if (hasLocalCache) {
+          args.push('--force-cache', '--no-validate');
+        }
 
-        await execFileAsync('lxc-create', args, { timeout: 120000 });
+        await execFileAsync('lxc-create', args, { timeout: hasLocalCache ? 60000 : 120000 });
+        logService.recordLifecycleEvent(
+          name,
+          'stdout',
+          hasLocalCache
+            ? `[lxc-create] Contêiner ${name} criado usando imagem em cache local (${distro}:${release}/${hostArch} — download ignorado).`
+            : `[lxc-create] Contêiner ${name} criado com download de ${distro}:${release}/${hostArch}.`,
+          'console'
+        );
 
         const ctDir = resolveContainerDir(name);
         const configPath = path.join(ctDir, 'config');

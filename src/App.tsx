@@ -1,16 +1,18 @@
-import { Menu, Plus, RefreshCw, Search } from 'lucide-react';
+import { Menu, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 import { ContainerLogsDrawer } from './components/ContainerLogsDrawer.tsx';
-import { ContainerTable } from './components/ContainerTable.tsx';
 import { ContainerTerminalDrawer } from './components/ContainerTerminalDrawer.tsx';
 import { CreateContainerModal } from './components/CreateContainerModal.tsx';
+import { DockerView } from './components/DockerView.tsx';
 import { EditContainerModal } from './components/EditContainerModal.tsx';
 import { ExpandDiskModal } from './components/ExpandDiskModal.tsx';
 import { FileTransferView } from './components/FileTransferView.tsx';
 import { FirewallView } from './components/FirewallView.tsx';
 import { ForcePasswordChangeScreen } from './components/ForcePasswordChangeScreen.tsx';
+import { ImagesView } from './components/ImagesView.tsx';
+import { LxcView } from './components/LxcView.tsx';
 import { ServerMonitorView } from './components/ServerMonitorView.tsx';
 import { Sidebar, type NavSection } from './components/Sidebar.tsx';
 import { SystemManualView } from './components/SystemManualView.tsx';
@@ -26,15 +28,13 @@ import type {
   CreateContainerPayload,
   FileTargetKind,
   HostMetricsResponse,
+  LxcCachedImage,
   LxcContainer,
   LxcContainerConfig,
   LxcDistroOption,
-  LxcDriverMode,
   NetworkDefaultsResponse,
   UpdateContainerConfigPayload,
 } from './types/lxc.ts';
-
-type StatusFilter = 'ALL' | 'RUNNING' | 'STOPPED';
 
 const DEFAULT_NETWORK: NetworkDefaultsResponse = {
   bridge: 'br0',
@@ -45,6 +45,8 @@ const DEFAULT_NETWORK: NetworkDefaultsResponse = {
 
 const SECTION_LABELS: Record<NavSection, string> = {
   containers: 'Contêineres',
+  docker: 'Docker',
+  images: 'Imagens',
   firewall: 'Firewall',
   server: 'Servidor',
   files: 'Arquivos',
@@ -56,6 +58,13 @@ function isSectionAllowed(section: NavSection, user: AuthUser): boolean {
   switch (section) {
     case 'containers':
       return user.permissions.containersView;
+    case 'docker':
+      return user.permissions.dockerView;
+    case 'images':
+      return (
+        user.allowedContainers === null &&
+        (user.permissions.containersView || user.permissions.dockerView)
+      );
     case 'firewall':
       return user.permissions.firewallView;
     case 'server':
@@ -71,6 +80,7 @@ function isSectionAllowed(section: NavSection, user: AuthUser): boolean {
 
 function resolveFallbackSection(user: AuthUser): NavSection {
   if (user.permissions.containersView) return 'containers';
+  if (user.permissions.dockerView) return 'docker';
   if (user.permissions.firewallView) return 'firewall';
   if (user.permissions.hostView) return 'server';
   if (user.permissions.filesRead) return 'files';
@@ -91,12 +101,10 @@ export default function App() {
 
   const [containers, setContainers] = useState<LxcContainer[]>([]);
   const [distros, setDistros] = useState<LxcDistroOption[]>([]);
+  const [lxcCachedImages, setLxcCachedImages] = useState<LxcCachedImage[]>([]);
   const [networkDefaults, setNetworkDefaults] =
     useState<NetworkDefaultsResponse>(DEFAULT_NETWORK);
-  const [driverLabel, setDriverLabel] = useState<string>('');
-  const [driverMode, setDriverMode] = useState<LxcDriverMode>('sandbox-store');
-  const [isLoadingContainers, setIsLoadingContainers] = useState(true);
-  const [containersError, setContainersError] = useState<string | null>(null);
+  const [lxcRefreshToken, setLxcRefreshToken] = useState(0);
   const [busyContainers, setBusyContainers] = useState<Record<string, string>>({});
 
   const [hostMetrics, setHostMetrics] = useState<HostMetricsResponse | null>(null);
@@ -107,10 +115,9 @@ export default function App() {
   const [fileTarget, setFileTarget] = useState<FileTargetKind>('host');
   const [fileContainerName, setFileContainerName] = useState<string | null>(null);
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
-
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [preselectedLxcImage, setPreselectedLxcImage] = useState<string | null>(null);
+  const [pendingDockerCreateImage, setPendingDockerCreateImage] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -185,19 +192,11 @@ export default function App() {
   };
 
   const loadContainers = useCallback(async () => {
-    setIsLoadingContainers(true);
-    setContainersError(null);
     try {
       const response = await lxcClient.listContainers();
       setContainers(response.containers);
-      setDriverLabel(response.driverLabel);
-      setDriverMode(response.driver);
-    } catch (error) {
-      setContainersError(
-        error instanceof Error ? error.message : 'Não foi possível carregar os contêineres.'
-      );
-    } finally {
-      setIsLoadingContainers(false);
+    } catch {
+      // LxcView surfaces errors directly when on the containers section
     }
   }, []);
 
@@ -211,6 +210,12 @@ export default function App() {
       setNetworkDefaults(netDefaults);
     } catch {
       // Keep default options when offline/unavailable
+    }
+    try {
+      const overview = await lxcClient.getLxcOverview();
+      setLxcCachedImages(overview.images);
+    } catch {
+      // Ignore if overview unavailable
     }
   }, []);
 
@@ -257,7 +262,6 @@ export default function App() {
       void loadContainers();
     } else {
       setContainers([]);
-      setIsLoadingContainers(false);
     }
     if (authUser.permissions.containersView) {
       void loadEnvironmentOptions();
@@ -288,7 +292,6 @@ export default function App() {
     action: 'start' | 'stop' | 'restart' | 'delete'
   ) => {
     setBusyContainers((prev) => ({ ...prev, [name]: action }));
-    setContainersError(null);
     try {
       if (action === 'delete') {
         await lxcClient.deleteContainer(name);
@@ -311,10 +314,7 @@ export default function App() {
           prev.map((item) => (item.name === name ? updated : item))
         );
       }
-    } catch (error) {
-      setContainersError(
-        error instanceof Error ? error.message : `Falha ao executar ação em "${name}".`
-      );
+      setLxcRefreshToken((prev) => prev + 1);
     } finally {
       setBusyContainers((prev) => {
         const next = { ...prev };
@@ -331,6 +331,7 @@ export default function App() {
       const created = await lxcClient.createContainer(payload);
       setContainers((prev) => [created, ...prev]);
       setIsCreateModalOpen(false);
+      setLxcRefreshToken((prev) => prev + 1);
     } catch (error) {
       setCreateError(
         error instanceof Error ? error.message : 'Não foi possível criar o contêiner.'
@@ -349,6 +350,7 @@ export default function App() {
         prev.map((item) => (item.name === name ? updated : item))
       );
       setExpandTarget(null);
+      setLxcRefreshToken((prev) => prev + 1);
     } catch (error) {
       setExpandError(
         error instanceof Error ? error.message : 'Não foi possível expandir o disco.'
@@ -394,6 +396,7 @@ export default function App() {
       }
       setEditTargetName(null);
       setEditConfig(null);
+      setLxcRefreshToken((prev) => prev + 1);
     } catch (error) {
       setEditConfigError(
         error instanceof Error ? error.message : 'Não foi possível salvar os parâmetros.'
@@ -402,23 +405,6 @@ export default function App() {
       setIsSavingEditConfig(false);
     }
   };
-
-  const filteredContainers = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    return containers.filter((container) => {
-      if (statusFilter !== 'ALL' && container.state !== statusFilter) {
-        return false;
-      }
-      if (!query) return true;
-      return (
-        container.name.toLowerCase().includes(query) ||
-        container.image.toLowerCase().includes(query) ||
-        container.filesystem.toLowerCase().includes(query) ||
-        container.bridge.toLowerCase().includes(query) ||
-        (container.ipv4 ?? '').toLowerCase().includes(query)
-      );
-    });
-  }, [containers, searchQuery, statusFilter]);
 
   const logsContainer = useMemo(
     () => containers.find((item) => item.name === logsContainerName) ?? null,
@@ -429,13 +415,6 @@ export default function App() {
     () => containers.find((item) => item.name === terminalContainerName) ?? null,
     [containers, terminalContainerName]
   );
-
-  const stats = useMemo(() => {
-    const total = containers.length;
-    const running = containers.filter((c) => c.state === 'RUNNING').length;
-    const stopped = containers.filter((c) => c.state === 'STOPPED').length;
-    return { total, running, stopped };
-  }, [containers]);
 
   if (authChecking) {
     return (
@@ -479,6 +458,7 @@ export default function App() {
         onSelectSection={setActiveSection}
         username={authUser.username}
         permissions={authUser.permissions}
+        allowedContainers={authUser.allowedContainers}
         onOpenChangePassword={() => setIsChangePasswordOpen(true)}
         onLogout={() => void handleLogout()}
         isDark={isDark}
@@ -513,51 +493,52 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            {(activeSection === 'containers' || activeSection === 'server') && (
+            {activeSection === 'server' && (
               <button
                 type="button"
-                onClick={() => {
-                  if (activeSection === 'server') {
-                    void loadHostMetrics(false);
-                  } else {
-                    void loadContainers();
-                  }
-                }}
-                disabled={activeSection === 'server' ? isLoadingHost : isLoadingContainers}
+                onClick={() => void loadHostMetrics(false)}
+                disabled={isLoadingHost}
                 className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0"
               >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${
-                    (activeSection === 'server' ? isLoadingHost : isLoadingContainers)
-                      ? 'animate-spin'
-                      : ''
-                  }`}
-                />
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingHost ? 'animate-spin' : ''}`} />
                 <span className="hidden sm:inline">Atualizar</span>
               </button>
             )}
-
-            {activeSection === 'containers' &&
-              authUser.permissions.containersCreate &&
-              authUser.allowedContainers === null && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCreateError(null);
-                    setIsCreateModalOpen(true);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Novo Contêiner</span>
-                </button>
-              )}
           </div>
         </header>
 
         <main className="flex-1 px-4 sm:px-6 py-6 max-w-7xl w-full mx-auto">
           {activeSection === 'manual' ? (
             <SystemManualView />
+          ) : activeSection === 'images' &&
+            authUser.allowedContainers === null &&
+            (authUser.permissions.containersView || authUser.permissions.dockerView) ? (
+            <ImagesView
+              permissions={authUser.permissions}
+              distros={distros}
+              onCreateLxcWithImage={(imageRef) => {
+                setPreselectedLxcImage(imageRef);
+                setCreateError(null);
+                setIsCreateModalOpen(true);
+              }}
+              onCreateDockerWithImage={(imageRef) => {
+                setPendingDockerCreateImage(imageRef);
+                setActiveSection('docker');
+              }}
+              onImagesChanged={() => {
+                void loadEnvironmentOptions();
+                setLxcRefreshToken((prev) => prev + 1);
+              }}
+            />
+          ) : activeSection === 'docker' && authUser.permissions.dockerView ? (
+            <DockerView
+              permissions={authUser.permissions}
+              initialCreateImage={pendingDockerCreateImage}
+              onConsumeInitialCreateImage={() => setPendingDockerCreateImage(null)}
+              onOpenImagesTab={
+                authUser.allowedContainers === null ? () => setActiveSection('images') : undefined
+              }
+            />
           ) : activeSection === 'firewall' && authUser.permissions.firewallView ? (
             <FirewallView
               containers={containers}
@@ -610,131 +591,49 @@ export default function App() {
               onStartContainer={(name) => void runContainerAction(name, 'start')}
             />
           ) : (
-            <div className="space-y-6">
-              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-                <div>
-                  <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-                    Contêineres LXC
-                  </h1>
-                  <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                    Modo de execução: {driverLabel || 'Verificando ambiente'}
-                    {driverMode === 'sandbox-store'
-                      ? ' · Recursos do Shell Script (v1.0.0) integrados'
-                      : ''}
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-6 text-sm border-t sm:border-t-0 pt-3 sm:pt-0 border-slate-200 dark:border-slate-800">
-                  <div>
-                    <span className="text-slate-500 dark:text-slate-400">Total </span>
-                    <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                      {stats.total}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 dark:text-slate-400">Em execução </span>
-                    <span className="font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
-                      {stats.running}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 dark:text-slate-400">Parados </span>
-                    <span className="font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-300">
-                      {stats.stopped}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="relative flex-1 max-w-sm">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Buscar por nome, sistema, bridge ou IP..."
-                    aria-label="Buscar contêineres"
-                    className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                  />
-                </div>
-
-                <div
-                  role="group"
-                  aria-label="Filtrar por estado"
-                  className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg self-start"
-                >
-                  {(
-                    [
-                      { id: 'ALL', label: 'Todos' },
-                      { id: 'RUNNING', label: 'Em execução' },
-                      { id: 'STOPPED', label: 'Parados' },
-                    ] as const
-                  ).map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setStatusFilter(tab.id)}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 ${
-                        statusFilter === tab.id
-                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {containersError && (
-                <div className="flex items-center justify-between gap-4 px-4 py-3 text-sm text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900 rounded-lg">
-                  <span>{containersError}</span>
-                  <button
-                    type="button"
-                    onClick={() => void loadContainers()}
-                    className="text-xs font-semibold underline whitespace-nowrap"
-                  >
-                    Tentar novamente
-                  </button>
-                </div>
-              )}
-
-              <ContainerTable
-                containers={filteredContainers}
-                permissions={authUser.permissions}
-                isLoading={isLoadingContainers}
-                busyContainers={busyContainers}
-                activeLogsName={logsContainerName}
-                activeTerminalName={terminalContainerName}
-                onStart={(name) => void runContainerAction(name, 'start')}
-                onStop={(name) => void runContainerAction(name, 'stop')}
-                onRestart={(name) => void runContainerAction(name, 'restart')}
-                onOpenTerminal={(container) => {
-                  setLogsContainerName(null);
-                  setTerminalContainerName(container.name);
-                }}
-                onOpenLogs={(container) => {
-                  setTerminalContainerName(null);
-                  setLogsContainerName(container.name);
-                }}
-                onOpenFiles={(container) => {
-                  setFileTarget('container');
-                  setFileContainerName(container.name);
-                  setActiveSection('files');
-                }}
-                onEditConfig={(container) => void openEditConfig(container.name)}
-                onExpandDisk={(container) => {
-                  setExpandError(null);
-                  setExpandTarget(container);
-                }}
-                onDelete={(name) => void runContainerAction(name, 'delete')}
-                onCreateFirst={() => {
-                  setCreateError(null);
-                  setIsCreateModalOpen(true);
-                }}
-              />
-            </div>
+            <LxcView
+              permissions={authUser.permissions}
+              allowedContainers={authUser.allowedContainers}
+              distros={distros}
+              refreshToken={lxcRefreshToken}
+              busyContainers={busyContainers}
+              activeLogsName={logsContainerName}
+              activeTerminalName={terminalContainerName}
+              onContainersSynced={setContainers}
+              onImagesSynced={setLxcCachedImages}
+              onStart={(name) => runContainerAction(name, 'start')}
+              onStop={(name) => runContainerAction(name, 'stop')}
+              onRestart={(name) => runContainerAction(name, 'restart')}
+              onDelete={(name) => runContainerAction(name, 'delete')}
+              onOpenTerminal={(container) => {
+                setLogsContainerName(null);
+                setTerminalContainerName(container.name);
+              }}
+              onOpenLogs={(container) => {
+                setTerminalContainerName(null);
+                setLogsContainerName(container.name);
+              }}
+              onOpenFiles={(container) => {
+                setFileTarget('container');
+                setFileContainerName(container.name);
+                setActiveSection('files');
+              }}
+              onEditConfig={(container) => void openEditConfig(container.name)}
+              onExpandDisk={(container) => {
+                setExpandError(null);
+                setExpandTarget(container);
+              }}
+              onOpenCreate={() => {
+                setPreselectedLxcImage(null);
+                setCreateError(null);
+                setIsCreateModalOpen(true);
+              }}
+              onOpenCreateWithImage={(imageRef) => {
+                setPreselectedLxcImage(imageRef);
+                setCreateError(null);
+                setIsCreateModalOpen(true);
+              }}
+            />
           )}
         </main>
       </div>
@@ -744,8 +643,16 @@ export default function App() {
         isSubmitting={isCreating}
         errorMessage={createError}
         distros={distros}
+        cachedImages={lxcCachedImages}
+        initialImage={preselectedLxcImage}
         networkDefaults={networkDefaults}
-        onClose={() => setIsCreateModalOpen(false)}
+        onManageImages={
+          authUser.allowedContainers === null ? () => setActiveSection('images') : undefined
+        }
+        onClose={() => {
+          setIsCreateModalOpen(false);
+          setPreselectedLxcImage(null);
+        }}
         onSubmit={handleCreateContainer}
       />
 

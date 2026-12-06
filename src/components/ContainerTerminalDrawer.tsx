@@ -13,10 +13,11 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
-import type { LxcContainer } from '../types/lxc.ts';
 
 interface ContainerTerminalDrawerProps {
-  container: LxcContainer | null;
+  container: { name: string; state: string; image: string; ipv4: string | null } | null;
+  wsPathPrefix?: string;
+  livePtyLabel?: string;
   onClose: () => void;
   onStartContainer: (name: string) => void;
 }
@@ -39,6 +40,8 @@ interface ServerTerminalMessage {
 
 export function ContainerTerminalDrawer({
   container,
+  wsPathPrefix = '/api/containers',
+  livePtyLabel = 'PTY conectado (lxc-attach)',
   onClose,
   onStartContainer,
 }: ContainerTerminalDrawerProps) {
@@ -139,7 +142,7 @@ export function ContainerTerminalDrawer({
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const cols = Math.max(20, term.cols || 80);
       const rows = Math.max(5, term.rows || 24);
-      const wsUrl = `${protocol}//${window.location.host}/api/containers/${encodeURIComponent(
+      const wsUrl = `${protocol}//${window.location.host}${wsPathPrefix}/${encodeURIComponent(
         containerName
       )}/terminal?cols=${cols}&rows=${rows}&ticket=${encodeURIComponent(ticket)}`;
 
@@ -233,7 +236,7 @@ export function ContainerTerminalDrawer({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [containerName, containerState, sessionNonce]);
+  }, [containerName, containerState, sessionNonce, wsPathPrefix]);
 
   useEffect(() => {
     if (!fitRef.current) return;
@@ -300,7 +303,7 @@ export function ContainerTerminalDrawer({
                 <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
                   <Radio className="w-3.5 h-3.5 shrink-0" />
                   <span>
-                    {ptyMode === 'live-pty' ? 'PTY conectado (lxc-attach)' : 'Terminal conectado (preview)'}
+                    {ptyMode === 'live-pty' ? livePtyLabel : 'Terminal conectado (preview)'}
                   </span>
                 </span>
               ) : status === 'connecting' ? (
