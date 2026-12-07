@@ -84,6 +84,10 @@ console.log('4/5 Copiando frontend dist/ e dependências mínimas de produção.
 fs.cpSync(path.resolve(rootDir, 'dist'), path.join(appInstallDir, 'dist'), {
   recursive: true,
 });
+fs.rmSync(path.join(appInstallDir, 'dist', 'assets', 'aistudio'), {
+  recursive: true,
+  force: true,
+});
 
 fs.writeFileSync(
   path.join(appInstallDir, 'package.json'),

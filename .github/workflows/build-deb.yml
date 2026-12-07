@@ -197,7 +197,7 @@ jobs:
           DEB_FILE="gerenciador-lxc_${PKG_VERSION}_all.deb"
           ls -lh "release/${DEB_FILE}"
           dpkg-deb -I "release/${DEB_FILE}"
-          dpkg-deb -c "release/${DEB_FILE}" | head -n 40
+          dpkg-deb -c "release/${DEB_FILE}" | awk 'NR <= 40 { print }'
           (cd release && sha256sum "${DEB_FILE}" > SHA256SUMS.txt)
           cat release/SHA256SUMS.txt
 
