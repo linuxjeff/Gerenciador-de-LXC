@@ -47,6 +47,8 @@ export interface CreateContainerPayload {
   filesystem?: ContainerFilesystem;
   backingStore?: BackingStoreType;
   bridge?: string;
+  netType?: 'veth' | 'macvlan';
+  macvlanMode?: 'bridge' | 'vepa' | 'private' | 'passthru';
   ipv4Cidr?: string;
   gateway?: string;
   dns?: string;
@@ -825,7 +827,189 @@ export interface SystemDiagnosticsResponse {
   textReport: string;
 }
 
+export type LxcCatalogSource =
+  | 'lxc-download-cli'
+  | 'linuxcontainers-https'
+  | 'builtin-fallback';
 
+export interface LxcCatalogEntry {
+  id: string;
+  distro: string;
+  release: string;
+  arch: string;
+  variant: string;
+  buildDate: string | null;
+  label: string;
+}
 
+export interface LxcCatalogSettings {
+  autoRefreshEnabled: boolean;
+  autoRefreshIntervalHours: number;
+}
+
+export interface UpdateLxcCatalogSettingsPayload {
+  autoRefreshEnabled?: boolean;
+  autoRefreshIntervalHours?: number;
+}
+
+export interface LxcCatalogResponse {
+  entries: LxcCatalogEntry[];
+  totalCount: number;
+  hostArch: string;
+  availableArches: string[];
+  availableDistros: string[];
+  lastUpdatedAt: string | null;
+  nextAutoRefreshAt: string | null;
+  source: LxcCatalogSource;
+  fromCache: boolean;
+  refreshing: boolean;
+  lastError: string | null;
+  cacheFilePath: string;
+  settings: LxcCatalogSettings;
+}
+
+export interface IpRangePool {
+  id: string;
+  name: string;
+  bridge: string;
+  startIp: string;
+  endIp: string;
+  cidrPrefix: number;
+  gateway: string;
+  dns: string;
+  reservedIps: string[];
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpsertIpRangePoolPayload {
+  name: string;
+  bridge: string;
+  startIp: string;
+  endIp: string;
+  cidrPrefix: number;
+  gateway: string;
+  dns?: string;
+  reservedIps?: string[];
+  enabled?: boolean;
+}
+
+export type IpAllocationSource = 'lxc' | 'host' | 'gateway' | 'reserved';
+
+export interface IpAllocationEntry {
+  ip: string;
+  source: IpAllocationSource;
+  owner: string;
+  bridge?: string | null;
+}
+
+export interface IpPoolRangeStatus extends IpRangePool {
+  totalIps: number;
+  usedCount: number;
+  availableCount: number;
+  availableIps: string[];
+  availableTruncated: boolean;
+  allocations: IpAllocationEntry[];
+}
+
+export interface IpPoolOverviewResponse {
+  pools: IpPoolRangeStatus[];
+  usedIps: IpAllocationEntry[];
+  totalConfiguredIps: number;
+  totalUsedIps: number;
+  totalAvailableIps: number;
+  hasEnabledPools: boolean;
+  suggestedPoolId: string | null;
+  suggestedIpCidr: string | null;
+  detectedBridges: string[];
+  configFilePath: string;
+}
+
+export type MacvlanMode = 'bridge' | 'vepa' | 'private' | 'passthru';
+export type DefaultLxcNetworkDriver = 'bridge' | 'macvlan';
+
+export interface HostNetworkInterfaceInfo {
+  name: string;
+  kind: 'physical' | 'bridge' | 'macvlan' | 'wireless' | 'virtual';
+  state: string;
+  mac: string;
+  ipv4: string[];
+  master: string | null;
+  bridgePorts: string[];
+  isDefaultRoute: boolean;
+}
+
+export interface BridgeDriverConfig {
+  enabled: boolean;
+  name: string;
+  uplinkInterface: string;
+  ipv4Cidr: string;
+  gateway: string;
+  dns: string;
+  stp: boolean;
+  forwardDelay: number;
+  migrateUplink: boolean;
+  persistConfig: boolean;
+  dockerBridgeName: string;
+  dockerBridgeSubnet: string;
+  dockerBridgeGateway: string;
+}
+
+export interface MacvlanDriverConfig {
+  enabled: boolean;
+  parentInterface: string;
+  mode: MacvlanMode;
+  hostShimEnabled: boolean;
+  hostShimName: string;
+  hostShimIpCidr: string;
+  dockerMacvlanEnabled: boolean;
+  dockerMacvlanName: string;
+  subnet: string;
+  gateway: string;
+  ipRange: string;
+  auxHostIp: string;
+}
+
+export interface NetworkDriverSetupConfig {
+  schemaVersion: 1;
+  defaultLxcDriver: DefaultLxcNetworkDriver;
+  bridge: BridgeDriverConfig;
+  macvlan: MacvlanDriverConfig;
+  updateLxcDefaultConf: boolean;
+  updatedAt: string;
+}
+
+export type NetworkCheckStatus = 'ok' | 'warn' | 'error';
+
+export interface NetworkValidationCheck {
+  id: string;
+  category: 'bridge' | 'macvlan' | 'host' | 'lxc' | 'docker';
+  label: string;
+  status: NetworkCheckStatus;
+  detail: string;
+  remediation: string | null;
+}
+
+export interface NetworkValidationReport {
+  generatedAt: string;
+  hostname: string;
+  isRoot: boolean;
+  networkBackend: string;
+  defaultRouteInterface: string | null;
+  defaultGateway: string | null;
+  overallStatus: NetworkCheckStatus;
+  mode: 'validate' | 'install' | 'apply';
+  actions: string[];
+  interfaces: HostNetworkInterfaceInfo[];
+  checks: NetworkValidationCheck[];
+}
+
+export interface NetworkSetupOverviewResponse {
+  config: NetworkDriverSetupConfig;
+  report: NetworkValidationReport;
+  scriptPath: string;
+  configFilePath: string;
+}
 
 

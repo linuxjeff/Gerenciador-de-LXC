@@ -17,6 +17,8 @@ const debianDir = path.join(stagingDir, 'DEBIAN');
 const systemdDir = path.join(stagingDir, 'lib', 'systemd', 'system');
 const defaultsDir = path.join(stagingDir, 'etc', 'default');
 const avahiServicesDir = path.join(stagingDir, 'etc', 'avahi', 'services');
+const scriptsInstallDir = path.join(appInstallDir, 'scripts');
+const sbinDir = path.join(stagingDir, 'usr', 'sbin');
 
 function runLocalBin(binName, args) {
   const binPath = path.resolve(rootDir, 'node_modules', '.bin', binName);
@@ -68,6 +70,8 @@ fs.mkdirSync(debianDir, { recursive: true });
 fs.mkdirSync(systemdDir, { recursive: true });
 fs.mkdirSync(defaultsDir, { recursive: true });
 fs.mkdirSync(avahiServicesDir, { recursive: true });
+fs.mkdirSync(scriptsInstallDir, { recursive: true });
+fs.mkdirSync(sbinDir, { recursive: true });
 fs.mkdirSync(releaseDir, { recursive: true });
 
 console.log('3/5 Compilando servidor Express para ESM Node.js (esbuild)...');
@@ -113,6 +117,19 @@ for (const [depName, depDir] of runtimeDeps.entries()) {
   fs.cpSync(depDir, destDir, { recursive: true, dereference: true });
 }
 
+const networkScriptSrc = path.resolve(rootDir, 'packaging', 'deb', 'scripts', 'setup-network.py');
+const networkScriptDest = path.join(scriptsInstallDir, 'setup-network.py');
+fs.copyFileSync(networkScriptSrc, networkScriptDest);
+fs.chmodSync(networkScriptDest, 0o755);
+
+fs.writeFileSync(
+  path.join(sbinDir, 'gerenciador-lxc-network'),
+  `#!/bin/sh
+exec /usr/bin/python3 /opt/gerenciador-lxc/scripts/setup-network.py "$@"
+`,
+  { encoding: 'utf-8', mode: 0o755 }
+);
+
 fs.writeFileSync(
   path.join(defaultsDir, 'gerenciador-lxc'),
   `# Configuração do Gerenciador de LXC
@@ -123,6 +140,10 @@ LXC_AUTH_FILE=/etc/gerenciador-lxc/auth.json
 LXC_FIREWALL_FILE=/etc/gerenciador-lxc/firewall.json
 LXC_DOCKER_STATE_FILE=/etc/gerenciador-lxc/docker.json
 LXC_DAEMON_CONFIG_FILE=/etc/gerenciador-lxc/lxc-daemon.json
+LXC_CATALOG_CACHE_FILE=/etc/gerenciador-lxc/lxc-catalog-cache.json
+LXC_IP_POOL_FILE=/etc/gerenciador-lxc/ip-pool.json
+LXC_NETWORK_SETUP_FILE=/etc/gerenciador-lxc/network-setup.json
+LXC_NETWORK_REPORT_FILE=/etc/gerenciador-lxc/network-validation.json
 # Opcional: defina uma chave fixa (>= 16 caracteres) para manter sessões web ativas após reiniciar ou atualizar o pacote
 # LXC_SESSION_SECRET=
 # Opcional: defina usuário e senha fixos por variável de ambiente (além das contas cadastradas em /etc/gerenciador-lxc/auth.json)
@@ -159,6 +180,7 @@ Wants=network-online.target avahi-daemon.service
 [Service]
 Type=simple
 WorkingDirectory=/opt/gerenciador-lxc
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=-/etc/default/gerenciador-lxc
 ExecStart=/usr/bin/node /opt/gerenciador-lxc/server.mjs
 Restart=on-failure
@@ -176,7 +198,7 @@ Section: admin
 Priority: optional
 Architecture: ${PKG_ARCH}
 Maintainer: Equipe LXC <dev@gerenciador-lxc.local>
-Depends: nodejs (>= 20.0.0), lxc, lxc-templates, bridge-utils, uidmap, dnsmasq-base, iptables, openssl, xfsprogs, btrfs-progs, e2fsprogs, git, util-linux, python3, avahi-daemon, avahi-utils, libnss-mdns
+Depends: nodejs (>= 20.0.0), lxc, lxc-templates, iproute2, bridge-utils, uidmap, dnsmasq-base, iptables, openssl, xfsprogs, btrfs-progs, e2fsprogs, git, util-linux, python3, avahi-daemon, avahi-utils, libnss-mdns
 Suggests: docker.io | docker-ce, docker-compose-v2
 Description: Gerenciador Web de Conteineres LXC e Docker para Debian 13
  Painel web leve em Express + React para listar, criar, configurar,
@@ -210,6 +232,22 @@ if [ "$1" = "configure" ]; then
   fi
   if [ -f /etc/gerenciador-lxc/lxc-daemon.json ]; then
     chmod 600 /etc/gerenciador-lxc/lxc-daemon.json || true
+  fi
+  if [ -f /etc/gerenciador-lxc/lxc-catalog-cache.json ]; then
+    chmod 600 /etc/gerenciador-lxc/lxc-catalog-cache.json || true
+  fi
+  if [ -f /etc/gerenciador-lxc/ip-pool.json ]; then
+    chmod 600 /etc/gerenciador-lxc/ip-pool.json || true
+  fi
+  if [ -f /etc/gerenciador-lxc/network-setup.json ]; then
+    chmod 600 /etc/gerenciador-lxc/network-setup.json || true
+  fi
+  if [ -f /etc/gerenciador-lxc/network-validation.json ]; then
+    chmod 600 /etc/gerenciador-lxc/network-validation.json || true
+  fi
+  if command -v python3 >/dev/null 2>&1 && [ -x /opt/gerenciador-lxc/scripts/setup-network.py ]; then
+    echo "Configurando e validando drivers de rede Bridge e Macvlan..."
+    python3 /opt/gerenciador-lxc/scripts/setup-network.py --mode install --config /etc/gerenciador-lxc/network-setup.json --report /etc/gerenciador-lxc/network-validation.json || true
   fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true

@@ -22,10 +22,33 @@ import type {
   NetworkDefaultsResponse,
   UpdateContainerConfigPayload,
 } from '../types/lxc.ts';
+import { IpPoolValidationError, ipPoolService } from './ipPoolService.ts';
 import { logService } from './logService.ts';
 import { systemLogService } from './systemLogService.ts';
 
 const execFileAsync = promisify(execFile);
+
+const SYSTEM_SBIN_PATHS = [
+  '/usr/local/sbin',
+  '/usr/local/bin',
+  '/usr/sbin',
+  '/usr/bin',
+  '/sbin',
+  '/bin',
+];
+
+function getSystemExecEnv(): NodeJS.ProcessEnv {
+  const existing = (process.env.PATH || '').split(':').filter(Boolean);
+  const merged: string[] = [];
+  for (const dir of [...SYSTEM_SBIN_PATHS, ...existing]) {
+    if (!merged.includes(dir)) merged.push(dir);
+  }
+  return {
+    ...process.env,
+    PATH: merged.join(':'),
+    LC_ALL: process.env.LC_ALL || 'C.UTF-8',
+  };
+}
 
 const CONTAINER_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
 const BRIDGE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$/;
@@ -246,6 +269,7 @@ async function runLxcCommand(
     const { stdout, stderr } = await execFileAsync(cmd, args, {
       timeout: timeoutMs,
       maxBuffer: 2 * 1024 * 1024,
+      env: getSystemExecEnv(),
     });
     const durationMs = Date.now() - startedAt;
     systemLogService.recordCommand({
@@ -402,15 +426,40 @@ function parseBackingStore(
   return storeValue;
 }
 
+const ALLOWED_MACVLAN_MODES = new Set(['bridge', 'vepa', 'private', 'passthru'] as const);
+
 function validateNetworkFields(payload: CreateContainerPayload): {
+  netType: 'veth' | 'macvlan';
+  macvlanMode: 'bridge' | 'vepa' | 'private' | 'passthru';
   bridge: string;
   ipv4Cidr: string | null;
   gateway: string | null;
   dns: string | null;
 } {
+  const netTypeRaw = (payload.netType ?? 'veth').trim().toLowerCase();
+  if (netTypeRaw !== 'veth' && netTypeRaw !== 'macvlan') {
+    throw new LxcValidationError('Driver de rede inválido. Use "veth" (Bridge) ou "macvlan".');
+  }
+  const netType = netTypeRaw as 'veth' | 'macvlan';
+
+  const macvlanModeRaw = (payload.macvlanMode ?? 'bridge').trim().toLowerCase() as
+    | 'bridge'
+    | 'vepa'
+    | 'private'
+    | 'passthru';
+  if (!ALLOWED_MACVLAN_MODES.has(macvlanModeRaw)) {
+    throw new LxcValidationError(
+      'Modo Macvlan inválido. Opções permitidas: bridge, vepa, private ou passthru.'
+    );
+  }
+
   const bridge = (payload.bridge ?? 'br0').trim();
   if (!BRIDGE_NAME_REGEX.test(bridge)) {
-    throw new LxcValidationError('Nome de bridge inválido (ex.: br0 ou lxcbr0).');
+    throw new LxcValidationError(
+      netType === 'macvlan'
+        ? 'Nome de interface pai inválido para Macvlan (ex.: enp3s0f0).'
+        : 'Nome de bridge inválido (ex.: br0 ou lxcbr0).'
+    );
   }
 
   const rawIp = (payload.ipv4Cidr ?? '').trim();
@@ -418,7 +467,7 @@ function validateNetworkFields(payload: CreateContainerPayload): {
   const rawDns = (payload.dns ?? '').trim();
 
   if (!rawIp && !rawGw && !rawDns) {
-    return { bridge, ipv4Cidr: null, gateway: null, dns: null };
+    return { netType, macvlanMode: macvlanModeRaw, bridge, ipv4Cidr: null, gateway: null, dns: null };
   }
 
   if (!IPV4_CIDR_REGEX.test(rawIp)) {
@@ -436,7 +485,7 @@ function validateNetworkFields(payload: CreateContainerPayload): {
     throw new LxcValidationError('DNS inválido. Informe um IPv4 válido (ex.: 192.168.1.1).');
   }
 
-  return { bridge, ipv4Cidr: rawIp, gateway: rawGw, dns };
+  return { netType, macvlanMode: macvlanModeRaw, bridge, ipv4Cidr: rawIp, gateway: rawGw, dns };
 }
 
 function detectDriver(): LxcDriverMode {
@@ -959,6 +1008,7 @@ const MANAGED_LEGACY_KEYS = new Set([
   'lxc.cgroup2.pids.max',
   'lxc.rootfs.options',
   'lxc.net.0.type',
+  'lxc.net.0.macvlan.mode',
   'lxc.net.0.link',
   'lxc.net.0.name',
   'lxc.net.0.flags',
@@ -1020,6 +1070,9 @@ function buildConfigPreview(config: Omit<LxcContainerConfig, 'rawPreview'>): str
 
   lines.push('', '# --- Rede (lxc.net.0) ---');
   lines.push(`lxc.net.0.type = ${config.netType}`);
+  if (config.netType === 'macvlan') {
+    lines.push('lxc.net.0.macvlan.mode = bridge');
+  }
   if (config.netType !== 'none' && config.netType !== 'empty') {
     lines.push(`lxc.net.0.link = ${config.bridge}`);
     lines.push(`lxc.net.0.name = ${config.netName || 'eth0'}`);
@@ -1520,11 +1573,24 @@ export const lxcService = {
   },
 
   async getNetworkDefaults(): Promise<NetworkDefaultsResponse> {
+    let containers: LxcContainer[] = [];
+    try {
+      const list = await this.listContainers();
+      containers = list.containers;
+    } catch {
+      containers = [];
+    }
+
+    let bridge = 'br0';
+    let gateway = '192.168.1.1';
+    let baseIp = '192.168.1.100';
+    let prefix = 24;
+
     try {
       const { stdout: routeOut } = await execFileAsync(
         'ip',
         ['route', 'show', 'default'],
-        { timeout: 3000 }
+        { timeout: 3000, env: getSystemExecEnv() }
       );
       const defaultLine = routeOut
         .split('\n')
@@ -1532,39 +1598,44 @@ export const lxcService = {
       const tokens = defaultLine.trim().split(/\s+/);
       const viaIdx = tokens.indexOf('via');
       const devIdx = tokens.indexOf('dev');
-      const gateway = viaIdx >= 0 && tokens[viaIdx + 1] ? tokens[viaIdx + 1] : '192.168.1.1';
+      if (viaIdx >= 0 && tokens[viaIdx + 1]) {
+        gateway = tokens[viaIdx + 1];
+      }
       const iface = devIdx >= 0 && tokens[devIdx + 1] ? tokens[devIdx + 1] : 'br0';
 
-      let suggestedIpCidr = '192.168.1.100/24';
       try {
         const { stdout: addrOut } = await execFileAsync(
           'ip',
           ['-4', '-o', 'addr', 'show', 'dev', iface],
-          { timeout: 3000 }
+          { timeout: 3000, env: getSystemExecEnv() }
         );
-        const cidrMatch = addrOut.match(/inet\s+(\d+\.\d+\.\d+\.\d+\/\d+)/);
-        if (cidrMatch?.[1]) {
-          const [ip, prefix] = cidrMatch[1].split('/');
+        const cidrMatch = addrOut.match(/inet\s+(\d+\.\d+\.\d+\.\d+)\/(\d+)/);
+        if (cidrMatch?.[1] && cidrMatch?.[2]) {
+          const ip = cidrMatch[1];
+          const pfx = Number(cidrMatch[2]);
           const isLinkLocal = ip.startsWith('169.254.') || ip.startsWith('127.');
-          if (!isLinkLocal && prefix && prefix !== '32') {
+          if (!isLinkLocal && Number.isInteger(pfx) && pfx >= 8 && pfx <= 30) {
             const octets = ip.split('.');
-            suggestedIpCidr = `${octets[0]}.${octets[1]}.${octets[2]}.100/${prefix}`;
+            baseIp = `${octets[0]}.${octets[1]}.${octets[2]}.100`;
+            prefix = pfx;
           }
         }
       } catch {
         // keep fallback CIDR
       }
 
-      const bridge = iface.startsWith('br') ? iface : 'br0';
-      return { bridge, suggestedIpCidr, gateway, dns: gateway };
+      bridge = iface.startsWith('br') ? iface : 'br0';
     } catch {
-      return {
-        bridge: 'br0',
-        suggestedIpCidr: '192.168.1.100/24',
-        gateway: '192.168.1.1',
-        dns: '192.168.1.1',
-      };
+      // keep fallback network values
     }
+
+    const suggested = ipPoolService.suggestUnusedIp(containers, baseIp, prefix);
+    return {
+      bridge: suggested.bridge ?? bridge,
+      suggestedIpCidr: suggested.suggestedIpCidr,
+      gateway: suggested.gateway ?? gateway,
+      dns: suggested.dns ?? suggested.gateway ?? gateway,
+    };
   },
 
   async listContainers(): Promise<ContainersListResponse> {
@@ -1883,6 +1954,23 @@ export const lxcService = {
     const autostart = Boolean(payload.autostart);
     const startAfterCreate = payload.startAfterCreate !== false;
 
+    const existingList = await this.listContainers();
+    if (existingList.containers.some((c) => c.name === name)) {
+      throw new LxcValidationError(`Já existe um contêiner chamado "${name}".`, 409);
+    }
+    if (network.ipv4Cidr) {
+      try {
+        ipPoolService.assertIpAvailableForContainer(network.ipv4Cidr, existingList.containers, {
+          bridge: network.bridge,
+        });
+      } catch (err) {
+        if (err instanceof IpPoolValidationError) {
+          throw new LxcValidationError(err.message, err.statusCode);
+        }
+        throw err;
+      }
+    }
+
     const driver = detectDriver();
 
     if (driver === 'lxc-legacy-cli') {
@@ -1890,13 +1978,6 @@ export const lxcService = {
       try {
         const { distro, release, variant } = parseImageRef(image);
         const hostArch = getHostLxcArch();
-        const args = ['-P', lxcBaseDir, '-n', name, '-B', backingStore];
-        if (backingStore === 'loop' || backingStore === 'lvm') {
-          args.push('--fssize', cliSize);
-          if (filesystem !== 'dir') {
-            args.push('--fstype', filesystem);
-          }
-        }
         const cachedDir = path.join(
           '/var/cache/lxc/download',
           distro,
@@ -1908,7 +1989,7 @@ export const lxcService = {
           fs.existsSync(path.join(cachedDir, 'rootfs.tar.xz')) &&
           fs.existsSync(path.join(cachedDir, 'meta.tar.xz'));
 
-        args.push(
+        const templateArgs = [
           '-t',
           'download',
           '--',
@@ -1919,11 +2000,20 @@ export const lxcService = {
           '-a',
           hostArch,
           '--variant',
-          variant
-        );
+          variant,
+        ];
         if (hasLocalCache) {
-          args.push('--force-cache');
+          templateArgs.push('--force-cache');
         }
+
+        const args = ['-P', lxcBaseDir, '-n', name, '-B', backingStore];
+        if (backingStore === 'loop' || backingStore === 'lvm') {
+          args.push('--fssize', cliSize);
+          if (filesystem !== 'dir') {
+            args.push('--fstype', filesystem);
+          }
+        }
+        args.push(...templateArgs);
 
         systemLogService.record({
           level: 'info',
@@ -1933,13 +2023,134 @@ export const lxcService = {
           details: { name, distro, release, hostArch, variant, backingStore, filesystem, cliSize, lxcBaseDir, hasLocalCache },
         });
 
-        await runLxcCommand(
-          'lxc-create',
-          'lxc-create',
-          args,
-          hasLocalCache ? 90000 : 180000,
-          'info'
-        );
+        if (backingStore === 'loop') {
+          // Ensure kernel loop and filesystem modules are loaded before lxc-create probes /proc/filesystems
+          await execFileAsync('modprobe', ['loop'], { timeout: 5000, env: getSystemExecEnv() }).catch(() => {});
+          if (filesystem !== 'dir') {
+            await execFileAsync('modprobe', [filesystem], { timeout: 5000, env: getSystemExecEnv() }).catch(() => {});
+          }
+        }
+
+        const ctDir = resolveContainerDir(name);
+        try {
+          await runLxcCommand(
+            'lxc-create',
+            'lxc-create',
+            args,
+            hasLocalCache ? 90000 : 180000,
+            'info'
+          );
+        } catch (createErr) {
+          const ce = createErr as { stderr?: string; message?: string };
+          const errText = `${ce.stderr || ''} ${ce.message || ''}`;
+          const isLoopFsTypeBug =
+            backingStore === 'loop' &&
+            filesystem !== 'dir' &&
+            /Failed to determine FSType|loop_mount|Failed to mount rootfs/i.test(errText);
+
+          if (!isLoopFsTypeBug) {
+            throw createErr;
+          }
+
+          systemLogService.record({
+            level: 'warn',
+            category: 'lxc',
+            source: 'lxcService.createContainer',
+            message: `lxc-create -B loop falhou com erro de detecção de FSType no loop device (bug conhecido no LXC 6.0.4). Executando criação alternativa com -B dir + formatação explícita (${filesystem}) do rootdev.`,
+            details: { name, cliSize, filesystem, lxcBaseDir },
+          });
+
+          // Clean partial failed container directory before recreating cleanly
+          await execFileAsync('lxc-destroy', ['-P', lxcBaseDir, '-n', name, '-f'], {
+            timeout: 15000,
+            env: getSystemExecEnv(),
+          }).catch(() => {});
+          if (fs.existsSync(ctDir)) {
+            fs.rmSync(ctDir, { recursive: true, force: true });
+          }
+
+          // Step A: Create container with -B dir (never hits loop_mount during template extract)
+          const dirArgs = ['-P', lxcBaseDir, '-n', name, '-B', 'dir', ...templateArgs];
+          await runLxcCommand(
+            'lxc-create (fallback-dir)',
+            'lxc-create',
+            dirArgs,
+            hasLocalCache ? 90000 : 180000,
+            'info'
+          );
+
+          // Step B: Allocate sparse rootdev, format explicitly with non-interactive force flag, copy rootfs
+          const rootdevImg = path.join(ctDir, 'rootdev');
+          const rootfsDir = path.join(ctDir, 'rootfs');
+          const mountTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lxc-loop-build-'));
+          try {
+            await runLxcCommand('truncate-rootdev', 'truncate', ['-s', cliSize, rootdevImg], 15000, 'debug');
+
+            const mkfsCmd =
+              filesystem === 'xfs'
+                ? { bin: 'mkfs.xfs', args: ['-f', '-q', rootdevImg] }
+                : filesystem === 'btrfs'
+                  ? { bin: 'mkfs.btrfs', args: ['-f', '-q', rootdevImg] }
+                  : { bin: 'mkfs.ext4', args: ['-F', '-q', rootdevImg] };
+
+            await runLxcCommand(`mkfs.${filesystem}`, mkfsCmd.bin, mkfsCmd.args, 60000, 'info');
+
+            await runLxcCommand(
+              'mount-loop-build',
+              'mount',
+              ['-t', filesystem, '-o', 'loop', rootdevImg, mountTmp],
+              15000,
+              'debug'
+            );
+
+            await runLxcCommand(
+              'copy-rootfs-to-loop',
+              'cp',
+              ['-a', `${rootfsDir}/.`, `${mountTmp}/`],
+              120000,
+              'debug'
+            );
+
+            await execFileAsync('sync', [], { timeout: 15000, env: getSystemExecEnv() }).catch(() => {});
+            await runLxcCommand('umount-loop-build', 'umount', [mountTmp], 15000, 'debug');
+          } catch (loopBuildErr) {
+            await execFileAsync('umount', [mountTmp], { timeout: 10000, env: getSystemExecEnv() }).catch(() => {});
+            fs.rmSync(mountTmp, { recursive: true, force: true });
+            await execFileAsync('lxc-destroy', ['-P', lxcBaseDir, '-n', name, '-f'], {
+              timeout: 15000,
+              env: getSystemExecEnv(),
+            }).catch(() => {});
+            if (fs.existsSync(ctDir)) {
+              fs.rmSync(ctDir, { recursive: true, force: true });
+            }
+            throw loopBuildErr;
+          } finally {
+            if (fs.existsSync(mountTmp)) {
+              fs.rmSync(mountTmp, { recursive: true, force: true });
+            }
+          }
+
+          // Step C: Remove dir rootfs and switch lxc.rootfs.path to loop:<rootdev>
+          fs.rmSync(rootfsDir, { recursive: true, force: true });
+          const cfgPathForLoop = path.join(ctDir, 'config');
+          if (fs.existsSync(cfgPathForLoop)) {
+            const rawCfg = fs.readFileSync(cfgPathForLoop, 'utf-8');
+            const updatedLines = rawCfg
+              .split('\n')
+              .filter((line) => !line.trim().startsWith('lxc.rootfs.path'));
+            updatedLines.unshift(`lxc.rootfs.path = loop:${rootdevImg}`);
+            fs.writeFileSync(cfgPathForLoop, updatedLines.join('\n'), 'utf-8');
+          }
+
+          systemLogService.record({
+            level: 'info',
+            category: 'lxc',
+            source: 'lxcService.createContainer',
+            message: `Disco virtual loop (${cliSize} · ${filesystem}) criado e populado com sucesso para "${name}".`,
+            details: { name, rootdevImg, cliSize, filesystem },
+          });
+        }
+
         logService.recordLifecycleEvent(
           name,
           'stdout',
@@ -1949,7 +2160,6 @@ export const lxcService = {
           'console'
         );
 
-        const ctDir = resolveContainerDir(name);
         const configPath = path.join(ctDir, 'config');
         const existingConfig = fs.existsSync(configPath)
           ? fs.readFileSync(configPath, 'utf-8')
@@ -1962,12 +2172,28 @@ export const lxcService = {
         const cpuQuota = cpuCount * 100000;
         const macAddr = generateMacAddress();
 
-        const netLines = [
-          'lxc.net.0.type = veth',
-          `lxc.net.0.link = ${network.bridge}`,
-          'lxc.net.0.flags = up',
-          `lxc.net.0.hwaddr = ${macAddr}`,
-        ];
+        if (network.netType === 'macvlan') {
+          await execFileAsync('modprobe', ['macvlan'], {
+            timeout: 5000,
+            env: getSystemExecEnv(),
+          }).catch(() => {});
+        }
+
+        const netLines =
+          network.netType === 'macvlan'
+            ? [
+                'lxc.net.0.type = macvlan',
+                `lxc.net.0.macvlan.mode = ${network.macvlanMode}`,
+                `lxc.net.0.link = ${network.bridge}`,
+                'lxc.net.0.flags = up',
+                `lxc.net.0.hwaddr = ${macAddr}`,
+              ]
+            : [
+                'lxc.net.0.type = veth',
+                `lxc.net.0.link = ${network.bridge}`,
+                'lxc.net.0.flags = up',
+                `lxc.net.0.hwaddr = ${macAddr}`,
+              ];
         if (network.ipv4Cidr && network.gateway) {
           netLines.push(`lxc.net.0.ipv4.address = ${network.ipv4Cidr}`);
           netLines.push(`lxc.net.0.ipv4.gateway = ${network.gateway}`);
@@ -1980,7 +2206,7 @@ export const lxcService = {
           `lxc.cgroup2.memory.max = ${ram.bytes}`,
           `lxc.cgroup2.memory.swap.max = ${swap.bytes}`,
           '',
-          '# --- Rede em Ponte ---',
+          network.netType === 'macvlan' ? '# --- Rede Macvlan ---' : '# --- Rede em Ponte ---',
           ...netLines,
           '',
           '# --- Inicialização Automática ---',
@@ -1996,7 +2222,11 @@ export const lxcService = {
           if (fs.existsSync(rootdevImg)) {
             const mountTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lxc-net-'));
             try {
-              await runLxcCommand('mount-loop', 'mount', ['-o', 'loop', rootdevImg, mountTmp], 10000, 'debug');
+              const mountArgs =
+                filesystem !== 'dir'
+                  ? ['-t', filesystem, '-o', 'loop', rootdevImg, mountTmp]
+                  : ['-o', 'loop', rootdevImg, mountTmp];
+              await runLxcCommand('mount-loop', 'mount', mountArgs, 10000, 'debug');
               configureGuestNetworkFiles(
                 mountTmp,
                 network.ipv4Cidr,
@@ -2366,6 +2596,27 @@ export const lxcService = {
   ): Promise<{ container: LxcContainer; config: LxcContainerConfig }> {
     const currentName = validateContainerName(rawName);
     const validated = validateUpdateConfigPayload(payload);
+
+    if (
+      validated.useStaticIp &&
+      validated.ipv4Cidr &&
+      validated.netType !== 'none' &&
+      validated.netType !== 'empty'
+    ) {
+      const currentList = await this.listContainers();
+      try {
+        ipPoolService.assertIpAvailableForContainer(validated.ipv4Cidr, currentList.containers, {
+          excludeContainerName: currentName,
+          bridge: validated.bridge,
+        });
+      } catch (err) {
+        if (err instanceof IpPoolValidationError) {
+          throw new LxcValidationError(err.message, err.statusCode);
+        }
+        throw err;
+      }
+    }
+
     const driver = detectDriver();
 
     if (driver === 'lxc-legacy-cli') {

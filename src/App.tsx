@@ -13,7 +13,7 @@ import { FirewallView } from './components/FirewallView.tsx';
 import { ForcePasswordChangeScreen } from './components/ForcePasswordChangeScreen.tsx';
 import { ImagesView } from './components/ImagesView.tsx';
 import { LogsView } from './components/LogsView.tsx';
-import { LxcView } from './components/LxcView.tsx';
+import { LxcView, type LxcSubTab } from './components/LxcView.tsx';
 import { ServerMonitorView } from './components/ServerMonitorView.tsx';
 import { Sidebar, type NavSection } from './components/Sidebar.tsx';
 import { SystemManualView } from './components/SystemManualView.tsx';
@@ -29,6 +29,7 @@ import type {
   CreateContainerPayload,
   FileTargetKind,
   HostMetricsResponse,
+  IpPoolOverviewResponse,
   LxcCachedImage,
   LxcContainer,
   LxcContainerConfig,
@@ -111,6 +112,8 @@ export default function App() {
   const [lxcCachedImages, setLxcCachedImages] = useState<LxcCachedImage[]>([]);
   const [networkDefaults, setNetworkDefaults] =
     useState<NetworkDefaultsResponse>(DEFAULT_NETWORK);
+  const [ipPoolOverview, setIpPoolOverview] = useState<IpPoolOverviewResponse | null>(null);
+  const [requestedLxcSubTab, setRequestedLxcSubTab] = useState<LxcSubTab | null>(null);
   const [lxcRefreshToken, setLxcRefreshToken] = useState(0);
   const [busyContainers, setBusyContainers] = useState<Record<string, string>>({});
 
@@ -224,7 +227,26 @@ export default function App() {
     } catch {
       // Ignore if overview unavailable
     }
+    try {
+      const pools = await lxcClient.getIpPools();
+      setIpPoolOverview(pools);
+    } catch {
+      // Scoped users or offline fallback
+    }
   }, []);
+
+  const openCreateContainerModal = useCallback(
+    (imageRef: string | null = null) => {
+      setPreselectedLxcImage(imageRef);
+      setCreateError(null);
+      setIsCreateModalOpen(true);
+      void Promise.all([
+        lxcClient.getNetworkDefaults().then(setNetworkDefaults).catch(() => {}),
+        lxcClient.getIpPools().then(setIpPoolOverview).catch(() => {}),
+      ]);
+    },
+    []
+  );
 
   const loadHostMetrics = useCallback(async (silent = false) => {
     if (!silent) {
@@ -322,6 +344,9 @@ export default function App() {
         );
       }
       setLxcRefreshToken((prev) => prev + 1);
+      if (action === 'delete') {
+        void lxcClient.getIpPools().then(setIpPoolOverview).catch(() => {});
+      }
     } finally {
       setBusyContainers((prev) => {
         const next = { ...prev };
@@ -339,6 +364,10 @@ export default function App() {
       setContainers((prev) => [created, ...prev]);
       setIsCreateModalOpen(false);
       setLxcRefreshToken((prev) => prev + 1);
+      void Promise.all([
+        lxcClient.getNetworkDefaults().then(setNetworkDefaults).catch(() => {}),
+        lxcClient.getIpPools().then(setIpPoolOverview).catch(() => {}),
+      ]);
     } catch (error) {
       setCreateError(
         error instanceof Error ? error.message : 'Não foi possível criar o contêiner.'
@@ -404,6 +433,10 @@ export default function App() {
       setEditTargetName(null);
       setEditConfig(null);
       setLxcRefreshToken((prev) => prev + 1);
+      void Promise.all([
+        lxcClient.getNetworkDefaults().then(setNetworkDefaults).catch(() => {}),
+        lxcClient.getIpPools().then(setIpPoolOverview).catch(() => {}),
+      ]);
     } catch (error) {
       setEditConfigError(
         error instanceof Error ? error.message : 'Não foi possível salvar os parâmetros.'
@@ -524,9 +557,7 @@ export default function App() {
               permissions={authUser.permissions}
               distros={distros}
               onCreateLxcWithImage={(imageRef) => {
-                setPreselectedLxcImage(imageRef);
-                setCreateError(null);
-                setIsCreateModalOpen(true);
+                openCreateContainerModal(imageRef);
               }}
               onCreateDockerWithImage={(imageRef) => {
                 setPendingDockerCreateImage(imageRef);
@@ -606,6 +637,13 @@ export default function App() {
               permissions={authUser.permissions}
               allowedContainers={authUser.allowedContainers}
               distros={distros}
+              networkDefaults={networkDefaults}
+              requestedSubTab={requestedLxcSubTab}
+              onConsumeRequestedSubTab={() => setRequestedLxcSubTab(null)}
+              onIpPoolsChanged={(poolsOverview) => {
+                setIpPoolOverview(poolsOverview);
+                void lxcClient.getNetworkDefaults().then(setNetworkDefaults).catch(() => {});
+              }}
               refreshToken={lxcRefreshToken}
               busyContainers={busyContainers}
               activeLogsName={logsContainerName}
@@ -634,16 +672,8 @@ export default function App() {
                 setExpandError(null);
                 setExpandTarget(container);
               }}
-              onOpenCreate={() => {
-                setPreselectedLxcImage(null);
-                setCreateError(null);
-                setIsCreateModalOpen(true);
-              }}
-              onOpenCreateWithImage={(imageRef) => {
-                setPreselectedLxcImage(imageRef);
-                setCreateError(null);
-                setIsCreateModalOpen(true);
-              }}
+              onOpenCreate={() => openCreateContainerModal(null)}
+              onOpenCreateWithImage={(imageRef) => openCreateContainerModal(imageRef)}
             />
           )}
         </main>
@@ -657,8 +687,25 @@ export default function App() {
         cachedImages={lxcCachedImages}
         initialImage={preselectedLxcImage}
         networkDefaults={networkDefaults}
+        ipPoolOverview={ipPoolOverview}
         onManageImages={
           authUser.allowedContainers === null ? () => setActiveSection('images') : undefined
+        }
+        onManageIpPools={
+          authUser.allowedContainers === null
+            ? () => {
+                setActiveSection('containers');
+                setRequestedLxcSubTab('ip-pools');
+              }
+            : undefined
+        }
+        onManageNetworkDrivers={
+          authUser.allowedContainers === null
+            ? () => {
+                setActiveSection('containers');
+                setRequestedLxcSubTab('network-drivers');
+              }
+            : undefined
         }
         onClose={() => {
           setIsCreateModalOpen(false);

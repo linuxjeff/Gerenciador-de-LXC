@@ -8,10 +8,16 @@ import { DockerValidationError, dockerService } from './src/server/dockerService
 import { FileTransferError, fileService } from './src/server/fileService.ts';
 import { FirewallValidationError, firewallService } from './src/server/firewallService.ts';
 import { hostService } from './src/server/hostService.ts';
+import { IpPoolValidationError, ipPoolService } from './src/server/ipPoolService.ts';
 import { logService } from './src/server/logService.ts';
+import { lxcCatalogService } from './src/server/lxcCatalogService.ts';
 import { LxcValidationError, lxcService } from './src/server/lxcService.ts';
 import { lxcSystemService } from './src/server/lxcSystemService.ts';
 import { mdnsService } from './src/server/mdnsService.ts';
+import {
+  NetworkSetupValidationError,
+  networkSetupService,
+} from './src/server/networkSetupService.ts';
 import { systemLogService } from './src/server/systemLogService.ts';
 import {
   attachDockerTerminalSession,
@@ -527,13 +533,91 @@ async function startServer() {
 
   app.get('/api/distros', requireAuth, requirePermission('containersView'), async (_req, res) => {
     try {
-      const distros = await lxcService.listDistros();
+      const distros = await lxcCatalogService.listDistrosForHostArch();
       res.json({ distros });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Erro ao listar distribuições.';
       res.status(500).json({ error: message });
     }
   });
+
+  app.get(
+    '/api/lxc/catalog',
+    requireAuth,
+    requirePermission('containersView'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem consultar o catálogo global de imagens LXC.',
+        });
+        return;
+      }
+      try {
+        const catalog = await lxcCatalogService.getCatalog();
+        res.json(catalog);
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao carregar catálogo de imagens LXC.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/lxc/catalog/refresh',
+    requireAuth,
+    requirePermission('containersCreate'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem atualizar o catálogo global de imagens LXC.',
+        });
+        return;
+      }
+      try {
+        const catalog = await lxcCatalogService.refreshCatalog('manual');
+        res.json(catalog);
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar catálogo de imagens LXC.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.put(
+    '/api/lxc/catalog/settings',
+    requireAuth,
+    requirePermission('containersCreate'),
+    (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem alterar configurações do catálogo LXC.',
+        });
+        return;
+      }
+      try {
+        const catalog = lxcCatalogService.updateSettings(req.body ?? {});
+        res.json(catalog);
+      } catch (error) {
+        if (error instanceof LxcValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao salvar configuração de cache do catálogo LXC.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
 
   app.get('/api/network-defaults', requireAuth, requirePermission('containersView'), async (_req, res) => {
     try {
@@ -544,6 +628,229 @@ async function startServer() {
       res.status(500).json({ error: message });
     }
   });
+
+  app.get(
+    '/api/lxc/ip-pools',
+    requireAuth,
+    requireAnyPermission('containersView', 'containersCreate', 'containersConfig'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem consultar as faixas globais de IP.',
+        });
+        return;
+      }
+      try {
+        const excludeContainer =
+          typeof req.query.excludeContainer === 'string' && req.query.excludeContainer.trim()
+            ? req.query.excludeContainer.trim()
+            : undefined;
+        const list = await lxcService.listContainers();
+        const overview = ipPoolService.getOverview(list.containers, excludeContainer);
+        res.json(overview);
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao consultar faixas de IP do servidor.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/lxc/ip-pools',
+    requireAuth,
+    requirePermission('containersConfig'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem cadastrar faixas de IP.',
+        });
+        return;
+      }
+      try {
+        const pool = ipPoolService.createPool(req.body ?? {});
+        const list = await lxcService.listContainers();
+        const overview = ipPoolService.getOverview(list.containers);
+        res.status(201).json({ pool, overview });
+      } catch (error) {
+        if (error instanceof IpPoolValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao cadastrar faixa de IP.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.put(
+    '/api/lxc/ip-pools/:id',
+    requireAuth,
+    requirePermission('containersConfig'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem editar faixas de IP.',
+        });
+        return;
+      }
+      try {
+        const pool = ipPoolService.updatePool(req.params.id, req.body ?? {});
+        const list = await lxcService.listContainers();
+        const overview = ipPoolService.getOverview(list.containers);
+        res.json({ pool, overview });
+      } catch (error) {
+        if (error instanceof IpPoolValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar faixa de IP.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/lxc/ip-pools/:id',
+    requireAuth,
+    requirePermission('containersConfig'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem remover faixas de IP.',
+        });
+        return;
+      }
+      try {
+        ipPoolService.deletePool(req.params.id);
+        const list = await lxcService.listContainers();
+        const overview = ipPoolService.getOverview(list.containers);
+        res.json({ deleted: true, overview });
+      } catch (error) {
+        if (error instanceof IpPoolValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao remover faixa de IP.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.get(
+    '/api/network/setup',
+    requireAuth,
+    requireAnyPermission('containersView', 'containersCreate', 'containersConfig'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem consultar a configuração de rede do host.',
+        });
+        return;
+      }
+      try {
+        const overview = await networkSetupService.getOverview();
+        res.json(overview);
+      } catch (error) {
+        if (error instanceof NetworkSetupValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Erro ao consultar configuração de bridge e macvlan.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.put(
+    '/api/network/setup/config',
+    requireAuth,
+    requirePermission('containersConfig'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem alterar a configuração de rede do host.',
+        });
+        return;
+      }
+      try {
+        const overview = await networkSetupService.saveConfig(req.body ?? {});
+        res.json(overview);
+      } catch (error) {
+        if (error instanceof NetworkSetupValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Erro ao salvar configuração de bridge e macvlan.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/network/setup/validate',
+    requireAuth,
+    requireAnyPermission('containersView', 'containersCreate', 'containersConfig'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem validar a rede global do host.',
+        });
+        return;
+      }
+      try {
+        const overview = await networkSetupService.validate();
+        res.json(overview);
+      } catch (error) {
+        if (error instanceof NetworkSetupValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Erro ao executar validação de bridge e macvlan.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/network/setup/apply',
+    requireAuth,
+    requirePermission('containersConfig'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem aplicar alterações de rede no host.',
+        });
+        return;
+      }
+      try {
+        const overview = await networkSetupService.apply(req.body ?? {});
+        res.json(overview);
+      } catch (error) {
+        if (error instanceof NetworkSetupValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Erro ao aplicar configuração de bridge e macvlan.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
 
   app.get(
     '/api/lxc/overview',
@@ -1702,6 +2009,7 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     mdnsService.start(PORT);
     void firewallService.syncAll();
+    lxcCatalogService.startScheduler();
     const mdns = mdnsService.getStatus();
     console.log(`Gerenciador de LXC em execução na porta ${PORT} (mDNS: ${mdns.url})`);
     systemLogService.record({
@@ -1719,6 +2027,7 @@ async function startServer() {
   });
 
   const handleShutdown = () => {
+    lxcCatalogService.stopScheduler();
     mdnsService.stop();
     httpServer.close(() => {
       process.exit(0);

@@ -1,4 +1,5 @@
 import {
+  Cable,
   CheckCircle2,
   Download,
   FileText,
@@ -6,6 +7,7 @@ import {
   FolderUp,
   HardDrive,
   Layers,
+  Network,
   PauseCircle,
   Play,
   Plus,
@@ -24,19 +26,28 @@ import { lxcClient } from '../services/lxcClient.ts';
 import type {
   BackingStoreType,
   ContainerFilesystem,
+  IpPoolOverviewResponse,
   LxcCachedImage,
   LxcContainer,
   LxcDistroOption,
   LxcLogLevel,
   LxcNetType,
   LxcOverviewResponse,
+  NetworkDefaultsResponse,
   UserPermissions,
 } from '../types/lxc.ts';
+import { IpPoolsPanel } from './IpPoolsPanel.tsx';
+import { LxcDownloadCatalogCard } from './LxcDownloadCatalogCard.tsx';
+import { NetworkSetupPanel } from './NetworkSetupPanel.tsx';
 
 interface LxcViewProps {
   permissions: UserPermissions;
   allowedContainers: string[] | null;
   distros: LxcDistroOption[];
+  networkDefaults: NetworkDefaultsResponse;
+  requestedSubTab?: LxcSubTab | null;
+  onConsumeRequestedSubTab?: () => void;
+  onIpPoolsChanged?: (overview: IpPoolOverviewResponse) => void;
   refreshToken: number;
   busyContainers: Record<string, string>;
   activeLogsName: string | null;
@@ -56,7 +67,7 @@ interface LxcViewProps {
   onOpenCreateWithImage?: (imageRef: string) => void;
 }
 
-type LxcSubTab = 'containers' | 'images' | 'daemon';
+export type LxcSubTab = 'containers' | 'images' | 'ip-pools' | 'network-drivers' | 'daemon';
 type LxcStatusFilter = 'ALL' | 'RUNNING' | 'STOPPED';
 
 function formatBytes(bytes: number | null | undefined): string {
@@ -72,6 +83,10 @@ export function LxcView({
   permissions,
   allowedContainers,
   distros,
+  networkDefaults,
+  requestedSubTab = null,
+  onConsumeRequestedSubTab,
+  onIpPoolsChanged,
   refreshToken,
   busyContainers,
   activeLogsName,
@@ -102,11 +117,6 @@ export function LxcView({
   const [statusFilter, setStatusFilter] = useState<LxcStatusFilter>('ALL');
   const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
 
-  // Pull LXC Image Form
-  const [pullDistro, setPullDistro] = useState('debian');
-  const [pullRelease, setPullRelease] = useState('trixie');
-  const [pullArch, setPullArch] = useState('amd64');
-  const [isPullingImage, setIsPullingImage] = useState(false);
   const [updatingImageId, setUpdatingImageId] = useState<string | null>(null);
   const [deletingImageId, setDeletingImageId] = useState<string | null>(null);
 
@@ -164,6 +174,14 @@ export function LxcView({
       setSubTab('containers');
     }
   }, [isGlobalAccess, subTab]);
+
+  useEffect(() => {
+    if (!requestedSubTab) return;
+    if (isGlobalAccess || requestedSubTab === 'containers') {
+      setSubTab(requestedSubTab);
+    }
+    onConsumeRequestedSubTab?.();
+  }, [requestedSubTab, isGlobalAccess, onConsumeRequestedSubTab]);
 
   const containers = overview?.containers ?? [];
   const images = overview?.images ?? [];
@@ -231,28 +249,12 @@ export function LxcView({
     }
   };
 
-  const handlePullImage = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!pullDistro.trim() || !pullRelease.trim()) return;
-    setIsPullingImage(true);
+  const handleCatalogImagePulled = async (img: LxcCachedImage) => {
     setErrorMessage(null);
-    setFeedbackMessage(null);
-    try {
-      const img = await lxcClient.pullLxcImage({
-        distro: pullDistro.trim(),
-        release: pullRelease.trim(),
-        arch: pullArch.trim() || 'amd64',
-        variant: 'default',
-      });
-      setFeedbackMessage(
-        `Imagem LXC "${img.distro}:${img.release}" (${img.arch}) armazenada em cache local.`
-      );
-      await loadOverview(true);
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Erro ao baixar imagem LXC.');
-    } finally {
-      setIsPullingImage(false);
-    }
+    setFeedbackMessage(
+      `Imagem LXC "${img.distro}:${img.release}" (${img.arch}) armazenada em cache local.`
+    );
+    await loadOverview(true);
   };
 
   const handleUpdateImage = async (id: string) => {
@@ -440,6 +442,8 @@ export function LxcView({
             [
               { id: 'containers', label: `Contêineres (${containers.length})`, icon: Layers, show: true },
               { id: 'images', label: `Imagens (${images.length})`, icon: Download, show: isGlobalAccess },
+              { id: 'ip-pools', label: 'Faixas de IP', icon: Network, show: isGlobalAccess },
+              { id: 'network-drivers', label: 'Bridge & Macvlan', icon: Cable, show: isGlobalAccess },
               { id: 'daemon', label: 'Armazenamento e Daemon', icon: Settings2, show: isGlobalAccess },
             ] as const
           )
@@ -881,68 +885,13 @@ export function LxcView({
       {subTab === 'images' && isGlobalAccess && (
         <div className="space-y-4">
           {permissions.containersCreate && (
-            <form
-              onSubmit={(e) => void handlePullImage(e)}
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3"
-            >
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-                <input
-                  type="text"
-                  value={pullDistro}
-                  onChange={(e) => setPullDistro(e.target.value)}
-                  placeholder="Distro (ex.: debian, ubuntu, alpine)"
-                  aria-label="Distribuição LXC"
-                  className="flex-1 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                />
-                <input
-                  type="text"
-                  value={pullRelease}
-                  onChange={(e) => setPullRelease(e.target.value)}
-                  placeholder="Versão (ex.: trixie, bookworm, noble, 3.20)"
-                  aria-label="Versão da distribuição LXC"
-                  className="flex-1 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                />
-                <select
-                  value={pullArch}
-                  onChange={(e) => setPullArch(e.target.value)}
-                  aria-label="Arquitetura"
-                  className="sm:w-32 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg"
-                >
-                  <option value="amd64">amd64</option>
-                  <option value="arm64">arm64</option>
-                  <option value="i386">i386</option>
-                  <option value="armhf">armhf</option>
-                </select>
-                <button
-                  type="submit"
-                  disabled={isPullingImage || !pullDistro.trim() || !pullRelease.trim()}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{isPullingImage ? 'Baixando template...' : 'Baixar imagem (Cache)'}</span>
-                </button>
-              </div>
-
-              {distros.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                  <span>Atalhos:</span>
-                  {distros.slice(0, 5).map((d) => (
-                    <button
-                      key={d.id}
-                      type="button"
-                      onClick={() => {
-                        setPullDistro(d.distro);
-                        setPullRelease(d.release);
-                        setPullArch(d.arch);
-                      }}
-                      className="px-2 py-1 font-mono text-[11px] bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded transition-colors"
-                    >
-                      {d.distro}:{d.release}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </form>
+            <LxcDownloadCatalogCard
+              cachedImages={images}
+              fallbackDistros={distros}
+              canManage={permissions.containersCreate}
+              onImagePulled={(img) => void handleCatalogImagePulled(img)}
+              onError={(msg) => setErrorMessage(msg)}
+            />
           )}
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
@@ -1052,7 +1001,28 @@ export function LxcView({
         </div>
       )}
 
-      {/* SUBTAB 3: LXC STORAGE & DAEMON CONFIG */}
+      {/* SUBTAB 3: SERVER IP RANGES / POOLS */}
+      {subTab === 'ip-pools' && isGlobalAccess && (
+        <IpPoolsPanel
+          canManage={canManageDaemon}
+          networkDefaults={networkDefaults}
+          refreshToken={refreshToken}
+          onPoolsChanged={onIpPoolsChanged}
+        />
+      )}
+
+      {/* SUBTAB 4: BRIDGE & MACVLAN NETWORK DRIVERS */}
+      {subTab === 'network-drivers' && isGlobalAccess && (
+        <NetworkSetupPanel
+          canConfigure={canManageDaemon}
+          onConfigApplied={() => {
+            void loadOverview(true);
+            void lxcClient.getIpPools().then((ov) => onIpPoolsChanged?.(ov)).catch(() => {});
+          }}
+        />
+      )}
+
+      {/* SUBTAB 4: LXC STORAGE & DAEMON CONFIG */}
       {subTab === 'daemon' && isGlobalAccess && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <form

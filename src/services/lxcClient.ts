@@ -20,7 +20,10 @@ import type {
   FirewallRule,
   FirewallStateResponse,
   HostMetricsResponse,
+  IpPoolOverviewResponse,
+  IpRangePool,
   LxcCachedImage,
+  LxcCatalogResponse,
   LxcContainer,
   LxcContainerConfig,
   LxcDaemonConfig,
@@ -29,6 +32,8 @@ import type {
   LxcOverviewResponse,
   ManagedUser,
   NetworkDefaultsResponse,
+  NetworkDriverSetupConfig,
+  NetworkSetupOverviewResponse,
   PullLxcImagePayload,
   SystemDiagnosticsResponse,
   SystemLogsResponse,
@@ -36,8 +41,10 @@ import type {
   UpdateDockerContainerPayload,
   UpdateDockerDaemonConfigPayload,
   UpdateFirewallRulePayload,
+  UpdateLxcCatalogSettingsPayload,
   UpdateLxcDaemonConfigPayload,
   UpdateUserPayload,
+  UpsertIpRangePoolPayload,
 } from '../types/lxc.ts';
 
 let memoryAccessToken: string | null = null;
@@ -647,5 +654,92 @@ export const lxcClient = {
   getSystemDiagnostics(): Promise<SystemDiagnosticsResponse> {
     return requestJson<SystemDiagnosticsResponse>('/api/system/diagnostics');
   },
+
+  getLxcCatalog(): Promise<LxcCatalogResponse> {
+    return requestJson<LxcCatalogResponse>('/api/lxc/catalog');
+  },
+
+  refreshLxcCatalog(): Promise<LxcCatalogResponse> {
+    return requestJson<LxcCatalogResponse>('/api/lxc/catalog/refresh', {
+      method: 'POST',
+    });
+  },
+
+  updateLxcCatalogSettings(payload: UpdateLxcCatalogSettingsPayload): Promise<LxcCatalogResponse> {
+    return requestJson<LxcCatalogResponse>('/api/lxc/catalog/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getIpPools(excludeContainer?: string): Promise<IpPoolOverviewResponse> {
+    const qs = excludeContainer
+      ? `?excludeContainer=${encodeURIComponent(excludeContainer)}`
+      : '';
+    return requestJson<IpPoolOverviewResponse>(`/api/lxc/ip-pools${qs}`);
+  },
+
+  createIpPool(
+    payload: UpsertIpRangePoolPayload
+  ): Promise<{ pool: IpRangePool; overview: IpPoolOverviewResponse }> {
+    return requestJson<{ pool: IpRangePool; overview: IpPoolOverviewResponse }>(
+      '/api/lxc/ip-pools',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  updateIpPool(
+    id: string,
+    payload: UpsertIpRangePoolPayload
+  ): Promise<{ pool: IpRangePool; overview: IpPoolOverviewResponse }> {
+    return requestJson<{ pool: IpRangePool; overview: IpPoolOverviewResponse }>(
+      `/api/lxc/ip-pools/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  deleteIpPool(id: string): Promise<{ deleted: boolean; overview: IpPoolOverviewResponse }> {
+    return requestJson<{ deleted: boolean; overview: IpPoolOverviewResponse }>(
+      `/api/lxc/ip-pools/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      }
+    );
+  },
+
+  getNetworkSetup(): Promise<NetworkSetupOverviewResponse> {
+    return requestJson<NetworkSetupOverviewResponse>('/api/network/setup');
+  },
+
+  saveNetworkSetupConfig(
+    config: NetworkDriverSetupConfig
+  ): Promise<NetworkSetupOverviewResponse> {
+    return requestJson<NetworkSetupOverviewResponse>('/api/network/setup/config', {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    });
+  },
+
+  validateNetworkSetup(): Promise<NetworkSetupOverviewResponse> {
+    return requestJson<NetworkSetupOverviewResponse>('/api/network/setup/validate', {
+      method: 'POST',
+    });
+  },
+
+  applyNetworkSetup(
+    config?: NetworkDriverSetupConfig
+  ): Promise<NetworkSetupOverviewResponse> {
+    return requestJson<NetworkSetupOverviewResponse>('/api/network/setup/apply', {
+      method: 'POST',
+      body: JSON.stringify(config ?? {}),
+    });
+  },
 };
+
 

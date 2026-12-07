@@ -1,0 +1,135 @@
+=== RELATÓRIO DE DIAGNÓSTICO · GERENCIADOR DE LXC ===
+Gerado em: 2026-12-07T22:18:06.498Z
+Host: Amethyst (linux 6.12.118+deb13-amd64 · x64)
+Node.js: v20.19.2 · UID/GID: 0/0 (root=true)
+CWD: /opt/gerenciador-lxc
+Driver LXC detectado: lxc-legacy-cli (Host LXC Clássico (Debian 13))
+lxc.lxcpath configurado: /var/lib/lxc
+
+--- Diretório /var/lib/lxc ---
+  - (vazio)
+
+--- /etc/lxc/lxc.conf ---
+(não encontrado)
+
+--- /etc/lxc/default.conf ---
+lxc.net.0.type = veth
+lxc.net.0.link = lxcbr0
+lxc.net.0.flags = up
+
+lxc.apparmor.profile = generated
+lxc.apparmor.allow_nesting = 1
+
+
+--- COMANDOS DE DIAGNÓSTICO ---
+
+[OK] Versão do LXC (114ms · exit=0)
+$ lxc-ls --version
+STDOUT:
+6.0.4
+
+[OK] Lista LXC completa (lxc-ls -f) (106ms · exit=0)
+$ lxc-ls -f -F NAME,STATE,IPV4,AUTOSTART
+
+[OK] Lista LXC simples (lxc-ls -1) (97ms · exit=0)
+$ lxc-ls -1
+
+[OK] Lista LXC com caminho explícito (-P) (84ms · exit=0)
+$ lxc-ls -P /var/lib/lxc -f
+
+[OK] Interfaces de rede (ip -brief addr) (74ms · exit=0)
+$ ip -brief addr
+STDOUT:
+lo               UNKNOWN        127.0.0.1/8 ::1/128 
+enp3s0f0         UP             10.0.5.0/16 fe80::240:a7ff:fe26:94be/64 
+wlp6s0           DOWN           
+lxcbr0           DOWN           10.0.3.1/24 fc42:5009:ba4b:5ab0::1/64
+
+[OK] Rota padrão (ip route) (59ms · exit=0)
+$ ip route show default
+STDOUT:
+default via 10.0.0.1 dev enp3s0f0 onlink
+
+[OK] Logs do serviço systemd (journalctl) (60ms · exit=0)
+$ journalctl -u gerenciador-lxc -n 80 --no-pager
+STDOUT:
+dez 07 18:58:58 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 07 18:59:02 Amethyst node[3887]: Gerenciador de LXC em execução na porta 80 (mDNS: http://gerenciado-lxc.local)
+
+[FALHA] Versão/Data-Root do Docker (18ms · exit=null)
+$ docker info --format {{.ServerVersion}} | {{.DockerRootDir}}
+STDERR:
+spawn docker ENOENT
+
+--- ÚLTIMOS 28 EVENTOS DO PAINEL ---
+[2026-12-07T21:59:02.042Z] [INFO] [system] (server.start) Gerenciador de LXC iniciado na porta 80 (mDNS: http://gerenciado-lxc.local).
+  DETAILS: {"port":80,"node":"v20.19.2","uid":0,"mdnsUrl":"http://gerenciado-lxc.local"}
+[2026-12-07T21:59:02.083Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (95ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 95ms)
+[2026-12-07T22:06:52.495Z] [INFO] [auth] (POST /api/auth/setup) POST /api/auth/setup -> HTTP 201 (266ms)
+  DETAILS: {"method":"POST","path":"/api/auth/setup","statusCode":201,"user":null,"scoped":null}
+[2026-12-07T22:06:52.879Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (117ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 117ms)
+[2026-12-07T22:06:52.917Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (69ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 69ms)
+[2026-12-07T22:06:52.926Z] [DEBUG] [lxc] (GET /api/containers) GET /api/containers -> HTTP 200 (106ms)
+  DETAILS: {"method":"GET","path":"/api/containers","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T22:06:52.944Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (201ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T22:06:58.358Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (29ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 29ms)
+[2026-12-07T22:06:58.368Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (57ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T22:08:04.038Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (27ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 27ms)
+[2026-12-07T22:08:04.084Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 200 (114ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T22:08:07.627Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (33ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 33ms)
+[2026-12-07T22:08:07.676Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 304 (101ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":304,"user":"admin","scoped":false}
+[2026-12-07T22:08:07.681Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (22ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 22ms)
+[2026-12-07T22:08:07.698Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 304 (63ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":304,"user":"admin","scoped":false}
+[2026-12-07T22:09:01.358Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (27ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 27ms)
+[2026-12-07T22:09:01.385Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 200 (89ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T22:09:03.487Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (29ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 29ms)
+[2026-12-07T22:09:03.531Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (93ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T22:09:03.534Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (19ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 19ms)
+[2026-12-07T22:09:03.552Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 304 (58ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":304,"user":"admin","scoped":false}
+[2026-12-07T22:14:16.809Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (40ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 40ms)
+[2026-12-07T22:14:16.819Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (69ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T22:16:16.862Z] [INFO] [lxc] (lxcService.createContainer) Iniciando criação do contêiner LXC "ct-20261207-191422" (debian:trixie/amd64, backing=loop, cacheLocal=false).
+  DETAILS: {"name":"ct-20261207-191422","distro":"debian","release":"trixie","hostArch":"amd64","variant":"default","backingStore":"loop","filesystem":"ext4","cliSize":"20G","lxcBaseDir":"/var/lib/lxc","hasLocalCache":false}
+[2026-12-07T22:16:17.121Z] [ERROR] [lxc] (lxc-create) Falha ao executar lxc-create (código 1)
+  CMD: lxc-create -P /var/lib/lxc -n ct-20261207-191422 -B loop --fssize 20G --fstype ext4 -t download -- -d debian -r trixie -a amd64 --variant default (exit=1, 257ms)
+  STDERR: lxc-create: ct-20261207-191422: ../src/lxc/storage/storage_utils.c: mount_unknown_fs: 299 Failed to determine FSType for "/dev/loop0"
+lxc-create: ct-20261207-191422: ../src/lxc/storage/loop.c: loop_mount: 238 Failed to mount rootfs "/var/lib/lxc/ct-20261207-191422/rootdev" on "/usr/lib/x86_64-linux-gnu/lxc/rootfs" via loop device "/dev/loop0"
+lxc-create: ct-20261207-191422: ../src/lxc/lxccontainer.c: create_run_template: 1379 Failed to mount rootfs
+lxc-create: ct-20261207-191422: ../src/lxc/lxccontainer.c: create_run_template: 1601 Failed to create container from template
+lxc-create: ct-20261207-191422: ../src/lxc/tools/lxc_create.c: lxc_create_main: 318 Failed to create container ct-20261207-191422
+[2026-12-07T22:16:17.129Z] [ERROR] [lxc] (lxcService.createContainer) Erro ao criar contêiner LXC "ct-20261207-191422": lxc-create: ct-20261207-191422: ../src/lxc/storage/storage_utils.c: mount_unknown_fs: 299 Failed to determine FSType for "/dev/loop0"
+lxc-create: ct-20261207-191422: ../src/lxc/storage/loop.c: loop_mount: 238 Failed to mount rootfs "/var/lib/lxc/ct-20261207-191422/rootdev" on "/usr/lib/x86_64-linux-gnu/lxc/rootfs" via loop device "/dev/loop0"
+lxc-create: ct-20261207-191422: ../src/lxc/lxccontainer.c: create_run_template: 1379 Failed to mount rootfs
+lxc-create: ct-20261207-191422: ../src/lxc/lxccontainer.c: create_run_template: 1601 Failed to create container from template
+lxc-create: ct-20261207-191422: ../src/lxc/tools/lxc_create.c: lxc_create_main: 318 Failed to create container ct-20261207-191422
+  STDERR: lxc-create: ct-20261207-191422: ../src/lxc/storage/storage_utils.c: mount_unknown_fs: 299 Failed to determine FSType for "/dev/loop0"
+lxc-create: ct-20261207-191422: ../src/lxc/storage/loop.c: loop_mount: 238 Failed to mount rootfs "/var/lib/lxc/ct-20261207-191422/rootdev" on "/usr/lib/x86_64-linux-gnu/lxc/rootfs" via loop device "/dev/loop0"
+lxc-create: ct-20261207-191422: ../src/lxc/lxccontainer.c: create_run_template: 1379 Failed to mount rootfs
+lxc-create: ct-20261207-191422: ../src/lxc/lxccontainer.c: create_run_template: 1601 Failed to create container from template
+lxc-create: ct-20261207-191422: ../src/lxc/tools/lxc_create.c: lxc_create_main: 318 Failed to create container ct-20261207-191422
+  DETAILS: {"name":"ct-20261207-191422","image":"debian|trixie|default","backingStore":"loop","filesystem":"ext4","isRoot":true,"lxcBaseDir":"/var/lib/lxc"}
+[2026-12-07T22:16:17.143Z] [ERROR] [lxc] (POST /api/containers) POST /api/containers -> HTTP 500: Falha ao criar contêiner LXC "ct-20261207-191422" no host: lxc-create: ct-20261207-191422: ../src/lxc/storage/storage_utils.c: mount_unknown_fs: 299 Failed to determine FSType for "/dev/loop0"
+lxc-create: ct-20261207-191422: ../src/lxc/storage/loop.c: loop_mount: 238 Failed to mount rootfs "/var/lib/lxc/ct-20261207-191422/rootdev" on "/usr/lib/x86_64-linux-gnu/lxc/rootfs" via 
+  DETAILS: {"method":"POST","path":"/api/containers","statusCode":500,"user":"admin","scoped":false}
+[2026-12-07T22:18:06.365Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (28ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 28ms)

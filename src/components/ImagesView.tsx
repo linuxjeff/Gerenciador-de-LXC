@@ -20,6 +20,7 @@ import type {
   LxcDistroOption,
   UserPermissions,
 } from '../types/lxc.ts';
+import { LxcDownloadCatalogCard } from './LxcDownloadCatalogCard.tsx';
 
 interface ImagesViewProps {
   permissions: UserPermissions;
@@ -106,12 +107,6 @@ export function ImagesView({
 
   const [engineFilter, setEngineFilter] = useState<EngineFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
-
-  // LXC pull form
-  const [lxcDistro, setLxcDistro] = useState('debian');
-  const [lxcRelease, setLxcRelease] = useState('trixie');
-  const [lxcArch, setLxcArch] = useState('amd64');
-  const [isPullingLxc, setIsPullingLxc] = useState(false);
 
   // Docker pull form
   const [dockerPullInput, setDockerPullInput] = useState('');
@@ -247,32 +242,14 @@ export function ImagesView({
     };
   }, [lxcImages, dockerImages]);
 
-  const handlePullLxc = async (e: FormEvent) => {
-    e.preventDefault();
-    const d = lxcDistro.trim().toLowerCase();
-    const r = lxcRelease.trim().toLowerCase();
-    if (!d || !r) return;
-    setIsPullingLxc(true);
+  const handleLxcImagePulled = async (img: LxcCachedImage) => {
     setErrorMessage(null);
-    setFeedback(null);
     setBatchResults(null);
-    try {
-      const img = await lxcClient.pullLxcImage({
-        distro: d,
-        release: r,
-        arch: lxcArch,
-        variant: 'default',
-      });
-      setFeedback(
-        `Template LXC "${img.distro}:${img.release}" (${img.arch}) salvo no cache local. Novos contêineres usarão esta cópia sem baixar novamente.`
-      );
-      await loadAllImages(true);
-      onImagesChanged?.();
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Erro ao baixar template LXC.');
-    } finally {
-      setIsPullingLxc(false);
-    }
+    setFeedback(
+      `Template LXC "${img.distro}:${img.release}" (${img.arch}) salvo no cache local. Novos contêineres usarão esta cópia sem baixar novamente.`
+    );
+    await loadAllImages(true);
+    onImagesChanged?.();
   };
 
   const handlePullDocker = async (e: FormEvent) => {
@@ -590,83 +567,14 @@ export function ImagesView({
           } gap-4`}
         >
           {canManageLxc && (
-            <form
-              onSubmit={(e) => void handlePullLxc(e)}
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3"
-            >
-              <div className="flex items-center gap-2">
-                <Box className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
-                <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Baixar template LXC para o cache local
-                </h2>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                <input
-                  type="text"
-                  value={lxcDistro}
-                  onChange={(e) => setLxcDistro(e.target.value)}
-                  placeholder="Distro (ex.: debian)"
-                  aria-label="Distribuição LXC"
-                  className="sm:col-span-4 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                />
-                <input
-                  type="text"
-                  value={lxcRelease}
-                  onChange={(e) => setLxcRelease(e.target.value)}
-                  placeholder="Versão (ex.: trixie)"
-                  aria-label="Versão da distribuição LXC"
-                  className="sm:col-span-4 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                />
-                <select
-                  value={lxcArch}
-                  onChange={(e) => setLxcArch(e.target.value)}
-                  aria-label="Arquitetura LXC"
-                  className="sm:col-span-4 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg"
-                >
-                  <option value="amd64">amd64</option>
-                  <option value="arm64">arm64</option>
-                  <option value="i386">i386</option>
-                  <option value="armhf">armhf</option>
-                </select>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {(distros.length > 0
-                    ? distros.slice(0, 4)
-                    : [
-                        { id: 'debian:trixie', distro: 'debian', release: 'trixie', arch: 'amd64' },
-                        { id: 'debian:bookworm', distro: 'debian', release: 'bookworm', arch: 'amd64' },
-                        { id: 'ubuntu:noble', distro: 'ubuntu', release: 'noble', arch: 'amd64' },
-                        { id: 'alpine:3.20', distro: 'alpine', release: '3.20', arch: 'amd64' },
-                      ]
-                  ).map((d) => (
-                    <button
-                      key={d.id}
-                      type="button"
-                      onClick={() => {
-                        setLxcDistro(d.distro);
-                        setLxcRelease(d.release);
-                        setLxcArch(d.arch);
-                      }}
-                      className="px-2 py-1 font-mono text-[11px] bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded transition-colors"
-                    >
-                      {d.distro}:{d.release}
-                    </button>
-                  ))}
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={isPullingLxc || !lxcDistro.trim() || !lxcRelease.trim()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{isPullingLxc ? 'Baixando LXC...' : 'Baixar LXC'}</span>
-                </button>
-              </div>
-            </form>
+            <LxcDownloadCatalogCard
+              cachedImages={lxcImages}
+              fallbackDistros={distros}
+              canManage={canManageLxc}
+              onImagePulled={(img) => void handleLxcImagePulled(img)}
+              onCatalogSynced={() => onImagesChanged?.()}
+              onError={(msg) => setErrorMessage(msg)}
+            />
           )}
 
           {canManageDocker && dockerDaemonRunning && (

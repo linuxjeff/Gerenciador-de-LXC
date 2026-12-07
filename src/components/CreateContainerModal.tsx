@@ -1,9 +1,10 @@
-import { CheckCircle2, HardDriveDownload, Sparkles, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, HardDriveDownload, Network, Sparkles, X } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import type {
   BackingStoreType,
   ContainerFilesystem,
   CreateContainerPayload,
+  IpPoolOverviewResponse,
   LxcCachedImage,
   LxcDistroOption,
   NetworkDefaultsResponse,
@@ -17,7 +18,10 @@ interface CreateContainerModalProps {
   cachedImages?: LxcCachedImage[];
   initialImage?: string | null;
   networkDefaults: NetworkDefaultsResponse;
+  ipPoolOverview?: IpPoolOverviewResponse | null;
   onManageImages?: () => void;
+  onManageIpPools?: () => void;
+  onManageNetworkDrivers?: () => void;
   onClose: () => void;
   onSubmit: (payload: CreateContainerPayload) => Promise<void>;
 }
@@ -63,7 +67,10 @@ export function CreateContainerModal({
   cachedImages = [],
   initialImage = null,
   networkDefaults,
+  ipPoolOverview = null,
   onManageImages,
+  onManageIpPools,
+  onManageNetworkDrivers,
   onClose,
   onSubmit,
 }: CreateContainerModalProps) {
@@ -79,6 +86,10 @@ export function CreateContainerModal({
   const [backingStore, setBackingStore] = useState<BackingStoreType>('loop');
 
   const [useStaticIp, setUseStaticIp] = useState(true);
+  const [netType, setNetType] = useState<'veth' | 'macvlan'>('veth');
+  const [macvlanMode, setMacvlanMode] = useState<'bridge' | 'vepa' | 'private' | 'passthru'>('bridge');
+  const [selectedPoolId, setSelectedPoolId] = useState('');
+  const [ipSearch, setIpSearch] = useState('');
   const [bridge, setBridge] = useState(networkDefaults.bridge);
   const [ipv4Cidr, setIpv4Cidr] = useState(networkDefaults.suggestedIpCidr);
   const [gateway, setGateway] = useState(networkDefaults.gateway);
@@ -86,6 +97,32 @@ export function CreateContainerModal({
 
   const [autostart, setAutostart] = useState(false);
   const [startAfterCreate, setStartAfterCreate] = useState(true);
+
+  const enabledPools = useMemo(
+    () => (ipPoolOverview?.pools ?? []).filter((pool) => pool.enabled),
+    [ipPoolOverview]
+  );
+  const hasEnabledPools = enabledPools.length > 0;
+
+  const selectedPool = useMemo(
+    () => enabledPools.find((pool) => pool.id === selectedPoolId) ?? enabledPools[0] ?? null,
+    [enabledPools, selectedPoolId]
+  );
+
+  const usedIpMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of ipPoolOverview?.usedIps ?? []) {
+      map.set(item.ip, item.owner);
+    }
+    return map;
+  }, [ipPoolOverview]);
+
+  const filteredPoolIps = useMemo(() => {
+    if (!selectedPool) return [];
+    const q = ipSearch.trim().toLowerCase();
+    if (!q) return selectedPool.availableIps;
+    return selectedPool.availableIps.filter((ip) => ip.includes(q));
+  }, [selectedPool, ipSearch]);
 
   const cachedOptionList = useMemo(() => {
     const seen = new Set<string>();
@@ -117,10 +154,31 @@ export function CreateContainerModal({
     if (isOpen) {
       setActiveTab('system');
       setName(buildTimestampName());
-      setBridge(networkDefaults.bridge);
-      setIpv4Cidr(networkDefaults.suggestedIpCidr);
-      setGateway(networkDefaults.gateway);
-      setDns(networkDefaults.dns);
+      setIpSearch('');
+
+      const defaultPool =
+        enabledPools.find((p) => p.id === ipPoolOverview?.suggestedPoolId) ??
+        enabledPools.find((p) => p.availableIps.length > 0) ??
+        enabledPools[0] ??
+        null;
+
+      if (defaultPool) {
+        setSelectedPoolId(defaultPool.id);
+        setBridge(defaultPool.bridge);
+        setGateway(defaultPool.gateway);
+        setDns(defaultPool.dns);
+        setIpv4Cidr(
+          defaultPool.availableIps[0]
+            ? `${defaultPool.availableIps[0]}/${defaultPool.cidrPrefix}`
+            : ''
+        );
+      } else {
+        setSelectedPoolId('');
+        setBridge(networkDefaults.bridge);
+        setIpv4Cidr(networkDefaults.suggestedIpCidr);
+        setGateway(networkDefaults.gateway);
+        setDns(networkDefaults.dns);
+      }
 
       if (initialImage) {
         const normalized = initialImage.trim().toLowerCase();
@@ -136,11 +194,32 @@ export function CreateContainerModal({
         setSelectedDistroId(distros[0].id);
       }
     }
-  }, [isOpen, networkDefaults, initialImage, cachedOptionList, distros]);
+  }, [isOpen, networkDefaults, initialImage, cachedOptionList, distros, enabledPools, ipPoolOverview?.suggestedPoolId]);
 
   if (!isOpen) return null;
 
   const isSelectedCached = cachedKeySet.has(selectedDistroId.toLowerCase());
+
+  const handlePoolChange = (nextPoolId: string) => {
+    setSelectedPoolId(nextPoolId);
+    setIpSearch('');
+    const pool = enabledPools.find((p) => p.id === nextPoolId);
+    if (pool) {
+      setBridge(pool.bridge);
+      setGateway(pool.gateway);
+      setDns(pool.dns);
+      setIpv4Cidr(
+        pool.availableIps[0] ? `${pool.availableIps[0]}/${pool.cidrPrefix}` : ''
+      );
+    }
+  };
+
+  const manualIpOnly = ipv4Cidr.trim().split('/')[0] ?? '';
+  const manualIpCollisionOwner =
+    useStaticIp && !hasEnabledPools && manualIpOnly ? usedIpMap.get(manualIpOnly) ?? null : null;
+  const poolExhausted =
+    useStaticIp && hasEnabledPools && (!selectedPool || selectedPool.availableIps.length === 0 || !ipv4Cidr);
+  const ipSelectionBlocked = Boolean(manualIpCollisionOwner) || poolExhausted;
 
   const handleFilesystemChange = (nextFs: ContainerFilesystem) => {
     setFilesystem(nextFs);
@@ -168,6 +247,8 @@ export function CreateContainerModal({
       filesystem,
       backingStore,
       bridge,
+      netType,
+      macvlanMode: netType === 'macvlan' ? macvlanMode : undefined,
       ipv4Cidr: useStaticIp ? ipv4Cidr : undefined,
       gateway: useStaticIp ? gateway : undefined,
       dns: useStaticIp ? dns : undefined,
@@ -512,13 +593,67 @@ export function CreateContainerModal({
 
           {activeTab === 'network' && (
             <div className="space-y-4">
+              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Driver de rede do contêiner
+                  </span>
+                  {onManageNetworkDrivers && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onManageNetworkDrivers();
+                      }}
+                      className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline"
+                    >
+                      Configurar Bridge & Macvlan
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setNetType('veth')}
+                    className={`px-3 py-2 text-left rounded-lg border text-xs transition-colors ${
+                      netType === 'veth'
+                        ? 'bg-white dark:bg-slate-900 border-sky-600 text-slate-900 dark:text-slate-100 ring-1 ring-sky-600'
+                        : 'bg-white/50 dark:bg-slate-900/40 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    <div className="font-semibold">Bridge (veth)</div>
+                    <div className="text-[11px] opacity-80">
+                      Conecta em uma bridge Linux (br0, lxcbr0)
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setNetType('macvlan')}
+                    className={`px-3 py-2 text-left rounded-lg border text-xs transition-colors ${
+                      netType === 'macvlan'
+                        ? 'bg-white dark:bg-slate-900 border-sky-600 text-slate-900 dark:text-slate-100 ring-1 ring-sky-600'
+                        : 'bg-white/50 dark:bg-slate-900/40 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    <div className="font-semibold">Macvlan (macvlan)</div>
+                    <div className="text-[11px] opacity-80">
+                      Liga direto na interface física (ex.: enp3s0f0)
+                    </div>
+                  </button>
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label
                     htmlFor="lxc-bridge"
                     className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
                   >
-                    Bridge do host
+                    {netType === 'macvlan'
+                      ? 'Interface pai Macvlan (lxc.net.0.link)'
+                      : 'Bridge do host (lxc.net.0.link)'}
                   </label>
                   <input
                     id="lxc-bridge"
@@ -526,12 +661,59 @@ export function CreateContainerModal({
                     required
                     value={bridge}
                     onChange={(e) => setBridge(e.target.value)}
-                    placeholder="br0"
+                    placeholder={netType === 'macvlan' ? 'enp3s0f0' : 'br0'}
                     className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
                   />
+                  {netType === 'veth' &&
+                    ipPoolOverview &&
+                    ipPoolOverview.detectedBridges.length > 0 &&
+                    !ipPoolOverview.detectedBridges.includes(bridge.trim()) && (
+                      <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                        Bridges detectadas neste servidor:{' '}
+                        <span className="font-mono">{ipPoolOverview.detectedBridges.join(', ')}</span>
+                      </p>
+                    )}
                 </div>
 
-                <div className="flex items-end pb-2">
+                {netType === 'macvlan' ? (
+                  <div>
+                    <label
+                      htmlFor="lxc-macvlan-mode"
+                      className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                    >
+                      Modo Macvlan
+                    </label>
+                    <select
+                      id="lxc-macvlan-mode"
+                      value={macvlanMode}
+                      onChange={(e) =>
+                        setMacvlanMode(e.target.value as 'bridge' | 'vepa' | 'private' | 'passthru')
+                      }
+                      className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                    >
+                      <option value="bridge">bridge (padrão)</option>
+                      <option value="vepa">vepa</option>
+                      <option value="private">private</option>
+                      <option value="passthru">passthru</option>
+                    </select>
+                  </div>
+                ) : (
+                  <div className="flex items-end pb-2">
+                    <label className="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={useStaticIp}
+                        onChange={(e) => setUseStaticIp(e.target.checked)}
+                        className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 text-sky-600 focus:ring-sky-600"
+                      />
+                      <span>Injetar IP estático no rootdev</span>
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              {netType === 'macvlan' && (
+                <div>
                   <label className="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
@@ -542,63 +724,234 @@ export function CreateContainerModal({
                     <span>Injetar IP estático no rootdev</span>
                   </label>
                 </div>
-              </div>
+              )}
 
               {useStaticIp && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label
-                      htmlFor="lxc-ipv4"
-                      className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
-                    >
-                      IPv4 / CIDR
-                    </label>
-                    <input
-                      id="lxc-ipv4"
-                      type="text"
-                      required
-                      value={ipv4Cidr}
-                      onChange={(e) => setIpv4Cidr(e.target.value)}
-                      placeholder="192.168.1.100/24"
-                      className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                    />
-                  </div>
+                <div className="space-y-3">
+                  {hasEnabledPools && selectedPool ? (
+                    <>
+                      <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor="lxc-ip-pool"
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300"
+                          >
+                            <Network className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                            <span>Faixa de IP do servidor</span>
+                          </label>
+                          {onManageIpPools && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onManageIpPools();
+                              }}
+                              className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline"
+                            >
+                              Gerenciar faixas de IP
+                            </button>
+                          )}
+                        </div>
 
-                  <div>
-                    <label
-                      htmlFor="lxc-gw"
-                      className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
-                    >
-                      Gateway
-                    </label>
-                    <input
-                      id="lxc-gw"
-                      type="text"
-                      required
-                      value={gateway}
-                      onChange={(e) => setGateway(e.target.value)}
-                      placeholder="192.168.1.1"
-                      className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                    />
-                  </div>
+                        <select
+                          id="lxc-ip-pool"
+                          value={selectedPool.id}
+                          onChange={(e) => handlePoolChange(e.target.value)}
+                          className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                        >
+                          {enabledPools.map((pool) => (
+                            <option key={pool.id} value={pool.id}>
+                              {pool.name} · {pool.startIp}–{pool.endIp}/{pool.cidrPrefix} ({pool.availableCount}{' '}
+                              livres)
+                            </option>
+                          ))}
+                        </select>
 
-                  <div>
-                    <label
-                      htmlFor="lxc-dns"
-                      className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
-                    >
-                      Servidor DNS
-                    </label>
-                    <input
-                      id="lxc-dns"
-                      type="text"
-                      required
-                      value={dns}
-                      onChange={(e) => setDns(e.target.value)}
-                      placeholder="192.168.1.1"
-                      className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                    />
-                  </div>
+                        {selectedPool.availableIps.length === 0 ? (
+                          <div className="flex items-start gap-2 text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 rounded-md px-2.5 py-2">
+                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                            <span>
+                              Todos os {selectedPool.totalIps} IPs desta faixa estão ocupados ou reservados. Amplie a faixa ou cadastre outra para continuar.
+                            </span>
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                            Somente IPs ainda não utilizados são listados ({selectedPool.availableCount}{' '}
+                            livres · {selectedPool.usedCount} ocupados nesta faixa).
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label
+                            htmlFor="lxc-ipv4-select"
+                            className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                          >
+                            IPv4 / CIDR disponível
+                          </label>
+                          {selectedPool.availableIps.length > 15 && (
+                            <input
+                              type="text"
+                              value={ipSearch}
+                              onChange={(e) => setIpSearch(e.target.value)}
+                              placeholder="Filtrar IP (ex.: .120)"
+                              aria-label="Filtrar IPs disponíveis"
+                              className="w-full mb-1.5 px-2.5 py-1 text-xs font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:ring-1 focus:ring-sky-600"
+                            />
+                          )}
+                          <select
+                            id="lxc-ipv4-select"
+                            required
+                            disabled={selectedPool.availableIps.length === 0}
+                            value={ipv4Cidr}
+                            onChange={(e) => setIpv4Cidr(e.target.value)}
+                            className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-50"
+                          >
+                            {filteredPoolIps.length === 0 ? (
+                              <option value="">Nenhum IP correspondente</option>
+                            ) : (
+                              filteredPoolIps.map((ip) => {
+                                const full = `${ip}/${selectedPool.cidrPrefix}`;
+                                return (
+                                  <option key={full} value={full}>
+                                    {full}
+                                  </option>
+                                );
+                              })
+                            )}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="lxc-gw"
+                            className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                          >
+                            Gateway
+                          </label>
+                          <input
+                            id="lxc-gw"
+                            type="text"
+                            required
+                            value={gateway}
+                            onChange={(e) => setGateway(e.target.value)}
+                            placeholder="10.0.0.1"
+                            className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="lxc-dns"
+                            className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                          >
+                            Servidor DNS
+                          </label>
+                          <input
+                            id="lxc-dns"
+                            type="text"
+                            required
+                            value={dns}
+                            onChange={(e) => setDns(e.target.value)}
+                            placeholder="10.0.0.1"
+                            className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                          />
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-lg bg-sky-50/80 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-900 text-xs text-sky-900 dark:text-sky-200">
+                        <span>
+                          Cadastre a faixa de IPs utilizáveis do servidor para listar automaticamente apenas endereços livres.
+                        </span>
+                        {onManageIpPools && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              onManageIpPools();
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-sky-800 dark:text-sky-200 bg-white dark:bg-slate-900 hover:bg-sky-100 dark:hover:bg-slate-800 border border-sky-300 dark:border-sky-800 rounded-md whitespace-nowrap"
+                          >
+                            <Network className="w-3 h-3" />
+                            <span>Cadastrar faixa de IP</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label
+                            htmlFor="lxc-ipv4"
+                            className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                          >
+                            IPv4 / CIDR
+                          </label>
+                          <input
+                            id="lxc-ipv4"
+                            type="text"
+                            required
+                            value={ipv4Cidr}
+                            onChange={(e) => setIpv4Cidr(e.target.value)}
+                            placeholder="10.0.5.100/16"
+                            className={`w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border rounded-lg focus:outline-none focus:ring-2 ${
+                              manualIpCollisionOwner
+                                ? 'border-rose-400 focus:ring-rose-500'
+                                : 'border-slate-300 dark:border-slate-700 focus:ring-sky-600'
+                            }`}
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="lxc-gw"
+                            className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                          >
+                            Gateway
+                          </label>
+                          <input
+                            id="lxc-gw"
+                            type="text"
+                            required
+                            value={gateway}
+                            onChange={(e) => setGateway(e.target.value)}
+                            placeholder="10.0.0.1"
+                            className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="lxc-dns"
+                            className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                          >
+                            Servidor DNS
+                          </label>
+                          <input
+                            id="lxc-dns"
+                            type="text"
+                            required
+                            value={dns}
+                            onChange={(e) => setDns(e.target.value)}
+                            placeholder="10.0.0.1"
+                            className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                          />
+                        </div>
+                      </div>
+
+                      {manualIpCollisionOwner && (
+                        <div className="flex items-start gap-2 text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 rounded-lg px-3 py-2">
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>
+                            O IP <span className="font-mono font-semibold">{manualIpOnly}</span> já está em uso por{' '}
+                            <strong>{manualIpCollisionOwner}</strong>. Informe um IP ainda não utilizado.
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
 
@@ -623,7 +976,7 @@ export function CreateContainerModal({
               </button>
               <button
                 type="submit"
-                disabled={isSubmitting}
+                disabled={isSubmitting || ipSelectionBlocked}
                 className="px-4 py-2 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap"
               >
                 {isSubmitting ? 'Criando...' : 'Criar contêiner'}
