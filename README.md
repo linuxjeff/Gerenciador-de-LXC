@@ -14,27 +14,32 @@ Painel web leve em **Express + React** para gerenciar contêineres **LXC** e **D
 
 ---
 
-## Como gerar o pacote `.deb` pelo GitHub
+## Como gerar o pacote `.deb` pelo GitHub (com versionamento automático)
 
-O repositório já inclui o workflow `.github/workflows/build-deb.yml`.
+O repositório já inclui o workflow `.github/workflows/build-deb.yml` (usando actions atualizadas para Node.js 24).
 
-### Opção 1 — Gerar manualmente (botão no GitHub)
-1. Envie o código para o seu repositório no GitHub (branch `main` ou `master`).
-2. Abra a aba **Actions** → selecione **Build pacote .deb** → clique em **Run workflow**.
-3. Opcionalmente informe a versão desejada (padrão `1.3.0`).
-4. Ao finalizar, baixe o arquivo `.deb` na seção **Artifacts** da execução.
+### Opção 1 — Automático a cada `push` em `main` / `master`
+Basta enviar o commit para `main` ou `master`. O workflow analisa a última tag `vX.Y.Z` (iniciando de `1.3.0` se ainda não houver tags) e incrementa a versão automaticamente conforme o padrão da mensagem de commit:
+- **Patch (`1.3.1`, `1.3.2`...)** — padrão para qualquer commit (`fix:`, `chore:`, etc.).
+- **Minor (`1.4.0`)** — quando houver commit começando com `feat:`.
+- **Major (`2.0.0`)** — quando houver `BREAKING CHANGE:` ou `feat!:`.
 
-> Também é gerado um novo artifact automaticamente a cada `push` nas branches `main` ou `master`.
+Ao finalizar, o pacote `.deb` e o `SHA256SUMS.txt` são anexados nos **Artifacts** e publicados automaticamente como uma nova **Release** (com a tag `vX.Y.Z` criada automaticamente).
 
-### Opção 2 — Publicar uma Release com `.deb` pronto para download direto
-Crie e envie uma tag no formato `vX.Y.Z`:
+### Opção 2 — Gerar manualmente (botão no GitHub)
+1. Abra a aba **Actions** → selecione **Build pacote .deb** → clique em **Run workflow**.
+2. Escolha o modo de versionamento (`auto`, `patch`, `minor`, `major` ou `custom` informando a versão manualmente) e se deseja publicar a Release.
+3. Baixe o `.deb` na aba **Releases** ou em **Artifacts**.
+
+### Opção 3 — Tag manual (`vX.Y.Z`)
+Se preferir fixar uma versão específica via git:
 
 ```bash
-git tag v1.3.0
-git push origin v1.3.0
+git tag v1.4.0
+git push origin v1.4.0
 ```
 
-O GitHub Actions compila o projeto, gera `gerenciador-lxc_1.3.0_all.deb` e `SHA256SUMS.txt` e publica automaticamente na aba **Releases** do repositório.
+O GitHub Actions usa exatamente a versão da tag e publica `gerenciador-lxc_1.4.0_all.deb` e `SHA256SUMS.txt` na aba **Releases**.
 
 ---
 

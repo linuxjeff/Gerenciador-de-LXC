@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
+import { copyToClipboard } from '../utils/clipboard.ts';
 import type {
   ContainerFirewallPolicy,
   FirewallAction,
@@ -342,12 +343,10 @@ export function FirewallView({ containers, canManage }: FirewallViewProps) {
 
   const handleCopyPreview = async () => {
     if (!fwState) return;
-    try {
-      await navigator.clipboard.writeText(fwState.iptablesPreview.join('\n'));
+    const ok = await copyToClipboard(fwState.iptablesPreview.join('\n'));
+    if (ok) {
       setCopiedPreview(true);
       setTimeout(() => setCopiedPreview(false), 1800);
-    } catch {
-      // Clipboard unavailable
     }
   };
 

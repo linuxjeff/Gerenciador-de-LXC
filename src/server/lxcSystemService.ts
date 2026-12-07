@@ -480,7 +480,7 @@ async function readRealContainerUsage(
 
     if (!gotCgroupMem) {
       try {
-        const { stdout } = await execFileAsync('lxc-info', ['-n', container.name, '-H'], {
+        const { stdout } = await execFileAsync('lxc-info', ['-P', lxcPath, '-n', container.name, '-H'], {
           timeout: 3000,
         });
         const memMatch = stdout.match(/^Memory use:\s+(\d+)/m);
@@ -496,9 +496,15 @@ async function readRealContainerUsage(
   // 2) Disk usage of container directory / loop image
   const ctDir = path.posix.join(lxcPath, container.name);
   try {
-    const rootImg = path.posix.join(ctDir, 'rootdev.img');
-    if (fs.existsSync(rootImg)) {
-      const st = fs.statSync(rootImg);
+    const rootdevFile = path.posix.join(ctDir, 'rootdev');
+    const rootImgLegacy = path.posix.join(ctDir, 'rootdev.img');
+    const loopFile = fs.existsSync(rootdevFile)
+      ? rootdevFile
+      : fs.existsSync(rootImgLegacy)
+        ? rootImgLegacy
+        : null;
+    if (loopFile) {
+      const st = fs.statSync(loopFile);
       // Actual allocated blocks on disk (sparse-aware)
       diskUsedBytes = st.blocks ? st.blocks * 512 : st.size;
     } else if (fs.existsSync(ctDir)) {
@@ -740,9 +746,11 @@ export const lxcSystemService = {
       }
       // Pre-populate /var/cache/lxc/download via official lxc-download into a temp staging dir
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lxc-img-cache-'));
+      const tmpRootfs = path.join(tmpRoot, 'rootfs');
+      fs.mkdirSync(tmpRootfs, { recursive: true });
       const downloadArgs = [
         `--path=${tmpRoot}`,
-        `--rootfs=${path.join(tmpRoot, 'rootfs')}`,
+        `--rootfs=${tmpRootfs}`,
         '--name=__cache_pull__',
         '--dist',
         distro,
@@ -752,7 +760,6 @@ export const lxcSystemService = {
         arch,
         '--variant',
         variant,
-        '--no-validate',
       ];
       const pullStartedAt = Date.now();
       try {
@@ -873,28 +880,53 @@ export const lxcSystemService = {
 
       const prevMtimeMs = fs.existsSync(cachePath) ? fs.statSync(cachePath).mtimeMs : 0;
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lxc-img-update-'));
+      const tmpRootfs = path.join(tmpRoot, 'rootfs');
+      fs.mkdirSync(tmpRootfs, { recursive: true });
+      const updateArgs = [
+        `--path=${tmpRoot}`,
+        `--rootfs=${tmpRootfs}`,
+        '--name=__cache_update__',
+        '--dist',
+        distro,
+        '--release',
+        release,
+        '--arch',
+        arch,
+        '--variant',
+        variant,
+        '--flush-cache',
+      ];
+      const updateStartedAt = Date.now();
       try {
-        await execFileAsync(
-          downloadScript,
-          [
-            `--path=${tmpRoot}`,
-            `--rootfs=${path.join(tmpRoot, 'rootfs')}`,
-            '--name=__cache_update__',
-            '--dist',
-            distro,
-            '--release',
-            release,
-            '--arch',
-            arch,
-            '--variant',
-            variant,
-            '--flush-cache',
-            '--no-validate',
-          ],
-          { timeout: 180000 }
-        );
+        const { stdout, stderr } = await execFileAsync(downloadScript, updateArgs, {
+          timeout: 180000,
+        });
+        systemLogService.recordCommand({
+          category: 'lxc',
+          source: 'lxcSystemService.updateCachedImage',
+          cmd: downloadScript,
+          args: updateArgs,
+          ok: true,
+          exitCode: 0,
+          durationMs: Date.now() - updateStartedAt,
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+          successLevel: 'info',
+        });
       } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Falha ao atualizar imagem LXC.';
+        const e = error as { code?: number; stdout?: string; stderr?: string; message?: string };
+        const msg = e.stderr?.trim() || e.message || 'Falha ao atualizar imagem LXC.';
+        systemLogService.recordCommand({
+          category: 'lxc',
+          source: 'lxcSystemService.updateCachedImage',
+          cmd: downloadScript,
+          args: updateArgs,
+          ok: false,
+          exitCode: typeof e.code === 'number' ? e.code : null,
+          durationMs: Date.now() - updateStartedAt,
+          stdout: e.stdout?.trim(),
+          stderr: msg,
+        });
         throw new LxcValidationError(
           `Falha ao atualizar template "${distro}:${release}": ${msg}`,
           502

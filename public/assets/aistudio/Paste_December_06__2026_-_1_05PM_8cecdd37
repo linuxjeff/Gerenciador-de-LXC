@@ -1,0 +1,421 @@
+=== RELATÓRIO DE DIAGNÓSTICO · GERENCIADOR DE LXC ===
+Gerado em: 2026-12-06T16:05:41.144Z
+Host: Amethyst (linux 6.12.118+deb13-amd64 · x64)
+Node.js: v20.19.2 · UID/GID: 0/0 (root=true)
+CWD: /opt/gerenciador-lxc
+Driver LXC detectado: lxc-legacy-cli (Host LXC Clássico (Debian 13))
+lxc.lxcpath configurado: /var/lib/lxc
+
+--- Diretório /var/lib/lxc ---
+  - samba-server [dir, config OK]
+  - teste-pdf [dir, config OK]
+
+--- /etc/lxc/lxc.conf ---
+(não encontrado)
+
+--- /etc/lxc/default.conf ---
+lxc.net.0.type = veth
+lxc.net.0.link = lxcbr0
+lxc.net.0.flags = up
+
+lxc.apparmor.profile = generated
+lxc.apparmor.allow_nesting = 1
+
+
+--- COMANDOS DE DIAGNÓSTICO ---
+
+[OK] Versão do LXC (105ms · exit=0)
+$ lxc-ls --version
+STDOUT:
+6.0.4
+
+[OK] Lista LXC completa (lxc-ls -f) (93ms · exit=0)
+$ lxc-ls -f -F NAME,STATE,IPV4,AUTOSTART
+STDOUT:
+NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+
+[OK] Lista LXC simples (lxc-ls -1) (82ms · exit=0)
+$ lxc-ls -1
+STDOUT:
+samba-server
+teste-pdf
+
+[OK] Lista LXC com caminho explícito (-P) (70ms · exit=0)
+$ lxc-ls -P /var/lib/lxc -f
+STDOUT:
+NAME         STATE   AUTOSTART GROUPS IPV4 IPV6 UNPRIVILEGED 
+samba-server STOPPED 0         -      -    -    false        
+teste-pdf    STOPPED 0         -      -    -    false
+
+[OK] Interfaces de rede (ip -brief addr) (61ms · exit=0)
+$ ip -brief addr
+STDOUT:
+lo               UNKNOWN        127.0.0.1/8 ::1/128 
+enp3s0f0         UP             fe80::240:a7ff:fe26:94be/64 
+wlp6s0           DOWN           
+br0              UP             10.0.5.0/16 fe80::84f0:39ff:feed:48e3/64 
+lxcbr0           DOWN           10.0.3.1/24 fc42:5009:ba4b:5ab0::1/64
+
+[OK] Rota padrão (ip route) (46ms · exit=0)
+$ ip route show default
+STDOUT:
+default via 10.0.0.1 dev br0 onlink
+
+[OK] Logs do serviço systemd (journalctl) (53ms · exit=0)
+$ journalctl -u gerenciador-lxc -n 80 --no-pager
+STDOUT:
+dez 02 19:21:21 Amethyst node[848]: Gerenciador de LXC em execução na porta 3000
+-- Boot c024673b51ac4ee295f641db3e94be9d --
+dez 02 20:07:16 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 02 20:07:20 Amethyst node[844]: Gerenciador de LXC em execução na porta 3000
+-- Boot d1db375e01a848118287fe795340677a --
+dez 05 12:48:18 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 12:48:21 Amethyst node[846]: Gerenciador de LXC em execução na porta 3000
+dez 05 13:19:30 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 05 13:19:30 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 05 13:19:30 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 13:19:30 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 2.898s CPU time, 69.5M memory peak.
+-- Boot 6121fee438114370bcaa1319af660759 --
+dez 05 13:20:47 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 13:20:50 Amethyst node[845]: Gerenciador de LXC em execução na porta 3000
+dez 05 13:26:19 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 05 13:26:19 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 05 13:26:19 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 13:26:19 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 4.020s CPU time, 78.6M memory peak.
+dez 05 13:26:19 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 13:26:21 Amethyst node[1349]: Gerenciador de LXC em execução na porta 3000
+dez 05 13:26:58 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 05 13:26:58 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 05 13:26:58 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 13:26:58 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 3.722s CPU time, 30.9M memory peak.
+-- Boot 2c40fe03e6ad41a89fff6630e4242e8f --
+dez 05 13:28:17 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 13:28:20 Amethyst node[847]: Gerenciador de LXC em execução na porta 3000
+dez 05 13:29:46 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 05 13:29:46 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 05 13:29:46 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 13:29:46 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 4.149s CPU time, 81.3M memory peak.
+-- Boot ee488111ac98405eb20849cc959cd039 --
+dez 05 13:33:52 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 13:33:54 Amethyst node[1221]: Gerenciador de LXC em execução na porta 3000
+dez 05 13:43:11 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 05 13:43:11 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 05 13:43:11 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 13:43:11 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 3.645s CPU time, 80.1M memory peak.
+dez 05 13:43:11 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 13:43:14 Amethyst node[1880]: Gerenciador de LXC em execução na porta 80 (mDNS: http://gerenciado-lxc.local)
+dez 05 13:44:08 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 05 13:44:08 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 05 13:44:08 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 13:44:08 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 3.332s CPU time, 28.9M memory peak.
+-- Boot 1dc19c5c27e4455eae457e5a0dd3bea3 --
+dez 05 13:45:27 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 13:45:31 Amethyst node[846]: Gerenciador de LXC em execução na porta 80 (mDNS: http://gerenciado-lxc.local)
+dez 05 14:11:45 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 05 14:11:59 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 05 14:11:59 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 14:11:59 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 1min 35.005s CPU time, 205.7M memory peak.
+dez 05 14:11:59 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 14:12:01 Amethyst node[4359]: Gerenciador de LXC em execução na porta 80 (mDNS: http://gerenciado-lxc.local)
+dez 05 16:43:02 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 05 16:43:30 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 05 16:43:30 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 16:43:30 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 2min 21.501s CPU time, 814.5M memory peak.
+dez 05 16:43:30 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 05 16:43:33 Amethyst node[12439]: Gerenciador de LXC em execução na porta 80 (mDNS: http://gerenciado-lxc.local)
+dez 06 11:44:06 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 06 11:44:06 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 06 11:44:06 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 06 11:44:06 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 3min 6.532s CPU time, 1.3G memory peak.
+dez 06 11:44:06 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 06 11:44:09 Amethyst node[33981]: Gerenciador de LXC em execução na porta 80 (mDNS: http://gerenciado-lxc.local)
+dez 06 12:14:16 Amethyst sudo[34666]:     root : TTY=pts/2 ; PWD=/opt/gerenciador-lxc ; USER=root ; COMMAND=/usr/sbin/reboot
+dez 06 12:14:16 Amethyst sudo[34666]: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0)
+dez 06 12:14:16 Amethyst sudo[34666]: pam_unix(sudo:session): session closed for user root
+dez 06 12:14:17 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 06 12:14:22 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 06 12:14:22 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 06 12:14:22 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 22.034s CPU time, 59.6M memory peak.
+-- Boot ec4d2e7f71164c3682cb01ed203c5c81 --
+dez 06 12:15:38 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 06 12:15:42 Amethyst node[803]: Gerenciador de LXC em execução na porta 80 (mDNS: http://gerenciado-lxc.local)
+dez 06 12:56:24 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 06 12:56:24 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 06 12:56:24 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 06 12:56:24 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 21.991s CPU time, 196.6M memory peak.
+dez 06 12:56:24 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 06 12:56:27 Amethyst node[1635]: Gerenciador de LXC em execução na porta 80 (mDNS: http://gerenciado-lxc.local)
+dez 06 12:57:59 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 06 12:58:00 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 06 12:58:00 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 06 12:58:00 Amethyst systemd[1]: ger
+... [truncado: 8521 caracteres no total]
+
+[FALHA] Versão/Data-Root do Docker (15ms · exit=null)
+$ docker info --format {{.ServerVersion}} | {{.DockerRootDir}}
+STDERR:
+spawn docker ENOENT
+
+--- ÚLTIMOS 44 EVENTOS DO PAINEL ---
+[2026-12-06T15:56:27.455Z] [INFO] [system] (server.start) Gerenciador de LXC iniciado na porta 80 (mDNS: http://gerenciado-lxc.local).
+  DETAILS: {"port":80,"node":"v20.19.2","uid":0,"mdnsUrl":"http://gerenciado-lxc.local"}
+[2026-12-06T15:56:27.500Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (79ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 79ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T15:59:21.112Z] [INFO] [system] (server.start) Gerenciador de LXC iniciado na porta 80 (mDNS: http://gerenciado-lxc.local).
+  DETAILS: {"port":80,"node":"v20.19.2","uid":0,"mdnsUrl":"http://gerenciado-lxc.local"}
+[2026-12-06T15:59:21.173Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (103ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 103ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T15:59:45.902Z] [INFO] [auth] (POST /api/auth/login) POST /api/auth/login -> HTTP 200 (298ms)
+  DETAILS: {"method":"POST","path":"/api/auth/login","statusCode":200,"user":null,"scoped":null}
+[2026-12-06T15:59:46.061Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (85ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 85ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T15:59:46.153Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (131ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 131ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T15:59:46.163Z] [DEBUG] [lxc] (GET /api/containers) GET /api/containers -> HTTP 200 (156ms)
+  DETAILS: {"method":"GET","path":"/api/containers","statusCode":200,"user":"jefferson","scoped":false}
+[2026-12-06T15:59:48.700Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (2742ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"jefferson","scoped":false}
+[2026-12-06T15:59:50.208Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (32ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 32ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T15:59:50.570Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (408ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"jefferson","scoped":false}
+[2026-12-06T16:00:11.699Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (36ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 36ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T16:00:11.752Z] [ERROR] [lxc] (POST /api/lxc/images/archlinux%2Fcurrent%2Famd64%2Fdefault/update) POST /api/lxc/images/archlinux%2Fcurrent%2Famd64%2Fdefault/update -> HTTP 502: Falha ao atualizar template "archlinux:current": Command failed: /usr/share/lxc/templates/lxc-download --path=/tmp/lxc-img-update-dA4bFL --rootfs=/tmp/lxc-img-update-dA4bFL/rootfs --name=__cache_update__ --dist archlinux --release current --arch amd64 --variant default --flush-cache --no-validate
+getopt: opção não reconhecida “--no-validate”
+
+  DETAILS: {"method":"POST","path":"/api/lxc/images/archlinux%2Fcurrent%2Famd64%2Fdefault/update","statusCode":502,"user":"jefferson","scoped":false}
+[2026-12-06T16:00:17.477Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (31ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 31ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T16:00:17.785Z] [INFO] [system] (diagnostics) Diagnóstico LXC/Sistema coletado (driver: lxc-legacy-cli, lxc.lxcpath: /var/lib/lxc, entradas em disco: 2).
+  DETAILS: {"lxcDriver":"lxc-legacy-cli","lxcPath":"/var/lib/lxc","isRoot":true,"lxcPathEntriesCount":2}
+[2026-12-06T16:00:39.785Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (30ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 30ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T16:00:39.924Z] [INFO] [system] (diagnostics) Diagnóstico LXC/Sistema coletado (driver: lxc-legacy-cli, lxc.lxcpath: /var/lib/lxc, entradas em disco: 2).
+  DETAILS: {"lxcDriver":"lxc-legacy-cli","lxcPath":"/var/lib/lxc","isRoot":true,"lxcPathEntriesCount":2}
+[2026-12-06T16:01:41.062Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (76ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 76ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T16:01:41.098Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (48ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 48ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T16:01:41.171Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 200 (145ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":200,"user":"jefferson","scoped":false}
+[2026-12-06T16:01:41.439Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (473ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"jefferson","scoped":false}
+[2026-12-06T16:01:44.444Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (32ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 32ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T16:01:44.473Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 200 (95ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":200,"user":"jefferson","scoped":false}
+[2026-12-06T16:01:49.873Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (38ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 38ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T16:01:50.233Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (417ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"jefferson","scoped":false}
+[2026-12-06T16:02:57.311Z] [INFO] [lxc] (lxcService.createContainer) Iniciando criação do contêiner LXC "ssh-teste" (archlinux:current/amd64, backing=loop, cacheLocal=true).
+  DETAILS: {"name":"ssh-teste","distro":"archlinux","release":"current","hostArch":"amd64","variant":"default","backingStore":"loop","filesystem":"ext4","cliSize":"10G","lxcBaseDir":"/var/lib/lxc","hasLocalCache":true}
+[2026-12-06T16:02:57.692Z] [ERROR] [lxc] (lxc-create) Falha ao executar lxc-create (código 1)
+  CMD: lxc-create -P /var/lib/lxc -n ssh-teste -B loop --fssize 10G --fstype ext4 -t download -- -d archlinux -r current -a amd64 --variant default --force-cache --no-validate (exit=1, 378ms)
+  STDOUT: LXC container image downloader
+
+Special arguments:
+[ -h | --help ]: Print this help message and exit
+[ -l | --list ]: List all available images and exit
+
+Required arguments:
+[ -d | --dist <distribution> ]: The name of the distribution
+[ -r | --release <release> ]: Release name/version
+[ -a | --arch <architecture> ]: Architecture of the container
+
+Optional arguments:
+[ --variant <variant> ]: Variant of the image (default: "default")
+[ --server <server> ]: Image server (default: "images.linuxcontainers.org")
+[ --flush-cache ]: Flush the local copy (if present)
+[ --force-cache ]: Force the use of the local copy even if expired
+[ --verbose ]: Print more information about what is happening
+
+LXC internal arguments (do not pass manually!):
+[ --name <name> ]: The container name
+[ --path <path> ]: The path to the container
+[ --rootfs <rootfs> ]: The path to the container's rootfs
+[ --mapped-uid <map> ]: A uid map (user namespaces)
+[ --mapped-gid <map> ]: A gid map (user namespaces)
+  STDERR: getopt: opção não reconhecida “--no-validate”
+lxc-create: ssh-teste: ../src/lxc/lxccontainer.c: create_run_template: 1601 Failed to create container from template
+lxc-create: ssh-teste: ../src/lxc/tools/lxc_create.c: lxc_create_main: 318 Failed to create container ssh-teste
+[2026-12-06T16:02:57.694Z] [ERROR] [lxc] (lxcService.createContainer) Erro ao criar contêiner LXC "ssh-teste": getopt: opção não reconhecida “--no-validate”
+lxc-create: ssh-teste: ../src/lxc/lxccontainer.c: create_run_template: 1601 Failed to create container from template
+lxc-create: ssh-teste: ../src/lxc/tools/lxc_create.c: lxc_create_main: 318 Failed to create container ssh-teste
+  STDOUT: LXC container image downloader
+
+Special arguments:
+[ -h | --help ]: Print this help message and exit
+[ -l | --list ]: List all available images and exit
+
+Required arguments:
+[ -d | --dist <distribution> ]: The name of the distribution
+[ -r | --release <release> ]: Release name/version
+[ -a | --arch <architecture> ]: Architecture of the container
+
+Optional arguments:
+[ --variant <variant> ]: Variant of the image (default: "default")
+[ --server <server> ]: Image server (default: "images.linuxcontainers.org")
+[ --flush-cache ]: Flush the local copy (if present)
+[ --force-cache ]: Force the use of the local copy even if expired
+[ --verbose ]: Print more information about what is happening
+
+LXC internal arguments (do not pass manually!):
+[ --name <name> ]: The container name
+[ --path <path> ]: The path to the container
+[ --rootfs <rootfs> ]: The path to the container's rootfs
+[ --mapped-uid <map> ]: A uid map (user namespaces)
+[ --mapped-gid <map> ]: A gid map (user namespaces)
+  STDERR: getopt: opção não reconhecida “--no-validate”
+lxc-create: ssh-teste: ../src/lxc/lxccontainer.c: create_run_template: 1601 Failed to create container from template
+lxc-create: ssh-teste: ../src/lxc/tools/lxc_create.c: lxc_create_main: 318 Failed to create container ssh-teste
+  DETAILS: {"name":"ssh-teste","image":"archlinux|current|default","backingStore":"loop","filesystem":"ext4","isRoot":true,"lxcBaseDir":"/var/lib/lxc"}
+[2026-12-06T16:02:57.700Z] [ERROR] [lxc] (POST /api/containers) POST /api/containers -> HTTP 500: Falha ao criar contêiner LXC "ssh-teste" no host: getopt: opção não reconhecida “--no-validate”
+lxc-create: ssh-teste: ../src/lxc/lxccontainer.c: create_run_template: 1601 Failed to create container from template
+lxc-create: ssh-teste: ../src/lxc/tools/lxc_create.c: lxc_create_main: 318 Failed to create container ssh-teste
+  DETAILS: {"method":"POST","path":"/api/containers","statusCode":500,"user":"jefferson","scoped":false}
+[2026-12-06T16:03:23.408Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (32ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 32ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T16:03:23.552Z] [INFO] [system] (diagnostics) Diagnóstico LXC/Sistema coletado (driver: lxc-legacy-cli, lxc.lxcpath: /var/lib/lxc, entradas em disco: 2).
+  DETAILS: {"lxcDriver":"lxc-legacy-cli","lxcPath":"/var/lib/lxc","isRoot":true,"lxcPathEntriesCount":2}
+[2026-12-06T16:03:49.003Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (65ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 65ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T16:03:49.046Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (54ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 54ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T16:03:49.091Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 200 (127ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":200,"user":"jefferson","scoped":false}
+[2026-12-06T16:03:49.391Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (471ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"jefferson","scoped":false}
+[2026-12-06T16:03:52.417Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (40ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 40ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T16:03:52.777Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (418ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"jefferson","scoped":false}
+[2026-12-06T16:05:06.683Z] [INFO] [lxc] (lxcService.createContainer) Iniciando criação do contêiner LXC "ssh-server" (archlinux:current/amd64, backing=loop, cacheLocal=true).
+  DETAILS: {"name":"ssh-server","distro":"archlinux","release":"current","hostArch":"amd64","variant":"default","backingStore":"loop","filesystem":"ext4","cliSize":"10G","lxcBaseDir":"/var/lib/lxc","hasLocalCache":true}
+[2026-12-06T16:05:06.985Z] [ERROR] [lxc] (lxc-create) Falha ao executar lxc-create (código 1)
+  CMD: lxc-create -P /var/lib/lxc -n ssh-server -B loop --fssize 10G --fstype ext4 -t download -- -d archlinux -r current -a amd64 --variant default --force-cache --no-validate (exit=1, 301ms)
+  STDOUT: LXC container image downloader
+
+Special arguments:
+[ -h | --help ]: Print this help message and exit
+[ -l | --list ]: List all available images and exit
+
+Required arguments:
+[ -d | --dist <distribution> ]: The name of the distribution
+[ -r | --release <release> ]: Release name/version
+[ -a | --arch <architecture> ]: Architecture of the container
+
+Optional arguments:
+[ --variant <variant> ]: Variant of the image (default: "default")
+[ --server <server> ]: Image server (default: "images.linuxcontainers.org")
+[ --flush-cache ]: Flush the local copy (if present)
+[ --force-cache ]: Force the use of the local copy even if expired
+[ --verbose ]: Print more information about what is happening
+
+LXC internal arguments (do not pass manually!):
+[ --name <name> ]: The container name
+[ --path <path> ]: The path to the container
+[ --rootfs <rootfs> ]: The path to the container's rootfs
+[ --mapped-uid <map> ]: A uid map (user namespaces)
+[ --mapped-gid <map> ]: A gid map (user namespaces)
+  STDERR: getopt: opção não reconhecida “--no-validate”
+lxc-create: ssh-server: ../src/lxc/lxccontainer.c: create_run_template: 1601 Failed to create container from template
+lxc-create: ssh-server: ../src/lxc/tools/lxc_create.c: lxc_create_main: 318 Failed to create container ssh-server
+[2026-12-06T16:05:06.987Z] [ERROR] [lxc] (lxcService.createContainer) Erro ao criar contêiner LXC "ssh-server": getopt: opção não reconhecida “--no-validate”
+lxc-create: ssh-server: ../src/lxc/lxccontainer.c: create_run_template: 1601 Failed to create container from template
+lxc-create: ssh-server: ../src/lxc/tools/lxc_create.c: lxc_create_main: 318 Failed to create container ssh-server
+  STDOUT: LXC container image downloader
+
+Special arguments:
+[ -h | --help ]: Print this help message and exit
+[ -l | --list ]: List all available images and exit
+
+Required arguments:
+[ -d | --dist <distribution> ]: The name of the distribution
+[ -r | --release <release> ]: Release name/version
+[ -a | --arch <architecture> ]: Architecture of the container
+
+Optional arguments:
+[ --variant <variant> ]: Variant of the image (default: "default")
+[ --server <server> ]: Image server (default: "images.linuxcontainers.org")
+[ --flush-cache ]: Flush the local copy (if present)
+[ --force-cache ]: Force the use of the local copy even if expired
+[ --verbose ]: Print more information about what is happening
+
+LXC internal arguments (do not pass manually!):
+[ --name <name> ]: The container name
+[ --path <path> ]: The path to the container
+[ --rootfs <rootfs> ]: The path to the container's rootfs
+[ --mapped-uid <map> ]: A uid map (user namespaces)
+[ --mapped-gid <map> ]: A gid map (user namespaces)
+  STDERR: getopt: opção não reconhecida “--no-validate”
+lxc-create: ssh-server: ../src/lxc/lxccontainer.c: create_run_template: 1601 Failed to create container from template
+lxc-create: ssh-server: ../src/lxc/tools/lxc_create.c: lxc_create_main: 318 Failed to create container ssh-server
+  DETAILS: {"name":"ssh-server","image":"archlinux|current|default","backingStore":"loop","filesystem":"ext4","isRoot":true,"lxcBaseDir":"/var/lib/lxc"}
+[2026-12-06T16:05:06.992Z] [ERROR] [lxc] (POST /api/containers) POST /api/containers -> HTTP 500: Falha ao criar contêiner LXC "ssh-server" no host: getopt: opção não reconhecida “--no-validate”
+lxc-create: ssh-server: ../src/lxc/lxccontainer.c: create_run_template: 1601 Failed to create container from template
+lxc-create: ssh-server: ../src/lxc/tools/lxc_create.c: lxc_create_main: 318 Failed to create container ssh-server
+  DETAILS: {"method":"POST","path":"/api/containers","statusCode":500,"user":"jefferson","scoped":false}
+[2026-12-06T16:05:30.642Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (27ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 27ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0
+[2026-12-06T16:05:30.769Z] [INFO] [system] (diagnostics) Diagnóstico LXC/Sistema coletado (driver: lxc-legacy-cli, lxc.lxcpath: /var/lib/lxc, entradas em disco: 2).
+  DETAILS: {"lxcDriver":"lxc-legacy-cli","lxcPath":"/var/lib/lxc","isRoot":true,"lxcPathEntriesCount":2}
+[2026-12-06T16:05:41.012Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (31ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 31ms)
+  STDOUT: NAME         STATE   IPV4 AUTOSTART 
+samba-server STOPPED -    0         
+teste-pdf    STOPPED -    0

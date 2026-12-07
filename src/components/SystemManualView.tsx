@@ -1,5 +1,6 @@
 import { BookOpen, Check, Copy, Search } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { copyToClipboard } from '../utils/clipboard.ts';
 import { PERMISSION_GROUPS } from '../utils/permissions.ts';
 
 interface ManualCommand {
@@ -340,12 +341,10 @@ function CopyCommandBlock({ label, command }: ManualCommand) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(command);
+    const ok = await copyToClipboard(command);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Clipboard API unavailable
     }
   };
 

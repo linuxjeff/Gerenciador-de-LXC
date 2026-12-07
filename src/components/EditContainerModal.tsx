@@ -16,6 +16,7 @@ import type {
   LxcNetType,
   UpdateContainerConfigPayload,
 } from '../types/lxc.ts';
+import { copyToClipboard } from '../utils/clipboard.ts';
 
 interface EditContainerModalProps {
   isOpen: boolean;
@@ -323,12 +324,10 @@ export function EditContainerModal({
   const isNetworkDisabled = netType === 'none' || netType === 'empty';
 
   const handleCopyPreview = async () => {
-    try {
-      await navigator.clipboard.writeText(liveConfigPreview);
+    const ok = await copyToClipboard(liveConfigPreview);
+    if (ok) {
       setCopiedPreview(true);
       setTimeout(() => setCopiedPreview(false), 1800);
-    } catch {
-      // Clipboard unavailable
     }
   };
 

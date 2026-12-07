@@ -17,6 +17,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
 import type { HostMetricsResponse } from '../types/lxc.ts';
+import { copyToClipboard } from '../utils/clipboard.ts';
 
 interface ServerMonitorViewProps {
   metrics: HostMetricsResponse | null;
@@ -430,24 +431,20 @@ export function ServerMonitorView({
   const sshCommand = `ssh root@${metrics?.primaryIp || '<ip-do-servidor>'}`;
 
   const handleCopySsh = async () => {
-    try {
-      await navigator.clipboard.writeText(sshCommand);
+    const ok = await copyToClipboard(sshCommand);
+    if (ok) {
       setCopiedSsh(true);
       setTimeout(() => setCopiedSsh(false), 1800);
-    } catch {
-      // Clipboard unavailable
     }
   };
 
   const mdnsUrl = metrics?.mdns?.url || 'http://gerenciado-lxc.local';
 
   const handleCopyMdns = async () => {
-    try {
-      await navigator.clipboard.writeText(mdnsUrl);
+    const ok = await copyToClipboard(mdnsUrl);
+    if (ok) {
       setCopiedMdns(true);
       setTimeout(() => setCopiedMdns(false), 1800);
-    } catch {
-      // Clipboard unavailable
     }
   };
 

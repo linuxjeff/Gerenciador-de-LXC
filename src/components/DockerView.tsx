@@ -31,6 +31,7 @@ import type {
   UpdateDockerContainerPayload,
   UserPermissions,
 } from '../types/lxc.ts';
+import { copyToClipboard } from '../utils/clipboard.ts';
 import { ContainerLogsDrawer } from './ContainerLogsDrawer.tsx';
 import { ContainerTerminalDrawer } from './ContainerTerminalDrawer.tsx';
 import { DockerContainerModal } from './DockerContainerModal.tsx';
@@ -407,10 +408,12 @@ export function DockerView({
   const installCommand =
     'sudo apt update && sudo apt install -y docker.io docker-compose-v2 && sudo systemctl enable --now docker';
 
-  const copyInstallCommand = () => {
-    void navigator.clipboard?.writeText(installCommand);
-    setCopiedCmd(true);
-    setTimeout(() => setCopiedCmd(false), 2000);
+  const copyInstallCommand = async () => {
+    const ok = await copyToClipboard(installCommand);
+    if (ok) {
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 2000);
+    }
   };
 
   return (

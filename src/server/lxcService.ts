@@ -1688,8 +1688,9 @@ export const lxcService = {
     const driver = detectDriver();
 
     if (driver === 'lxc-legacy-cli') {
+      const lxcBaseDir = getConfiguredLxcBaseDir();
       try {
-        await execFileAsync('lxc-start', ['-n', name, '-d'], { timeout: 15000 });
+        await runLxcCommand('lxc-start', 'lxc-start', ['-P', lxcBaseDir, '-n', name, '-d'], 15000, 'info');
         logService.recordLifecycleEvent(
           name,
           'stdout',
@@ -1698,7 +1699,15 @@ export const lxcService = {
         const list = await this.listContainers();
         const found = list.containers.find((c) => c.name === name);
         if (found) return found;
-      } catch {
+      } catch (err) {
+        if (isRunningAsRoot()) {
+          const e = err as { stderr?: string; message?: string };
+          const detail = e.stderr?.trim() || e.message || String(err);
+          throw new LxcValidationError(
+            `Falha ao iniciar o contêiner "${name}": ${detail.slice(0, 320)}`,
+            500
+          );
+        }
         // Fallback when running without root/host LXC access
       }
     }
@@ -1739,8 +1748,9 @@ export const lxcService = {
     const driver = detectDriver();
 
     if (driver === 'lxc-legacy-cli') {
+      const lxcBaseDir = getConfiguredLxcBaseDir();
       try {
-        await execFileAsync('lxc-stop', ['-n', name], { timeout: 15000 });
+        await runLxcCommand('lxc-stop', 'lxc-stop', ['-P', lxcBaseDir, '-n', name], 15000, 'info');
         logService.recordLifecycleEvent(
           name,
           'system',
@@ -1749,7 +1759,15 @@ export const lxcService = {
         const list = await this.listContainers();
         const found = list.containers.find((c) => c.name === name);
         if (found) return found;
-      } catch {
+      } catch (err) {
+        if (isRunningAsRoot()) {
+          const e = err as { stderr?: string; message?: string };
+          const detail = e.stderr?.trim() || e.message || String(err);
+          throw new LxcValidationError(
+            `Falha ao parar o contêiner "${name}": ${detail.slice(0, 320)}`,
+            500
+          );
+        }
         // Fallback when running without root/host LXC access
       }
     }
@@ -1789,9 +1807,10 @@ export const lxcService = {
     const driver = detectDriver();
 
     if (driver === 'lxc-legacy-cli') {
+      const lxcBaseDir = getConfiguredLxcBaseDir();
       try {
-        await execFileAsync('lxc-stop', ['-n', name], { timeout: 15000 });
-        await execFileAsync('lxc-start', ['-n', name, '-d'], { timeout: 15000 });
+        await runLxcCommand('lxc-stop', 'lxc-stop', ['-P', lxcBaseDir, '-n', name], 15000, 'info');
+        await runLxcCommand('lxc-start', 'lxc-start', ['-P', lxcBaseDir, '-n', name, '-d'], 15000, 'info');
         logService.recordLifecycleEvent(
           name,
           'stdout',
@@ -1800,7 +1819,15 @@ export const lxcService = {
         const list = await this.listContainers();
         const found = list.containers.find((c) => c.name === name);
         if (found) return found;
-      } catch {
+      } catch (err) {
+        if (isRunningAsRoot()) {
+          const e = err as { stderr?: string; message?: string };
+          const detail = e.stderr?.trim() || e.message || String(err);
+          throw new LxcValidationError(
+            `Falha ao reiniciar o contêiner "${name}": ${detail.slice(0, 320)}`,
+            500
+          );
+        }
         // Fallback when running without root/host LXC access
       }
     }
@@ -1870,15 +1897,16 @@ export const lxcService = {
             args.push('--fstype', filesystem);
           }
         }
-        const cachedRootfsPath = path.join(
+        const cachedDir = path.join(
           '/var/cache/lxc/download',
           distro,
           release,
           hostArch,
-          variant,
-          'rootfs.tar.xz'
+          variant
         );
-        const hasLocalCache = fs.existsSync(cachedRootfsPath);
+        const hasLocalCache =
+          fs.existsSync(path.join(cachedDir, 'rootfs.tar.xz')) &&
+          fs.existsSync(path.join(cachedDir, 'meta.tar.xz'));
 
         args.push(
           '-t',
@@ -1894,7 +1922,7 @@ export const lxcService = {
           variant
         );
         if (hasLocalCache) {
-          args.push('--force-cache', '--no-validate');
+          args.push('--force-cache');
         }
 
         systemLogService.record({
@@ -2615,10 +2643,19 @@ export const lxcService = {
     const driver = detectDriver();
 
     if (driver === 'lxc-legacy-cli') {
+      const lxcBaseDir = getConfiguredLxcBaseDir();
       try {
-        await execFileAsync('lxc-destroy', ['-n', name, '-f'], { timeout: 15000 });
+        await runLxcCommand('lxc-destroy', 'lxc-destroy', ['-P', lxcBaseDir, '-n', name, '-f'], 15000, 'info');
         return;
-      } catch {
+      } catch (err) {
+        if (isRunningAsRoot()) {
+          const e = err as { stderr?: string; message?: string };
+          const detail = e.stderr?.trim() || e.message || String(err);
+          throw new LxcValidationError(
+            `Falha ao remover o contêiner "${name}": ${detail.slice(0, 320)}`,
+            500
+          );
+        }
         // Fallback when running without root/host LXC access
       }
     }

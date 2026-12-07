@@ -9,14 +9,34 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      bump:
+        description: 'Modo de versionamento'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+          - custom
       version:
-        description: 'Versão do pacote .deb (ex: 1.3.0)'
+        description: 'Versão manual (usada apenas se bump=custom, ex: 1.4.0)'
         required: false
-        default: '1.3.0'
+        default: ''
         type: string
+      create_release:
+        description: 'Criar tag vX.Y.Z e publicar GitHub Release automaticamente'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-deb-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-deb:
@@ -24,13 +44,17 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Baixar código do repositório
-        uses: actions/checkout@v4
+      - name: Baixar código do repositório (com histórico e tags)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Configurar Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: '22'
+          package-manager-cache: false
 
       - name: Instalar dependências
         run: npm install --legacy-peer-deps --no-audit --no-fund
@@ -38,28 +62,127 @@ jobs:
       - name: Validar TypeScript
         run: npm run lint
 
-      - name: Definir versão do pacote
+      - name: Calcular versão automática do pacote
         id: pkg_version
         env:
-          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
+          BASE_FALLBACK_VERSION: '1.3.0'
         run: |
+          set -euo pipefail
+
+          SHOULD_RELEASE="false"
+          TAG_NAME=""
+          RAW_VER=""
+
           if [ "$REF_TYPE" = "tag" ]; then
             RAW_VER="${REF_NAME#v}"
-          elif [ -n "$INPUT_VERSION" ]; then
-            RAW_VER="${INPUT_VERSION#v}"
+            TAG_NAME="$REF_NAME"
+            SHOULD_RELEASE="true"
+            echo "Modo tag detectado: $TAG_NAME"
           else
-            RAW_VER="1.3.0"
+            # Em push de branch, se HEAD já tiver uma tag SemVer apontando para este commit,
+            # reutiliza a versão e evita duplicar release (o gatilho da tag já publica).
+            HEAD_TAG="$(git tag --points-at HEAD 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+
+            if [ "$EVENT_NAME" = "push" ] && [ -n "$HEAD_TAG" ]; then
+              RAW_VER="${HEAD_TAG#v}"
+              TAG_NAME="$HEAD_TAG"
+              SHOULD_RELEASE="false"
+              echo "Commit já possui tag $HEAD_TAG — reutilizando versão $RAW_VER."
+            elif [ "$EVENT_NAME" = "workflow_dispatch" ] && { [ "$INPUT_BUMP" = "custom" ] || [ -n "$INPUT_VERSION" ]; }; then
+              if [ -z "$INPUT_VERSION" ]; then
+                echo "Informe o campo 'version' ao selecionar bump=custom." >&2
+                exit 1
+              fi
+              RAW_VER="${INPUT_VERSION#v}"
+              TAG_NAME="v${RAW_VER}"
+              if [ "$INPUT_CREATE_RELEASE" = "true" ]; then
+                SHOULD_RELEASE="true"
+              fi
+              echo "Modo manual customizado: $RAW_VER"
+            else
+              LAST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+              if [ -n "$LAST_TAG" ]; then
+                BASE_VER="${LAST_TAG#v}"
+                COMMIT_RANGE="${LAST_TAG}..HEAD"
+              else
+                BASE_VER="$BASE_FALLBACK_VERSION"
+                COMMIT_RANGE=""
+              fi
+
+              # Extrai MAJOR.MINOR.PATCH numéricos
+              BASE_CORE="${BASE_VER%%[-+~]*}"
+              IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_CORE"
+              MAJOR="${MAJOR:-1}"
+              MINOR="${MINOR:-0}"
+              PATCH="${PATCH:-0}"
+
+              BUMP_KIND="patch"
+              if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_BUMP" ] && [ "$INPUT_BUMP" != "auto" ]; then
+                BUMP_KIND="$INPUT_BUMP"
+              else
+                if [ -n "$COMMIT_RANGE" ]; then
+                  COMMIT_LOGS="$(git log "$COMMIT_RANGE" --format='%s%n%b' || true)"
+                else
+                  COMMIT_LOGS="$(git log -n 1 --format='%s%n%b' || true)"
+                fi
+
+                if printf '%s\n' "$COMMIT_LOGS" | grep -Eq '(^BREAKING CHANGE:|^[a-zA-Z0-9_-]+(\([^)]+\))?!:)'; then
+                  BUMP_KIND="major"
+                elif printf '%s\n' "$COMMIT_LOGS" | grep -Eq '^feat(\([^)]+\))?:'; then
+                  BUMP_KIND="minor"
+                else
+                  BUMP_KIND="patch"
+                fi
+              fi
+
+              case "$BUMP_KIND" in
+                major)
+                  MAJOR=$((MAJOR + 1))
+                  MINOR=0
+                  PATCH=0
+                  ;;
+                minor)
+                  MINOR=$((MINOR + 1))
+                  PATCH=0
+                  ;;
+                patch)
+                  PATCH=$((PATCH + 1))
+                  ;;
+                *)
+                  echo "Tipo de bump desconhecido: $BUMP_KIND" >&2
+                  exit 1
+                  ;;
+              esac
+
+              RAW_VER="${MAJOR}.${MINOR}.${PATCH}"
+              while git rev-parse -q --verify "refs/tags/v${RAW_VER}" >/dev/null 2>&1; do
+                PATCH=$((PATCH + 1))
+                RAW_VER="${MAJOR}.${MINOR}.${PATCH}"
+              done
+
+              TAG_NAME="v${RAW_VER}"
+              if [ "$EVENT_NAME" = "push" ] || [ "$INPUT_CREATE_RELEASE" = "true" ]; then
+                SHOULD_RELEASE="true"
+              fi
+              echo "Versionamento automático: base=${BASE_VER} (${LAST_TAG:-sem tags}) · bump=${BUMP_KIND} -> ${RAW_VER}"
+            fi
           fi
 
-          if ! echo "$RAW_VER" | grep -Eq '^[0-9][0-9A-Za-z.+~-]*$'; then
-            echo "Versao invalida para pacote Debian: $RAW_VER" >&2
+          if ! printf '%s\n' "$RAW_VER" | grep -Eq '^[0-9][0-9A-Za-z.+~-]*$'; then
+            echo "Versão inválida para pacote Debian: $RAW_VER" >&2
             exit 1
           fi
 
           echo "version=$RAW_VER" >> "$GITHUB_OUTPUT"
-          echo "Versão selecionada: $RAW_VER"
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
+          echo "Versão final selecionada: $RAW_VER (tag=$TAG_NAME · publicar_release=$SHOULD_RELEASE)"
 
       - name: Gerar pacote .deb
         env:
@@ -70,6 +193,7 @@ jobs:
         env:
           PKG_VERSION: ${{ steps.pkg_version.outputs.version }}
         run: |
+          set -euo pipefail
           DEB_FILE="gerenciador-lxc_${PKG_VERSION}_all.deb"
           ls -lh "release/${DEB_FILE}"
           dpkg-deb -I "release/${DEB_FILE}"
@@ -77,7 +201,14 @@ jobs:
           (cd release && sha256sum "${DEB_FILE}" > SHA256SUMS.txt)
           cat release/SHA256SUMS.txt
 
-          NODE_ENV=production LXC_PANEL_PORT=18080 LXC_AUTH_FILE=/tmp/ci-auth.json LXC_FIREWALL_FILE=/tmp/ci-firewall.json LXC_DOCKER_STATE_FILE=/tmp/ci-docker.json LXC_DAEMON_CONFIG_FILE=/tmp/ci-lxc-daemon.json \
+          NODE_ENV=production \
+          LXC_PANEL_PORT=18080 \
+          LXC_AUTH_FILE=/tmp/ci-auth.json \
+          LXC_FIREWALL_FILE=/tmp/ci-firewall.json \
+          LXC_DOCKER_STATE_FILE=/tmp/ci-docker.json \
+          LXC_DAEMON_CONFIG_FILE=/tmp/ci-lxc-daemon.json \
+          LXC_SYSTEM_LOG_FILE=/tmp/ci-panel.jsonl \
+          LXC_MDNS_ENABLED=false \
             node build/deb-staging/opt/gerenciador-lxc/server.mjs &
           SERVER_PID=$!
           trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
@@ -94,7 +225,7 @@ jobs:
           trap - EXIT
 
       - name: Anexar .deb nos Artifacts da execução
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: gerenciador-lxc-${{ steps.pkg_version.outputs.version }}-deb
           path: |
@@ -102,19 +233,27 @@ jobs:
             release/SHA256SUMS.txt
           retention-days: 30
 
-      - name: Publicar GitHub Release (em tags v*)
-        if: github.ref_type == 'tag'
+      - name: Publicar GitHub Release automática (tag + .deb)
+        if: steps.pkg_version.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ steps.pkg_version.outputs.tag }}
           PKG_VERSION: ${{ steps.pkg_version.outputs.version }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           DEB_PATH="release/gerenciador-lxc_${PKG_VERSION}_all.deb"
+          SHA_LINE="$(cat release/SHA256SUMS.txt)"
           cat <<EOF > release/RELEASE_NOTES.md
-          Pacote Debian 13 (trixie) pronto para instalação:
+          Pacote Debian 13 (trixie) pronto para instalação ou atualização por cima de versões anteriores:
 
           \`\`\`bash
           sudo apt update && sudo apt install ./gerenciador-lxc_${PKG_VERSION}_all.deb
+          \`\`\`
+
+          **SHA256:**
+          \`\`\`text
+          ${SHA_LINE}
           \`\`\`
 
           Após instalar, acesse:
@@ -126,6 +265,26 @@ jobs:
             gh release upload "$TAG_NAME" "$DEB_PATH" release/SHA256SUMS.txt --clobber
           else
             gh release create "$TAG_NAME" "$DEB_PATH" release/SHA256SUMS.txt \
+              --target "$TARGET_SHA" \
               --title "Gerenciador de LXC v${PKG_VERSION}" \
-              --notes-file release/RELEASE_NOTES.md
+              --notes-file release/RELEASE_NOTES.md \
+              --generate-notes
           fi
+
+      - name: Resumo da execução
+        env:
+          PKG_VERSION: ${{ steps.pkg_version.outputs.version }}
+          TAG_NAME: ${{ steps.pkg_version.outputs.tag }}
+          SHOULD_RELEASE: ${{ steps.pkg_version.outputs.should_release }}
+        run: |
+          {
+            echo "### Gerenciador de LXC v${PKG_VERSION}"
+            echo ""
+            echo "- **Pacote:** \`gerenciador-lxc_${PKG_VERSION}_all.deb\`"
+            echo "- **Tag:** \`${TAG_NAME}\`"
+            echo "- **Release publicada:** \`${SHOULD_RELEASE}\`"
+            echo ""
+            echo '```bash'
+            echo "sudo apt update && sudo apt install ./gerenciador-lxc_${PKG_VERSION}_all.deb"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
