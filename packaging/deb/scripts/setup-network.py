@@ -247,11 +247,27 @@ def pick_primary_uplink(interfaces: List[Dict[str, Any]]) -> Tuple[str, Optional
     return "eth0", None, default_gw
 
 
+def _has_active_ifupdown_config(interfaces_path: pathlib.Path = pathlib.Path("/etc/network/interfaces")) -> bool:
+    if not interfaces_path.exists():
+        return False
+    try:
+        text = interfaces_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    for match in re.finditer(r"^\s*iface\s+([^\s]+)\s+inet", text, re.MULTILINE):
+        if match.group(1) != "lo":
+            return True
+    return False
+
+
 def detect_network_manager_backend() -> str:
     if shutil.which("nmcli"):
         rc, out, _ = run_cmd(["systemctl", "is-active", "NetworkManager"])
         if rc == 0 and out == "active":
             return "NetworkManager"
+    # No Debian 13, /etc/network/interfaces (ifupdown) tem prioridade quando possui interfaces reais configuradas
+    if _has_active_ifupdown_config():
+        return "ifupdown"
     rc, out, _ = run_cmd(["systemctl", "is-active", "systemd-networkd"])
     if rc == 0 and out == "active":
         return "systemd-networkd"
@@ -261,6 +277,9 @@ def detect_network_manager_backend() -> str:
 
 
 DOCKER_AUTO_BRIDGE_RE = re.compile(r"^(?:docker\d+|br-[0-9a-f]{12})$")
+SYSTEM_NAT_BRIDGES = {"lxcbr0", "virbr0"}
+MANAGED_BEGIN_MARKER = "# BEGIN gerenciador-lxc bridge"
+MANAGED_END_MARKER = "# END gerenciador-lxc bridge"
 
 
 def verify_bridge_exists(bridge_name: str) -> Dict[str, Any]:
@@ -385,8 +404,66 @@ def list_live_host_bridges() -> List[Dict[str, Any]]:
     return list(found.values())
 
 
-def detect_existing_host_bridges(interfaces: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Retorna bridges Linux reais do host (ignora bridges internas do Docker), ordenadas por prioridade."""
+def _strip_managed_block(text: str) -> str:
+    pattern = re.compile(
+        rf"\n?{re.escape(MANAGED_BEGIN_MARKER)}.*?{re.escape(MANAGED_END_MARKER)}\n?",
+        re.DOTALL,
+    )
+    return pattern.sub("\n", text)
+
+
+def _find_ifupdown_bridges_in_text(text: str) -> List[str]:
+    """Encontra nomes de bridges definidos em stanzas ifupdown (com diretiva bridge_ports)."""
+    bridges: List[str] = []
+    current_iface: Optional[str] = None
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m_iface = re.match(r"^iface\s+([^\s]+)\s+", stripped)
+        if m_iface:
+            current_iface = m_iface.group(1)
+            continue
+        if re.match(r"^(?:auto|allow-hotplug|mapping|source|source-directory)\b", stripped):
+            current_iface = None
+            continue
+        if current_iface and re.match(r"^bridge_ports\b", stripped):
+            if current_iface not in bridges:
+                bridges.append(current_iface)
+    return bridges
+
+
+def detect_configured_ifupdown_bridges(
+    interfaces_path: pathlib.Path = pathlib.Path("/etc/network/interfaces"),
+    interfaces_d_dir: pathlib.Path = pathlib.Path("/etc/network/interfaces.d"),
+    exclude_managed: bool = False,
+) -> List[Tuple[str, str]]:
+    """Retorna lista de (bridge_name, file_path) ja declaradas em /etc/network/interfaces*."""
+    found: List[Tuple[str, str]] = []
+    files: List[pathlib.Path] = []
+    if interfaces_path.exists():
+        files.append(interfaces_path)
+    if interfaces_d_dir.is_dir():
+        files.extend(p for p in sorted(interfaces_d_dir.iterdir()) if p.is_file())
+    for fp in files:
+        try:
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if exclude_managed:
+            text = _strip_managed_block(text)
+        for br_name in _find_ifupdown_bridges_in_text(text):
+            found.append((br_name, str(fp)))
+    return found
+
+
+def detect_existing_host_bridges(
+    interfaces: List[Dict[str, Any]],
+    include_system_nat: bool = False,
+) -> List[Dict[str, Any]]:
+    """Retorna bridges Linux reais do host (ignora bridges Docker e, por padrao, NAT internos como lxcbr0 sem configuracao manual), ordenadas por prioridade."""
+    configured_ifupdown = {name for name, _ in detect_configured_ifupdown_bridges()}
+
     by_name = {
         i["name"]: i
         for i in interfaces
@@ -406,12 +483,19 @@ def detect_existing_host_bridges(interfaces: List[Dict[str, Any]]) -> List[Dict[
                 "isDefaultRoute": False,
             }
 
-    candidates = list(by_name.values())
+    candidates: List[Dict[str, Any]] = []
+    for item in by_name.values():
+        name = item["name"]
+        if not include_system_nat and name in SYSTEM_NAT_BRIDGES:
+            # So considera lxcbr0/virbr0 como bridge principal do host se foi configurada manualmente ou tem porta fisica
+            if name not in configured_ifupdown and not item.get("bridgePorts"):
+                continue
+        candidates.append(item)
 
     def sort_key(item: Dict[str, Any]) -> Tuple[int, int, int, int, str]:
         is_default = 0 if item.get("isDefaultRoute") else 1
         has_ports = 0 if item.get("bridgePorts") else 1
-        not_lxcbr = 0 if item["name"] != "lxcbr0" else 1
+        not_lxcbr = 0 if item["name"] not in SYSTEM_NAT_BRIDGES else 1
         is_up = 0 if item.get("state") == "UP" else 1
         return (is_default, has_ports, not_lxcbr, is_up, item["name"])
 
@@ -419,26 +503,37 @@ def detect_existing_host_bridges(interfaces: List[Dict[str, Any]]) -> List[Dict[
     return candidates
 
 
-def existing_bridge_config_detected(bridge_name: str) -> Optional[str]:
-    """Verifica se ja existe configuracao persistente para a bridge no sistema para nao sobrescrever."""
-    ifup_main = pathlib.Path("/etc/network/interfaces")
-    if ifup_main.exists():
+def existing_bridge_config_detected(
+    bridge_name: str,
+    exclude_managed: bool = False,
+    interfaces_path: pathlib.Path = pathlib.Path("/etc/network/interfaces"),
+    interfaces_d_dir: pathlib.Path = pathlib.Path("/etc/network/interfaces.d"),
+) -> Optional[str]:
+    """Verifica se ja existe configuracao persistente para a bridge (ou outra bridge manual) no sistema para nao sobrescrever."""
+    if interfaces_path.exists():
         try:
-            text = ifup_main.read_text(encoding="utf-8", errors="ignore")
-            if re.search(rf"^\s*iface\s+{re.escape(bridge_name)}\b", text, re.MULTILINE):
-                return str(ifup_main)
+            text = interfaces_path.read_text(encoding="utf-8", errors="ignore")
+            scan_text = _strip_managed_block(text) if exclude_managed else text
+            if re.search(rf"^\s*iface\s+{re.escape(bridge_name)}\b", scan_text, re.MULTILINE):
+                return str(interfaces_path)
+            manual_bridges = _find_ifupdown_bridges_in_text(scan_text)
+            if manual_bridges:
+                return f"{interfaces_path} (bridge '{manual_bridges[0]}')"
         except OSError:
             pass
 
-    ifup_d = pathlib.Path("/etc/network/interfaces.d")
-    if ifup_d.is_dir():
-        for entry in sorted(ifup_d.iterdir()):
+    if interfaces_d_dir.is_dir():
+        for entry in sorted(interfaces_d_dir.iterdir()):
             if not entry.is_file():
                 continue
             try:
                 text = entry.read_text(encoding="utf-8", errors="ignore")
-                if re.search(rf"^\s*iface\s+{re.escape(bridge_name)}\b", text, re.MULTILINE):
+                scan_text = _strip_managed_block(text) if exclude_managed else text
+                if re.search(rf"^\s*iface\s+{re.escape(bridge_name)}\b", scan_text, re.MULTILINE):
                     return str(entry)
+                manual_bridges = _find_ifupdown_bridges_in_text(scan_text)
+                if manual_bridges:
+                    return f"{entry} (bridge '{manual_bridges[0]}')"
             except OSError:
                 continue
 
@@ -446,6 +541,8 @@ def existing_bridge_config_detected(bridge_name: str) -> Optional[str]:
     if netd_dir.is_dir():
         for entry in sorted(netd_dir.iterdir()):
             if not entry.is_file():
+                continue
+            if exclude_managed and entry.name.startswith("10-gerenciador-lxc-"):
                 continue
             try:
                 text = entry.read_text(encoding="utf-8", errors="ignore")
@@ -834,7 +931,40 @@ def ensure_macvlan_host_shim(
     actions.append(f"Interface shim macvlan '{shim_name}' ativada (UP).")
 
 
-def persist_bridge_config_files(cfg: Dict[str, Any], backend: str, actions: List[str]) -> None:
+def _comment_out_uplink_stanza(text: str, uplink: str) -> str:
+    """Comenta de forma segura a stanza anterior da interface fisica ao migra-la para a bridge em /etc/network/interfaces."""
+    out_lines: List[str] = []
+    in_uplink_stanza = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            in_uplink_stanza = False
+            out_lines.append(line)
+            continue
+        if re.match(rf"^(?:auto|allow-hotplug)\s+{re.escape(uplink)}\b", stripped):
+            out_lines.append(f"# [gerenciador-lxc] {line}")
+            continue
+        if re.match(rf"^iface\s+{re.escape(uplink)}\b", stripped):
+            in_uplink_stanza = True
+            out_lines.append(f"# [gerenciador-lxc] {line}")
+            continue
+        if in_uplink_stanza:
+            if line[:1].isspace():
+                out_lines.append(f"# [gerenciador-lxc] {line}")
+                continue
+            in_uplink_stanza = False
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def persist_bridge_config_files(
+    cfg: Dict[str, Any],
+    backend: str,
+    actions: List[str],
+    mode: str = "apply",
+    interfaces_path: pathlib.Path = pathlib.Path("/etc/network/interfaces"),
+    interfaces_d_dir: pathlib.Path = pathlib.Path("/etc/network/interfaces.d"),
+) -> None:
     if not is_root():
         return
     br = cfg["bridge"]
@@ -842,18 +972,44 @@ def persist_bridge_config_files(cfg: Dict[str, Any], backend: str, actions: List
         return
 
     bridge_name = br["name"]
-    existing_cfg_source = existing_bridge_config_detected(bridge_name)
-    if existing_cfg_source:
+    if bridge_name in SYSTEM_NAT_BRIDGES:
         actions.append(
-            f"Configuracao persistente da bridge '{bridge_name}' ja existe em {existing_cfg_source} — preservada sem sobrescrever."
+            f"Bridge NAT do sistema '{bridge_name}' e gerenciada pelo servico lxc-net/libvirt — nao gravada em {interfaces_path}."
         )
         return
+    # Nunca sobrescreve bridges configuradas manualmente pelo administrador (fora do bloco gerenciado)
+    existing_manual = existing_bridge_config_detected(
+        bridge_name,
+        exclude_managed=True,
+        interfaces_path=interfaces_path,
+        interfaces_d_dir=interfaces_d_dir,
+    )
+    if existing_manual:
+        actions.append(
+            f"Configuracao persistente de bridge ja existe em {existing_manual} — preservada sem sobrescrever."
+        )
+        return
+
+    # Durante --mode install, se nosso proprio bloco gerenciado ja existe, tambem preserva sem sobrescrever
+    if mode == "install":
+        existing_any = existing_bridge_config_detected(
+            bridge_name,
+            exclude_managed=False,
+            interfaces_path=interfaces_path,
+            interfaces_d_dir=interfaces_d_dir,
+        )
+        if existing_any:
+            actions.append(
+                f"Configuracao persistente da bridge '{bridge_name}' ja presente em {existing_any} — preservada na reinstalacao."
+            )
+            return
 
     uplink = br["uplinkInterface"]
     ipv4_cidr = br["ipv4Cidr"]
     gateway = br["gateway"]
     dns = br["dns"]
     stp_val = "on" if br["stp"] else "off"
+    do_migrate = mode == "apply" and bool(br.get("migrateUplink", False)) and bool(uplink) and uplink != bridge_name
 
     if backend == "systemd-networkd":
         net_dir = pathlib.Path("/etc/systemd/network")
@@ -865,7 +1021,7 @@ def persist_bridge_config_files(cfg: Dict[str, Any], backend: str, actions: List
         )
         os.chmod(netdev_file, 0o644)
 
-        if br["migrateUplink"] and uplink and uplink != bridge_name:
+        if do_migrate:
             port_file = net_dir / f"15-gerenciador-lxc-{uplink}.network"
             port_file.write_text(
                 f"[Match]\nName={uplink}\n\n[Network]\nBridge={bridge_name}\n",
@@ -886,37 +1042,87 @@ def persist_bridge_config_files(cfg: Dict[str, Any], backend: str, actions: List
             br_net_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
             os.chmod(br_net_file, 0o644)
         actions.append(f"Definicao persistente systemd-networkd gravada para '{bridge_name}'.")
-    else:
-        iface_d = pathlib.Path("/etc/network/interfaces.d")
-        if iface_d.is_dir():
-            cfg_file = iface_d / f"60-gerenciador-lxc-{bridge_name}.cfg"
-            if br["migrateUplink"] and uplink and uplink != bridge_name:
-                lines = [
-                    "# Gerado pelo Gerenciador de LXC (Bridge Linux)",
-                    f"auto {bridge_name}",
+        return
+
+    # Debian 13 ifupdown (/etc/network/interfaces)
+    if not interfaces_path.exists():
+        # Cria apenas se /etc/network existir no sistema
+        if not interfaces_path.parent.is_dir():
+            return
+        interfaces_path.write_text(
+            "source /etc/network/interfaces.d/*\n\nauto lo\niface lo inet loopback\n",
+            encoding="utf-8",
+        )
+        os.chmod(interfaces_path, 0o644)
+
+    original_text = interfaces_path.read_text(encoding="utf-8", errors="ignore")
+    backup_path = interfaces_path.with_name(f"{interfaces_path.name}.bak-gerenciador-lxc")
+    if not backup_path.exists():
+        try:
+            backup_path.write_text(original_text, encoding="utf-8")
+            os.chmod(backup_path, 0o644)
+        except OSError:
+            pass
+
+    base_text = _strip_managed_block(original_text).rstrip()
+    block_lines: List[str] = [MANAGED_BEGIN_MARKER]
+
+    if do_migrate:
+        base_text = _comment_out_uplink_stanza(base_text, uplink)
+        block_lines.extend(
+            [
+                f"# Bridge Linux '{bridge_name}' com uplink fisico '{uplink}' (Debian 13 ifupdown)",
+                f"auto {uplink}",
+                f"iface {uplink} inet manual",
+                "",
+                f"auto {bridge_name}",
+            ]
+        )
+        if ipv4_cidr:
+            iface_obj = ipaddress.IPv4Interface(ipv4_cidr)
+            block_lines.extend(
+                [
+                    f"iface {bridge_name} inet static",
+                    f"    address {iface_obj.ip}/{iface_obj.network.prefixlen}",
                 ]
-                if ipv4_cidr:
-                    iface_obj = ipaddress.IPv4Interface(ipv4_cidr)
-                    lines.extend(
-                        [
-                            f"iface {bridge_name} inet static",
-                            f"    address {iface_obj.ip}/{iface_obj.network.prefixlen}",
-                            f"    gateway {gateway}",
-                            f"    dns-nameservers {dns}",
-                        ]
-                    )
-                else:
-                    lines.append(f"iface {bridge_name} inet dhcp")
-                lines.extend(
-                    [
-                        f"    bridge_ports {uplink}",
-                        f"    bridge_stp {stp_val}",
-                        f"    bridge_fd {br['forwardDelay']}",
-                    ]
-                )
-                cfg_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                os.chmod(cfg_file, 0o644)
-                actions.append(f"Configuracao persistente ifupdown gravada em {cfg_file}.")
+            )
+            if gateway:
+                block_lines.append(f"    gateway {gateway}")
+            if dns:
+                block_lines.append(f"    dns-nameservers {dns}")
+        else:
+            block_lines.append(f"iface {bridge_name} inet dhcp")
+        block_lines.extend(
+            [
+                f"    bridge_ports {uplink}",
+                f"    bridge_stp {stp_val}",
+                f"    bridge_fd {br['forwardDelay']}",
+            ]
+        )
+    else:
+        block_lines.extend(
+            [
+                f"# Bridge Linux '{bridge_name}' criada em modo seguro sem alterar o uplink ativo ({uplink})",
+                f"auto {bridge_name}",
+                f"iface {bridge_name} inet manual",
+                "    bridge_ports none",
+                f"    bridge_stp {stp_val}",
+                f"    bridge_fd {br['forwardDelay']}",
+                "    up ip link set $IFACE up",
+            ]
+        )
+
+    block_lines.append(MANAGED_END_MARKER)
+    new_content = f"{base_text}\n\n" + "\n".join(block_lines) + "\n"
+    tmp_file = interfaces_path.with_name(f".{interfaces_path.name}.tmp")
+    tmp_file.write_text(new_content, encoding="utf-8")
+    os.chmod(tmp_file, 0o644)
+    os.replace(tmp_file, interfaces_path)
+    actions.append(
+        f"Bridge '{bridge_name}' persistida em {interfaces_path} (Debian 13 ifupdown"
+        + (f" com bridge_ports {uplink}" if do_migrate else " em modo seguro bridge_ports none, sem derrubar o uplink ativo")
+        + ")."
+    )
 
 
 def ensure_linux_bridge(
@@ -935,6 +1141,14 @@ def ensure_linux_bridge(
     by_name = {i["name"]: i for i in interfaces}
     bridge_name = br["name"]
     uplink = br["uplinkInterface"]
+
+    # Se um install anterior adotou automaticamente lxcbr0/virbr0 (sem configuracao manual em /etc/network/interfaces),
+    # usa 'br0' para criar a ponte real do host sem conflitar com o lxc-net.
+    if mode == "install" and bridge_name in SYSTEM_NAT_BRIDGES:
+        configured_ifupdown = {name for name, _ in detect_configured_ifupdown_bridges()}
+        if bridge_name not in configured_ifupdown:
+            bridge_name = "br0"
+            br["name"] = "br0"
 
     # 1. Verificacao direta em tempo real via 'ip link show dev <bridge_name>' antes de qualquer criacao
     live_target = verify_bridge_exists(bridge_name)
@@ -1763,8 +1977,8 @@ def main() -> int:
         interfaces = detect_interfaces()
 
         backend = detect_network_manager_backend()
+        persist_bridge_config_files(cfg, backend, actions, mode=args.mode)
         if args.mode == "apply":
-            persist_bridge_config_files(cfg, backend, actions)
             update_lxc_default_conf(cfg, actions)
         ensure_docker_bridge_network(cfg, actions)
         ensure_docker_macvlan_network(cfg, interfaces, actions)

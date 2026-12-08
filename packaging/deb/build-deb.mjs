@@ -221,6 +221,8 @@ set -e
 if [ "$1" = "configure" ]; then
   mkdir -p /etc/gerenciador-lxc
   chmod 700 /etc/gerenciador-lxc
+  mkdir -p /var/log/lxc
+  chmod 755 /var/log/lxc
   if [ -f /etc/gerenciador-lxc/auth.json ]; then
     chmod 600 /etc/gerenciador-lxc/auth.json || true
   fi

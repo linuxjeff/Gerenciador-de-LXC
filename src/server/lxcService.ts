@@ -58,6 +58,51 @@ const IPV4_REGEX =
   /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 const MAC_ADDRESS_REGEX = /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/;
 const ARCH_REGEX = /^(amd64|i386|arm64|armhf|armel|ppc64el|s390x|riscv64)$/;
+const ARCH_ALIAS_MAP: Record<string, string> = {
+  amd64: 'amd64',
+  x86_64: 'amd64',
+  linux64: 'amd64',
+  x64: 'amd64',
+  i386: 'i386',
+  i686: 'i386',
+  x86: 'i386',
+  linux32: 'i386',
+  arm64: 'arm64',
+  aarch64: 'arm64',
+  armhf: 'armhf',
+  armv7l: 'armhf',
+  armel: 'armel',
+  armv5tel: 'armel',
+  ppc64el: 'ppc64el',
+  ppc64le: 'ppc64el',
+  s390x: 's390x',
+  riscv64: 'riscv64',
+};
+
+function normalizeLxcArchitecture(raw: string | undefined | null, fallback = 'amd64'): string {
+  const cleaned = (raw ?? '').trim().toLowerCase();
+  if (!cleaned) return fallback;
+  return ARCH_ALIAS_MAP[cleaned] ?? cleaned;
+}
+
+function ensureContainerLogDirectory(logFilePath?: string | null): void {
+  if (!isRunningAsRoot()) return;
+  try {
+    fs.mkdirSync(LXC_LOG_BASE_DIR, { recursive: true, mode: 0o755 });
+  } catch {
+    // ignore mkdir failure
+  }
+  const trimmed = (logFilePath ?? '').trim();
+  if (!trimmed) return;
+  const resolved = path.resolve(trimmed);
+  if (resolved.startsWith(`${LXC_LOG_BASE_DIR}${path.sep}`)) {
+    try {
+      fs.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o755 });
+    } catch {
+      // ignore mkdir failure
+    }
+  }
+}
 const CPUSET_REGEX = /^[0-9]+(?:[-,][0-9]+)*$/;
 const ENV_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const CUSTOM_LXC_KEY_REGEX = /^lxc\.[a-z0-9_.-]{1,64}$/;
@@ -738,7 +783,7 @@ function inspectLegacyConfigSummary(containerName: string): {
       if (key === 'lxc.net.0.link' && val) defaults.bridge = val;
       else if (key === 'lxc.net.0.ipv4.gateway' && val) defaults.gateway = val;
       else if (key === 'lxc.net.0.ipv4.address' && val) defaults.ipv4 = val;
-      else if (key === 'lxc.arch' && val) defaults.architecture = val;
+      else if (key === 'lxc.arch' && val) defaults.architecture = normalizeLxcArchitecture(val, defaults.architecture);
       else if (key === 'lxc.start.auto') defaults.autostart = val === '1';
       else if (key === 'lxc.cgroup2.cpu.max' && val) {
         const [q, p] = val.split(/\s+/);
@@ -1234,7 +1279,7 @@ function parseLegacyConfigToModel(
   }
 
   base.hostname = singles.get('lxc.uts.name') || container.name;
-  base.architecture = singles.get('lxc.arch') || base.architecture;
+  base.architecture = normalizeLxcArchitecture(singles.get('lxc.arch'), base.architecture);
   if (singles.has('lxc.start.auto')) {
     base.autostart = singles.get('lxc.start.auto') === '1';
   }
@@ -1312,7 +1357,8 @@ function validateUpdateConfigPayload(
     throw new LxcValidationError('Identificador de imagem inválido.');
   }
 
-  const architecture = sanitizeSingleLine(payload.architecture || 'amd64', 'Arquitetura', 20);
+  const rawArchitecture = sanitizeSingleLine(payload.architecture || 'amd64', 'Arquitetura', 20);
+  const architecture = normalizeLxcArchitecture(rawArchitecture, 'amd64');
   if (!ARCH_REGEX.test(architecture)) {
     throw new LxcValidationError('Arquitetura inválida (ex.: amd64, arm64, i386, armhf).');
   }
@@ -1555,6 +1601,7 @@ async function startLxcLegacyContainer(lxcBaseDir: string, name: string): Promis
   const configPath = path.join(ctDir, 'config');
 
   if (isRunningAsRoot() && fs.existsSync(configPath)) {
+    ensureContainerLogDirectory();
     const raw = fs.readFileSync(configPath, 'utf-8');
     let netType = '';
     let netLink = '';
@@ -1567,6 +1614,9 @@ async function startLxcLegacyContainer(lxcBaseDir: string, name: string): Promis
       const val = line.slice(eq + 1).trim();
       if (key === 'lxc.net.0.type') netType = val.toLowerCase();
       if (key === 'lxc.net.0.link') netLink = val;
+      if ((key === 'lxc.console.logfile' || key === 'lxc.log.file') && val) {
+        ensureContainerLogDirectory(val);
+      }
     }
 
     if (fs.existsSync(path.join(ctDir, 'rootdev'))) {
@@ -2040,7 +2090,7 @@ export const lxcService = {
       const lxcBaseDir = getConfiguredLxcBaseDir();
       try {
         await runLxcCommand('lxc-stop', 'lxc-stop', ['-P', lxcBaseDir, '-n', name], 15000, 'info');
-        await runLxcCommand('lxc-start', 'lxc-start', ['-P', lxcBaseDir, '-n', name, '-d'], 15000, 'info');
+        await startLxcLegacyContainer(lxcBaseDir, name);
         logService.recordLifecycleEvent(
           name,
           'stdout',
@@ -2855,6 +2905,7 @@ export const lxcService = {
             .join('\n');
 
           const finalConfigText = `${preservedLines.join('\n')}\n\n${generated}`;
+          ensureContainerLogDirectory(validated.consoleLogfile);
           fs.writeFileSync(configPath, finalConfigText, 'utf-8');
 
           if (
@@ -2893,7 +2944,7 @@ export const lxcService = {
           }
 
           if ((needsRename && isRunning) || (isRunning && validated.restartIfRunning)) {
-            await execFileAsync('lxc-start', ['-n', activeName, '-d'], { timeout: 15000 });
+            await startLxcLegacyContainer(getConfiguredLxcBaseDir(), activeName);
           } else if (isRunning) {
             const cpuParsed = parseFlexibleCpuLimit(validated.cpuLimit);
             const memParsed = parseFlexibleMemoryLimit(validated.memoryLimit, false);

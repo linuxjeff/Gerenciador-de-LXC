@@ -61,6 +61,28 @@ const NET_TYPES: Array<{ value: LxcNetType; label: string }> = [
 ];
 
 const ARCH_OPTIONS = ['amd64', 'arm64', 'i386', 'armhf'];
+const ARCH_ALIASES: Record<string, string> = {
+  amd64: 'amd64',
+  x86_64: 'amd64',
+  linux64: 'amd64',
+  x64: 'amd64',
+  i386: 'i386',
+  i686: 'i386',
+  x86: 'i386',
+  linux32: 'i386',
+  arm64: 'arm64',
+  aarch64: 'arm64',
+  armhf: 'armhf',
+  armv7l: 'armhf',
+};
+
+function normalizeClientArch(raw: string | undefined | null): string {
+  const cleaned = (raw ?? '').trim().toLowerCase();
+  if (!cleaned) return 'amd64';
+  const mapped = ARCH_ALIASES[cleaned] ?? cleaned;
+  return ARCH_OPTIONS.includes(mapped) ? mapped : 'amd64';
+}
+
 const APPARMOR_PRESETS = [
   'generated',
   'unconfined',
@@ -154,7 +176,7 @@ export function EditContainerModal({
     setName(initialConfig.name);
     setHostname(initialConfig.hostname);
     setImage(initialConfig.image);
-    setArchitecture(initialConfig.architecture);
+    setArchitecture(normalizeClientArch(initialConfig.architecture));
     setAutostart(initialConfig.autostart);
     setStartOrder(String(initialConfig.startOrder));
     setStartDelay(String(initialConfig.startDelay));
