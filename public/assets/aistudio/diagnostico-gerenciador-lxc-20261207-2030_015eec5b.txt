@@ -1,0 +1,324 @@
+=== RELATÓRIO DE DIAGNÓSTICO · GERENCIADOR DE LXC ===
+Gerado em: 2026-12-07T23:29:57.847Z
+Host: Amethyst (linux 6.12.118+deb13-amd64 · x64)
+Node.js: v20.19.2 · UID/GID: 0/0 (root=true)
+CWD: /opt/gerenciador-lxc
+Driver LXC detectado: lxc-legacy-cli (Host LXC Clássico (Debian 13))
+lxc.lxcpath configurado: /var/lib/lxc
+
+--- Diretório /var/lib/lxc ---
+  - LXC-TEST [dir, config OK]
+
+--- /etc/lxc/lxc.conf ---
+(não encontrado)
+
+--- /etc/lxc/default.conf ---
+lxc.net.0.type = veth
+lxc.net.0.link = lxcbr0
+lxc.net.0.flags = up
+
+lxc.apparmor.profile = generated
+lxc.apparmor.allow_nesting = 1
+
+
+--- COMANDOS DE DIAGNÓSTICO ---
+
+[OK] Versão do LXC (114ms · exit=0)
+$ lxc-ls --version
+STDOUT:
+6.0.4
+
+[OK] Lista LXC completa (lxc-ls -f) (101ms · exit=0)
+$ lxc-ls -f -F NAME,STATE,IPV4,AUTOSTART
+STDOUT:
+NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+
+[OK] Lista LXC simples (lxc-ls -1) (89ms · exit=0)
+$ lxc-ls -1
+STDOUT:
+LXC-TEST
+
+[OK] Lista LXC com caminho explícito (-P) (78ms · exit=0)
+$ lxc-ls -P /var/lib/lxc -f
+STDOUT:
+NAME     STATE   AUTOSTART GROUPS IPV4 IPV6 UNPRIVILEGED 
+LXC-TEST STOPPED 0         -      -    -    false
+
+[OK] Interfaces de rede (ip -brief addr) (63ms · exit=0)
+$ ip -brief addr
+STDOUT:
+lo               UNKNOWN        127.0.0.1/8 ::1/128 
+enp3s0f0         UP             10.0.5.0/16 fe80::240:a7ff:fe26:94be/64 
+lxcbr0           DOWN           10.0.3.1/24 fc42:5009:ba4b:5ab0::1/64 
+wlp6s0           DOWN
+
+[OK] Rota padrão (ip route) (47ms · exit=0)
+$ ip route show default
+STDOUT:
+default via 10.0.0.1 dev enp3s0f0 onlink
+
+[OK] Logs do serviço systemd (journalctl) (45ms · exit=0)
+$ journalctl -u gerenciador-lxc -n 80 --no-pager
+STDOUT:
+dez 07 18:58:58 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 07 18:59:02 Amethyst node[3887]: Gerenciador de LXC em execução na porta 80 (mDNS: http://gerenciado-lxc.local)
+dez 07 19:19:59 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 07 19:19:59 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 07 19:19:59 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 07 19:19:59 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 6.675s CPU time, 42.6M memory peak.
+-- Boot 3cd5c94c95d24d4fb5a55b6fc09c93c8 --
+dez 07 19:20:53 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 07 19:20:57 Amethyst node[714]: Gerenciador de LXC em execução na porta 80 (mDNS: http://gerenciado-lxc.local)
+dez 07 20:18:49 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 07 20:18:49 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 07 20:18:49 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 07 20:18:49 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 38.522s CPU time, 154.6M memory peak.
+dez 07 20:18:49 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 07 20:18:52 Amethyst node[2401]: Gerenciador de LXC em execução na porta 80 (mDNS: http://gerenciado-lxc.local)
+dez 07 20:19:01 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 07 20:19:02 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 07 20:19:02 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 07 20:19:02 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 4.198s CPU time, 35.3M memory peak.
+-- Boot 0e925bc40cb3499d910845d463dc0c4e --
+dez 07 20:19:57 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 07 20:20:02 Amethyst node[712]: Gerenciador de LXC em execução na porta 80 (mDNS: http://gerenciado-lxc.local)
+
+[FALHA] Versão/Data-Root do Docker (12ms · exit=null)
+$ docker info --format {{.ServerVersion}} | {{.DockerRootDir}}
+STDERR:
+spawn docker ENOENT
+
+--- ÚLTIMOS 80 EVENTOS DO PAINEL ---
+[2026-12-07T23:23:07.410Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (142ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 142ms)
+[2026-12-07T23:23:07.449Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (56ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 56ms)
+[2026-12-07T23:23:07.461Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (93ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 93ms)
+[2026-12-07T23:23:07.466Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (147ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 147ms)
+[2026-12-07T23:23:07.525Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (88ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 88ms)
+[2026-12-07T23:23:07.577Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (75ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 75ms)
+[2026-12-07T23:23:07.764Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (72ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 72ms)
+[2026-12-07T23:23:07.776Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (122ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 122ms)
+[2026-12-07T23:23:07.781Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (164ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 164ms)
+[2026-12-07T23:23:07.829Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (85ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 85ms)
+[2026-12-07T23:23:07.941Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (136ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 136ms)
+[2026-12-07T23:23:07.985Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (58ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 58ms)
+[2026-12-07T23:23:07.997Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (95ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 95ms)
+[2026-12-07T23:23:08.009Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (135ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 135ms)
+[2026-12-07T23:23:08.016Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (167ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 167ms)
+[2026-12-07T23:23:08.058Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (93ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 93ms)
+[2026-12-07T23:23:17.049Z] [INFO] [auth] (POST /api/auth/login) POST /api/auth/login -> HTTP 200 (320ms)
+  DETAILS: {"method":"POST","path":"/api/auth/login","statusCode":200,"user":null,"scoped":null}
+[2026-12-07T23:23:17.200Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (25ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 25ms)
+[2026-12-07T23:23:17.204Z] [DEBUG] [lxc] (GET /api/containers) GET /api/containers -> HTTP 304 (43ms)
+  DETAILS: {"method":"GET","path":"/api/containers","statusCode":304,"user":"admin","scoped":false}
+[2026-12-07T23:23:17.205Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (73ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 73ms)
+[2026-12-07T23:23:17.216Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (102ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:23:17.261Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (25ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 25ms)
+[2026-12-07T23:23:17.345Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (24ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 24ms)
+[2026-12-07T23:23:17.358Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 304 (50ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":304,"user":"admin","scoped":false}
+[2026-12-07T23:23:17.411Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (26ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 26ms)
+[2026-12-07T23:23:27.397Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (49ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 49ms)
+[2026-12-07T23:23:27.410Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (25ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 25ms)
+[2026-12-07T23:24:41.318Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (26ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 26ms)
+[2026-12-07T23:24:41.336Z] [INFO] [lxc] (lxcService.createContainer) Iniciando criação do contêiner LXC "LXC-TEST" (debian:trixie/amd64, backing=loop, cacheLocal=false).
+  DETAILS: {"name":"LXC-TEST","distro":"debian","release":"trixie","hostArch":"amd64","variant":"default","backingStore":"loop","filesystem":"ext4","cliSize":"20G","lxcBaseDir":"/var/lib/lxc","hasLocalCache":false}
+[2026-12-07T23:25:24.833Z] [INFO] [lxc] (lxc-create) Comando concluído: lxc-create (42722ms)
+  CMD: lxc-create -P /var/lib/lxc -n LXC-TEST -B loop --fssize 20G --fstype ext4 -t download -- -d debian -r trixie -a amd64 --variant default (exit=0, 42722ms)
+  STDOUT: Downloading the image index
+Downloading the rootfs
+Downloading the metadata
+The image cache is now ready
+Unpacking the rootfs
+
+---
+You just created a Debian trixie amd64 (20261206_05:24) container.
+
+To enable SSH, run: apt install openssh-server
+No default root or user password are set by LXC.
+[2026-12-07T23:25:24.969Z] [DEBUG] [lxc] (mount-loop) Comando concluído: mount (125ms)
+  CMD: mount -t ext4 -o loop /var/lib/lxc/LXC-TEST/rootdev /tmp/lxc-net-ynKEc0 (exit=0, 125ms)
+[2026-12-07T23:25:25.124Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (22ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 22ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:25:25.167Z] [INFO] [lxc] (POST /api/containers) POST /api/containers -> HTTP 201 (43918ms)
+  DETAILS: {"method":"POST","path":"/api/containers","statusCode":201,"user":"admin","scoped":false}
+[2026-12-07T23:25:25.385Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (81ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 81ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:25:25.420Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (56ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 56ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:25:25.462Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (125ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 125ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:25:25.491Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (140ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:26:31.047Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (92ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 92ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:26:31.091Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (63ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 63ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:26:31.136Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (201ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:26:31.144Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 200 (156ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:26:41.420Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (32ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 32ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:26:58.486Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (52ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 52ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:26:58.535Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (129ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:27:19.588Z] [ERROR] [lxc] (lxcSystemService.updateCachedImage) Falha ao executar /usr/share/lxc/templates/lxc-download (código 2)
+  CMD: /usr/share/lxc/templates/lxc-download --path=/tmp/lxc-img-update-qlw6Up --rootfs=/tmp/lxc-img-update-qlw6Up/rootfs --name=__cache_update__ --dist debian --release trixie --arch amd64 --variant default --flush-cache (exit=2, 38137ms)
+  STDOUT: Flushing the cache...
+Downloading the image index
+Downloading the rootfs
+Downloading the metadata
+The image cache is now ready
+Unpacking the rootfs
+  STDERR: sed: não foi possível ler /tmp/lxc-img-update-qlw6Up/config: Arquivo ou diretório inexistente
+[2026-12-07T23:27:21.794Z] [ERROR] [lxc] (POST /api/lxc/images/debian%2Ftrixie%2Famd64%2Fdefault/update) POST /api/lxc/images/debian%2Ftrixie%2Famd64%2Fdefault/update -> HTTP 502: Falha ao atualizar template "debian:trixie": sed: não foi possível ler /tmp/lxc-img-update-qlw6Up/config: Arquivo ou diretório inexistente
+  DETAILS: {"method":"POST","path":"/api/lxc/images/debian%2Ftrixie%2Famd64%2Fdefault/update","statusCode":502,"user":"admin","scoped":false}
+[2026-12-07T23:27:25.152Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (31ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 31ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:27:25.201Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 200 (112ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:27:43.427Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (75ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 75ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:27:43.457Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (43ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 43ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:27:43.499Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 200 (114ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:27:43.505Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (173ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:27:46.880Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (35ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 35ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:27:46.925Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (99ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:28:04.680Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (71ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 71ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:28:04.723Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (134ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:28:04.724Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (60ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 60ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:28:04.756Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 304 (118ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":304,"user":"admin","scoped":false}
+[2026-12-07T23:28:16.406Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (35ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 35ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:28:16.453Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (101ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:28:30.512Z] [WARN] [auth] (POST /api/auth/login) POST /api/auth/login -> HTTP 401: Usuário ou senha inválidos.
+  DETAILS: {"method":"POST","path":"/api/auth/login","statusCode":401,"user":null,"scoped":null}
+[2026-12-07T23:28:38.885Z] [WARN] [auth] (POST /api/auth/login) POST /api/auth/login -> HTTP 401: Usuário ou senha inválidos.
+  DETAILS: {"method":"POST","path":"/api/auth/login","statusCode":401,"user":null,"scoped":null}
+[2026-12-07T23:28:48.552Z] [INFO] [auth] (POST /api/auth/login) POST /api/auth/login -> HTTP 200 (255ms)
+  DETAILS: {"method":"POST","path":"/api/auth/login","statusCode":200,"user":null,"scoped":null}
+[2026-12-07T23:28:48.824Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (93ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 93ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:28:48.862Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (49ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 49ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:28:48.887Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (108ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 108ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:28:48.906Z] [DEBUG] [lxc] (GET /api/containers) GET /api/containers -> HTTP 200 (140ms)
+  DETAILS: {"method":"GET","path":"/api/containers","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:28:48.925Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (210ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:28:49.000Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (28ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 28ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:28:49.036Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (81ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-07T23:28:49.077Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (21ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 21ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:28:55.021Z] [ERROR] [lxc] (lxc-start) Falha ao executar lxc-start (código 1)
+  CMD: lxc-start -P /var/lib/lxc -n LXC-TEST -d (exit=1, 761ms)
+  STDERR: lxc-start: LXC-TEST: ../src/lxc/lxccontainer.c: wait_on_daemonized_start: 837 Received container state "ABORTING" instead of "RUNNING"
+lxc-start: LXC-TEST: ../src/lxc/tools/lxc_start.c: lxc_start_main: 307 The container failed to start
+lxc-start: LXC-TEST: ../src/lxc/tools/lxc_start.c: lxc_start_main: 310 To get more details, run the container in foreground mode
+lxc-start: LXC-TEST: ../src/lxc/tools/lxc_start.c: lxc_start_main: 312 Additional information can be obtained by setting the --logfile and --logpriority options
+[2026-12-07T23:28:55.033Z] [ERROR] [lxc] (POST /api/containers/LXC-TEST/start) POST /api/containers/LXC-TEST/start -> HTTP 500: Falha ao iniciar o contêiner "LXC-TEST": lxc-start: LXC-TEST: ../src/lxc/lxccontainer.c: wait_on_daemonized_start: 837 Received container state "ABORTING" instead of "RUNNING"
+lxc-start: LXC-TEST: ../src/lxc/tools/lxc_start.c: lxc_start_main: 307 The container failed to start
+lxc-start: LXC-TEST: ../src/lxc/tools/lxc_start.c: lxc_start_main: 310 To get more d
+  DETAILS: {"method":"POST","path":"/api/containers/LXC-TEST/start","statusCode":500,"user":"admin","scoped":false}
+[2026-12-07T23:29:17.594Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (66ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 66ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:29:17.784Z] [INFO] [system] (diagnostics) Diagnóstico LXC/Sistema coletado (driver: lxc-legacy-cli, lxc.lxcpath: /var/lib/lxc, entradas em disco: 1).
+  DETAILS: {"lxcDriver":"lxc-legacy-cli","lxcPath":"/var/lib/lxc","isRoot":true,"lxcPathEntriesCount":1}
+[2026-12-07T23:29:50.190Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (32ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 32ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:29:50.348Z] [INFO] [system] (diagnostics) Diagnóstico LXC/Sistema coletado (driver: lxc-legacy-cli, lxc.lxcpath: /var/lib/lxc, entradas em disco: 1).
+  DETAILS: {"lxcDriver":"lxc-legacy-cli","lxcPath":"/var/lib/lxc","isRoot":true,"lxcPathEntriesCount":1}
+[2026-12-07T23:29:51.068Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (31ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 31ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0
+[2026-12-07T23:29:51.211Z] [INFO] [system] (diagnostics) Diagnóstico LXC/Sistema coletado (driver: lxc-legacy-cli, lxc.lxcpath: /var/lib/lxc, entradas em disco: 1).
+  DETAILS: {"lxcDriver":"lxc-legacy-cli","lxcPath":"/var/lib/lxc","isRoot":true,"lxcPathEntriesCount":1}
+[2026-12-07T23:29:57.701Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (31ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 31ms)
+  STDOUT: NAME     STATE   IPV4 AUTOSTART 
+LXC-TEST STOPPED -    0

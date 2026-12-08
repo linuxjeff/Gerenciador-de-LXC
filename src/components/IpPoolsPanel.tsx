@@ -11,7 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
 import type {
   IpPoolOverviewResponse,
@@ -62,24 +62,24 @@ export function IpPoolsPanel({
   const [reservedIpsText, setReservedIpsText] = useState('');
   const [enabled, setEnabled] = useState(true);
 
-  const loadPools = useCallback(
-    async (silent = false) => {
-      if (!silent) setIsLoading(true);
-      setErrorMessage(null);
-      try {
-        const data = await lxcClient.getIpPools();
-        setOverview(data);
-        onPoolsChanged?.(data);
-      } catch (error) {
-        setErrorMessage(
-          error instanceof Error ? error.message : 'Não foi possível carregar as faixas de IP.'
-        );
-      } finally {
-        if (!silent) setIsLoading(false);
-      }
-    },
-    [onPoolsChanged]
-  );
+  const onPoolsChangedRef = useRef(onPoolsChanged);
+  onPoolsChangedRef.current = onPoolsChanged;
+
+  const loadPools = useCallback(async (silent = false) => {
+    if (!silent) setIsLoading(true);
+    setErrorMessage(null);
+    try {
+      const data = await lxcClient.getIpPools();
+      setOverview(data);
+      onPoolsChangedRef.current?.(data);
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : 'Não foi possível carregar as faixas de IP.'
+      );
+    } finally {
+      if (!silent) setIsLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     void loadPools(refreshToken > 0);
@@ -176,7 +176,7 @@ export function IpPoolsPanel({
         : await lxcClient.createIpPool(payload);
 
       setOverview(res.overview);
-      onPoolsChanged?.(res.overview);
+      onPoolsChangedRef.current?.(res.overview);
       setFeedbackMessage(
         editingId
           ? `Faixa "${res.pool.name}" atualizada com sucesso.`
@@ -209,7 +209,7 @@ export function IpPoolsPanel({
         enabled: !pool.enabled,
       });
       setOverview(res.overview);
-      onPoolsChanged?.(res.overview);
+      onPoolsChangedRef.current?.(res.overview);
       setFeedbackMessage(
         `Faixa "${pool.name}" ${!pool.enabled ? 'ativada' : 'desativada'}.`
       );
@@ -227,7 +227,7 @@ export function IpPoolsPanel({
     try {
       const res = await lxcClient.deleteIpPool(pool.id);
       setOverview(res.overview);
-      onPoolsChanged?.(res.overview);
+      onPoolsChangedRef.current?.(res.overview);
       setConfirmDeleteId(null);
       if (editingId === pool.id) resetForm();
       setFeedbackMessage(`Faixa "${pool.name}" removida.`);

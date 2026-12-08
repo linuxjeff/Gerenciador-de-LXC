@@ -1,5 +1,5 @@
 import { AlertCircle, CheckCircle2, HardDriveDownload, Network, Sparkles, X } from 'lucide-react';
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type {
   BackingStoreType,
   ContainerFilesystem,
@@ -150,8 +150,18 @@ export function CreateContainerModal({
     [distros, cachedKeySet]
   );
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
-    if (isOpen) {
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      return;
+    }
+
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+
+    if (justOpened) {
       setActiveTab('system');
       setName(buildTimestampName());
       setIpSearch('');
@@ -193,8 +203,24 @@ export function CreateContainerModal({
       } else if (distros.length > 0) {
         setSelectedDistroId(distros[0].id);
       }
+    } else if (!selectedPoolId && enabledPools.length > 0) {
+      const defaultPool =
+        enabledPools.find((p) => p.id === ipPoolOverview?.suggestedPoolId) ??
+        enabledPools.find((p) => p.availableIps.length > 0) ??
+        enabledPools[0];
+      if (defaultPool) {
+        setSelectedPoolId(defaultPool.id);
+        setBridge(defaultPool.bridge);
+        setGateway(defaultPool.gateway);
+        setDns(defaultPool.dns);
+        setIpv4Cidr(
+          defaultPool.availableIps[0]
+            ? `${defaultPool.availableIps[0]}/${defaultPool.cidrPrefix}`
+            : ''
+        );
+      }
     }
-  }, [isOpen, networkDefaults, initialImage, cachedOptionList, distros, enabledPools, ipPoolOverview?.suggestedPoolId]);
+  }, [isOpen, networkDefaults, initialImage, cachedOptionList, distros, enabledPools, ipPoolOverview?.suggestedPoolId, selectedPoolId]);
 
   if (!isOpen) return null;
 

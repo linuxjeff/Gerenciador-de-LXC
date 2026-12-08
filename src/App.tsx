@@ -269,6 +269,15 @@ export default function App() {
     }
   }, []);
 
+  const handleConsumeRequestedLxcSubTab = useCallback(() => {
+    setRequestedLxcSubTab(null);
+  }, []);
+
+  const handleIpPoolsChanged = useCallback((poolsOverview: IpPoolOverviewResponse) => {
+    setIpPoolOverview(poolsOverview);
+    void lxcClient.getNetworkDefaults().then(setNetworkDefaults).catch(() => {});
+  }, []);
+
   useEffect(() => {
     if (!authUser || authUser.passwordChangeRequired) return;
     if (!isSectionAllowed(activeSection, authUser)) {
@@ -639,11 +648,8 @@ export default function App() {
               distros={distros}
               networkDefaults={networkDefaults}
               requestedSubTab={requestedLxcSubTab}
-              onConsumeRequestedSubTab={() => setRequestedLxcSubTab(null)}
-              onIpPoolsChanged={(poolsOverview) => {
-                setIpPoolOverview(poolsOverview);
-                void lxcClient.getNetworkDefaults().then(setNetworkDefaults).catch(() => {});
-              }}
+              onConsumeRequestedSubTab={handleConsumeRequestedLxcSubTab}
+              onIpPoolsChanged={handleIpPoolsChanged}
               refreshToken={lxcRefreshToken}
               busyContainers={busyContainers}
               activeLogsName={logsContainerName}

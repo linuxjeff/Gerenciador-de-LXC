@@ -748,6 +748,8 @@ export const lxcSystemService = {
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lxc-img-cache-'));
       const tmpRootfs = path.join(tmpRoot, 'rootfs');
       fs.mkdirSync(tmpRootfs, { recursive: true });
+      // lxc-download expects <path>/config to exist (normally created by lxc-create) before running sed
+      fs.writeFileSync(path.join(tmpRoot, 'config'), '', 'utf-8');
       const downloadArgs = [
         `--path=${tmpRoot}`,
         `--rootfs=${tmpRootfs}`,
@@ -765,6 +767,10 @@ export const lxcSystemService = {
       try {
         const { stdout, stderr } = await execFileAsync(downloadScript, downloadArgs, {
           timeout: 180000,
+          env: {
+            ...process.env,
+            PATH: `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${process.env.PATH || ''}`,
+          },
         });
         systemLogService.recordCommand({
           category: 'lxc',
@@ -882,6 +888,8 @@ export const lxcSystemService = {
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lxc-img-update-'));
       const tmpRootfs = path.join(tmpRoot, 'rootfs');
       fs.mkdirSync(tmpRootfs, { recursive: true });
+      // lxc-download expects <path>/config to exist before running sed at the end of template setup
+      fs.writeFileSync(path.join(tmpRoot, 'config'), '', 'utf-8');
       const updateArgs = [
         `--path=${tmpRoot}`,
         `--rootfs=${tmpRootfs}`,
@@ -900,6 +908,10 @@ export const lxcSystemService = {
       try {
         const { stdout, stderr } = await execFileAsync(downloadScript, updateArgs, {
           timeout: 180000,
+          env: {
+            ...process.env,
+            PATH: `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${process.env.PATH || ''}`,
+          },
         });
         systemLogService.recordCommand({
           category: 'lxc',

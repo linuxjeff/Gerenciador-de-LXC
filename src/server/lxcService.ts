@@ -1531,6 +1531,162 @@ function validateUpdateConfigPayload(
   };
 }
 
+function inspectHostNetInterfacesForStart(): { bridges: string[]; others: string[] } {
+  const bridges: string[] = [];
+  const others: string[] = [];
+  try {
+    if (!fs.existsSync('/sys/class/net')) return { bridges, others };
+    for (const entry of fs.readdirSync('/sys/class/net')) {
+      if (!entry || entry === 'lo') continue;
+      if (fs.existsSync(path.join('/sys/class/net', entry, 'bridge'))) {
+        bridges.push(entry);
+      } else if (!entry.startsWith('veth') && !entry.startsWith('docker')) {
+        others.push(entry);
+      }
+    }
+  } catch {
+    // ignore sysfs read errors
+  }
+  return { bridges: bridges.sort(), others: others.sort() };
+}
+
+async function startLxcLegacyContainer(lxcBaseDir: string, name: string): Promise<void> {
+  const ctDir = path.join(lxcBaseDir, name);
+  const configPath = path.join(ctDir, 'config');
+
+  if (isRunningAsRoot() && fs.existsSync(configPath)) {
+    const raw = fs.readFileSync(configPath, 'utf-8');
+    let netType = '';
+    let netLink = '';
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq === -1) continue;
+      const key = line.slice(0, eq).trim();
+      const val = line.slice(eq + 1).trim();
+      if (key === 'lxc.net.0.type') netType = val.toLowerCase();
+      if (key === 'lxc.net.0.link') netLink = val;
+    }
+
+    if (fs.existsSync(path.join(ctDir, 'rootdev'))) {
+      await execFileAsync('modprobe', ['loop'], {
+        timeout: 5000,
+        env: getSystemExecEnv(),
+      }).catch(() => {});
+    }
+
+    if ((netType === 'veth' || netType === 'macvlan') && netLink && BRIDGE_NAME_REGEX.test(netLink)) {
+      const sysIfaceDir = path.join('/sys/class/net', netLink);
+      if (!fs.existsSync(sysIfaceDir)) {
+        const { bridges, others } = inspectHostNetInterfacesForStart();
+        const hintParts: string[] = [];
+        if (bridges.length > 0) hintParts.push(`bridges existentes: ${bridges.join(', ')}`);
+        if (others.length > 0) hintParts.push(`interfaces físicas: ${others.join(', ')}`);
+        const hint = hintParts.length > 0 ? ` (${hintParts.join(' · ')})` : '';
+        const msg =
+          netType === 'veth'
+            ? `Não foi possível iniciar "${name}": a bridge "${netLink}" não existe neste servidor${hint}. Crie a bridge em "Contêineres LXC → Bridge & Macvlan" ou edite a rede do contêiner para Macvlan.`
+            : `Não foi possível iniciar "${name}": a interface pai Macvlan "${netLink}" não existe neste servidor${hint}.`;
+        systemLogService.record({
+          level: 'error',
+          category: 'lxc',
+          source: 'lxcService.startContainer',
+          message: msg,
+          details: { name, netType, netLink, bridges, others },
+        });
+        logService.recordLifecycleEvent(name, 'stderr', `[lxc-start] ${msg}`);
+        throw new LxcValidationError(msg, 400);
+      }
+
+      if (netType === 'macvlan') {
+        await execFileAsync('modprobe', ['macvlan'], {
+          timeout: 5000,
+          env: getSystemExecEnv(),
+        }).catch(() => {});
+      }
+
+      try {
+        const operstate = fs.readFileSync(path.join(sysIfaceDir, 'operstate'), 'utf-8').trim().toLowerCase();
+        if (operstate === 'down') {
+          await execFileAsync('ip', ['link', 'set', netLink, 'up'], {
+            timeout: 5000,
+            env: getSystemExecEnv(),
+          }).catch(() => {});
+        }
+      } catch {
+        // ignore operstate read errors
+      }
+    }
+  }
+
+  const startLogFile = path.join(
+    os.tmpdir(),
+    `lxc-start-${name}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.log`
+  );
+
+  try {
+    await runLxcCommand(
+      'lxc-start',
+      'lxc-start',
+      ['-P', lxcBaseDir, '-n', name, '-d', '-o', startLogFile, '-l', 'WARN'],
+      15000,
+      'info'
+    );
+  } catch (err) {
+    let detailedReasons: string[] = [];
+    let fullStartLog = '';
+    try {
+      if (fs.existsSync(startLogFile)) {
+        fullStartLog = fs.readFileSync(startLogFile, 'utf-8').trim();
+        detailedReasons = fullStartLog
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(
+            (l) =>
+              /\b(ERROR|FATAL|CRIT)\b/.test(l) &&
+              !l.includes('wait_on_daemonized_start') &&
+              !l.includes('lxc_start_main')
+          )
+          .slice(-6);
+      }
+    } catch {
+      // ignore temp log read error
+    }
+
+    if (fullStartLog) {
+      systemLogService.record({
+        level: 'error',
+        category: 'lxc',
+        source: 'lxcService.startContainer',
+        message: `Detalhes internos de falha ao iniciar "${name}": ${
+          detailedReasons[0] || fullStartLog.slice(0, 300)
+        }`,
+        details: { name, lxcStartLog: fullStartLog.slice(0, 4000) },
+      });
+      logService.recordLifecycleEvent(
+        name,
+        'stderr',
+        `[lxc-start] Falha ao iniciar:\n${(detailedReasons.length > 0 ? detailedReasons : fullStartLog.split('\n').slice(-10)).join('\n')}`
+      );
+    }
+
+    if (detailedReasons.length > 0) {
+      throw new LxcValidationError(
+        `Falha ao iniciar o contêiner "${name}": ${detailedReasons.join(' | ').slice(0, 600)}`,
+        500
+      );
+    }
+    throw err;
+  } finally {
+    try {
+      if (fs.existsSync(startLogFile)) fs.unlinkSync(startLogFile);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
 export const lxcService = {
   async listDistros(): Promise<LxcDistroOption[]> {
     const templateBin = '/usr/share/lxc/templates/lxc-download';
@@ -1761,7 +1917,7 @@ export const lxcService = {
     if (driver === 'lxc-legacy-cli') {
       const lxcBaseDir = getConfiguredLxcBaseDir();
       try {
-        await runLxcCommand('lxc-start', 'lxc-start', ['-P', lxcBaseDir, '-n', name, '-d'], 15000, 'info');
+        await startLxcLegacyContainer(lxcBaseDir, name);
         logService.recordLifecycleEvent(
           name,
           'stdout',
@@ -1771,11 +1927,14 @@ export const lxcService = {
         const found = list.containers.find((c) => c.name === name);
         if (found) return found;
       } catch (err) {
+        if (err instanceof LxcValidationError) {
+          throw err;
+        }
         if (isRunningAsRoot()) {
           const e = err as { stderr?: string; message?: string };
           const detail = e.stderr?.trim() || e.message || String(err);
           throw new LxcValidationError(
-            `Falha ao iniciar o contêiner "${name}": ${detail.slice(0, 320)}`,
+            `Falha ao iniciar o contêiner "${name}": ${detail.slice(0, 600)}`,
             500
           );
         }
@@ -2258,7 +2417,7 @@ export const lxcService = {
 
         if (startAfterCreate) {
           try {
-            await runLxcCommand('lxc-start', 'lxc-start', ['-P', lxcBaseDir, '-n', name, '-d'], 15000, 'info');
+            await startLxcLegacyContainer(lxcBaseDir, name);
           } catch (startErr) {
             const e = startErr as { stderr?: string; message?: string };
             systemLogService.record({

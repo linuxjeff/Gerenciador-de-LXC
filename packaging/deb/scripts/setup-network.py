@@ -27,8 +27,10 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 IFACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$")
@@ -258,8 +260,215 @@ def detect_network_manager_backend() -> str:
     return "iproute2"
 
 
+DOCKER_AUTO_BRIDGE_RE = re.compile(r"^(?:docker\d+|br-[0-9a-f]{12})$")
+
+
+def verify_bridge_exists(bridge_name: str) -> Dict[str, Any]:
+    """Verificacao robusta e em tempo real da existencia da bridge via 'ip link show' e sysfs."""
+    safe_name = validate_iface_name(bridge_name, "")
+    if not safe_name:
+        return {"exists": False, "isBridge": False, "state": "MISSING", "adminUp": False, "source": "invalid"}
+
+    # 1. Consulta direta ao kernel via 'ip -j -d link show dev <bridge>'
+    rc, out, _ = run_cmd(["ip", "-j", "-d", "link", "show", "dev", safe_name], timeout=6)
+    if rc == 0 and out:
+        try:
+            items = json.loads(out)
+            if isinstance(items, list) and items:
+                item = items[0]
+                flags = item.get("flags") or []
+                operstate = str(item.get("operstate") or "UNKNOWN").upper()
+                link_info = item.get("linkinfo") or {}
+                info_kind = str(link_info.get("info_kind") or "")
+                is_bridge = info_kind == "bridge" or pathlib.Path(f"/sys/class/net/{safe_name}/bridge").is_dir()
+                admin_up = "UP" in flags or operstate == "UP"
+                return {
+                    "exists": True,
+                    "isBridge": is_bridge,
+                    "state": operstate,
+                    "adminUp": admin_up,
+                    "source": "ip-link-json",
+                }
+        except json.JSONDecodeError:
+            pass
+
+    # 2. Fallback textual caso 'ip -j' nao esteja disponivel na versao do iproute2
+    rc_txt, out_txt, _ = run_cmd(["ip", "-d", "link", "show", "dev", safe_name], timeout=6)
+    if rc_txt == 0 and out_txt:
+        is_bridge = bool(re.search(r"\bbridge\b", out_txt)) or pathlib.Path(
+            f"/sys/class/net/{safe_name}/bridge"
+        ).is_dir()
+        state_match = re.search(r"\bstate\s+([A-Z]+)\b", out_txt)
+        operstate = state_match.group(1) if state_match else "UNKNOWN"
+        flags_match = re.search(r"<([^>]+)>", out_txt)
+        flag_list = flags_match.group(1).split(",") if flags_match else []
+        admin_up = "UP" in flag_list or operstate == "UP"
+        return {
+            "exists": True,
+            "isBridge": is_bridge,
+            "state": operstate,
+            "adminUp": admin_up,
+            "source": "ip-link-text",
+        }
+
+    # 3. Verificacao final no sysfs
+    sys_dir = pathlib.Path(f"/sys/class/net/{safe_name}")
+    if sys_dir.exists():
+        is_bridge = (sys_dir / "bridge").is_dir()
+        operstate = read_sysfs(str(sys_dir / "operstate")).upper() or "UNKNOWN"
+        admin_up = _is_bridge_admin_up(safe_name, operstate)
+        return {
+            "exists": True,
+            "isBridge": is_bridge,
+            "state": operstate,
+            "adminUp": admin_up,
+            "source": "sysfs",
+        }
+
+    return {"exists": False, "isBridge": False, "state": "MISSING", "adminUp": False, "source": "ip-link"}
+
+
+def list_live_host_bridges() -> List[Dict[str, Any]]:
+    """Lista todas as bridges Linux ativas no kernel via 'ip link show type bridge' (ignorando bridges Docker)."""
+    found: Dict[str, Dict[str, Any]] = {}
+    rc, out, _ = run_cmd(["ip", "-j", "-d", "link", "show", "type", "bridge"], timeout=6)
+    if rc == 0 and out:
+        try:
+            items = json.loads(out)
+            if isinstance(items, list):
+                for item in items:
+                    name = str(item.get("ifname") or "")
+                    if not name or DOCKER_AUTO_BRIDGE_RE.match(name):
+                        continue
+                    flags = item.get("flags") or []
+                    operstate = str(item.get("operstate") or "UNKNOWN").upper()
+                    found[name] = {
+                        "name": name,
+                        "kind": "bridge",
+                        "state": operstate,
+                        "adminUp": "UP" in flags or operstate == "UP",
+                        "bridgePorts": sorted(
+                            p.name for p in pathlib.Path(f"/sys/class/net/{name}/brif").iterdir()
+                        )
+                        if pathlib.Path(f"/sys/class/net/{name}/brif").is_dir()
+                        else [],
+                    }
+        except json.JSONDecodeError:
+            pass
+
+    if not found:
+        rc_txt, out_txt, _ = run_cmd(["ip", "-o", "link", "show", "type", "bridge"], timeout=6)
+        if rc_txt == 0 and out_txt:
+            for line in out_txt.splitlines():
+                m = re.match(r"^\d+:\s+([^:@]+)[@:]", line.strip())
+                if not m:
+                    continue
+                name = m.group(1).strip()
+                if not name or DOCKER_AUTO_BRIDGE_RE.match(name):
+                    continue
+                state_match = re.search(r"\bstate\s+([A-Z]+)\b", line)
+                flags_match = re.search(r"<([^>]+)>", line)
+                flag_list = flags_match.group(1).split(",") if flags_match else []
+                operstate = state_match.group(1) if state_match else "UNKNOWN"
+                found[name] = {
+                    "name": name,
+                    "kind": "bridge",
+                    "state": operstate,
+                    "adminUp": "UP" in flag_list or operstate == "UP",
+                    "bridgePorts": sorted(
+                        p.name for p in pathlib.Path(f"/sys/class/net/{name}/brif").iterdir()
+                    )
+                    if pathlib.Path(f"/sys/class/net/{name}/brif").is_dir()
+                    else [],
+                }
+
+    return list(found.values())
+
+
+def detect_existing_host_bridges(interfaces: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Retorna bridges Linux reais do host (ignora bridges internas do Docker), ordenadas por prioridade."""
+    by_name = {
+        i["name"]: i
+        for i in interfaces
+        if i["kind"] == "bridge" and not DOCKER_AUTO_BRIDGE_RE.match(i["name"])
+    }
+    # Garante visibilidade mesmo se uma bridge nao tiver IPv4 no snapshot 'ip addr show'
+    for live_br in list_live_host_bridges():
+        if live_br["name"] not in by_name:
+            by_name[live_br["name"]] = {
+                "name": live_br["name"],
+                "kind": "bridge",
+                "state": live_br["state"],
+                "mac": "",
+                "ipv4": [],
+                "master": None,
+                "bridgePorts": live_br["bridgePorts"],
+                "isDefaultRoute": False,
+            }
+
+    candidates = list(by_name.values())
+
+    def sort_key(item: Dict[str, Any]) -> Tuple[int, int, int, int, str]:
+        is_default = 0 if item.get("isDefaultRoute") else 1
+        has_ports = 0 if item.get("bridgePorts") else 1
+        not_lxcbr = 0 if item["name"] != "lxcbr0" else 1
+        is_up = 0 if item.get("state") == "UP" else 1
+        return (is_default, has_ports, not_lxcbr, is_up, item["name"])
+
+    candidates.sort(key=sort_key)
+    return candidates
+
+
+def existing_bridge_config_detected(bridge_name: str) -> Optional[str]:
+    """Verifica se ja existe configuracao persistente para a bridge no sistema para nao sobrescrever."""
+    ifup_main = pathlib.Path("/etc/network/interfaces")
+    if ifup_main.exists():
+        try:
+            text = ifup_main.read_text(encoding="utf-8", errors="ignore")
+            if re.search(rf"^\s*iface\s+{re.escape(bridge_name)}\b", text, re.MULTILINE):
+                return str(ifup_main)
+        except OSError:
+            pass
+
+    ifup_d = pathlib.Path("/etc/network/interfaces.d")
+    if ifup_d.is_dir():
+        for entry in sorted(ifup_d.iterdir()):
+            if not entry.is_file():
+                continue
+            try:
+                text = entry.read_text(encoding="utf-8", errors="ignore")
+                if re.search(rf"^\s*iface\s+{re.escape(bridge_name)}\b", text, re.MULTILINE):
+                    return str(entry)
+            except OSError:
+                continue
+
+    netd_dir = pathlib.Path("/etc/systemd/network")
+    if netd_dir.is_dir():
+        for entry in sorted(netd_dir.iterdir()):
+            if not entry.is_file():
+                continue
+            try:
+                text = entry.read_text(encoding="utf-8", errors="ignore")
+                if re.search(rf"^\s*Name\s*=\s*{re.escape(bridge_name)}\s*$", text, re.MULTILINE):
+                    return str(entry)
+            except OSError:
+                continue
+
+    if shutil.which("nmcli"):
+        rc, out, _ = run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE", "con", "show"], timeout=6)
+        if rc == 0 and out:
+            for line in out.splitlines():
+                parts = line.split(":")
+                if len(parts) >= 2 and parts[0].strip() == bridge_name and "bridge" in parts[1].lower():
+                    return f"NetworkManager ({bridge_name})"
+
+    return None
+
+
 def build_default_config(interfaces: List[Dict[str, Any]]) -> Dict[str, Any]:
     uplink, host_cidr, gw = pick_primary_uplink(interfaces)
+    existing_bridges = detect_existing_host_bridges(interfaces)
+    detected_bridge_name = existing_bridges[0]["name"] if existing_bridges else "br0"
     subnet = "10.0.0.0/16"
     macvlan_ip_range = "10.0.5.192/26"
     host_shim_cidr = ""
@@ -295,7 +504,7 @@ def build_default_config(interfaces: List[Dict[str, Any]]) -> Dict[str, Any]:
         "defaultLxcDriver": "bridge",
         "bridge": {
             "enabled": True,
-            "name": "br0",
+            "name": detected_bridge_name,
             "uplinkInterface": uplink,
             "ipv4Cidr": host_cidr or "",
             "gateway": gw,
@@ -633,6 +842,13 @@ def persist_bridge_config_files(cfg: Dict[str, Any], backend: str, actions: List
         return
 
     bridge_name = br["name"]
+    existing_cfg_source = existing_bridge_config_detected(bridge_name)
+    if existing_cfg_source:
+        actions.append(
+            f"Configuracao persistente da bridge '{bridge_name}' ja existe em {existing_cfg_source} — preservada sem sobrescrever."
+        )
+        return
+
     uplink = br["uplinkInterface"]
     ipv4_cidr = br["ipv4Cidr"]
     gateway = br["gateway"]
@@ -720,22 +936,57 @@ def ensure_linux_bridge(
     bridge_name = br["name"]
     uplink = br["uplinkInterface"]
 
-    # Always ensure lxcbr0 is UP if it exists on Debian 13 (e.g. lxc-net stopped)
-    if "lxcbr0" in by_name and by_name["lxcbr0"]["state"] != "UP":
-        rc, _, _ = run_cmd(["ip", "link", "set", "lxcbr0", "up"], timeout=8)
-        if rc == 0:
-            actions.append("Bridge padrao 'lxcbr0' ativada (UP).")
+    # 1. Verificacao direta em tempo real via 'ip link show dev <bridge_name>' antes de qualquer criacao
+    live_target = verify_bridge_exists(bridge_name)
+    if live_target["exists"]:
+        if not live_target["isBridge"]:
+            actions.append(
+                f"Interface '{bridge_name}' ja existe no host e nao e uma bridge (verificado via ip link show) — criacao abortada para evitar sobrescrita."
+            )
+            return
 
-    if bridge_name in by_name:
-        if by_name[bridge_name]["state"] != "UP":
-            run_cmd(["ip", "link", "set", bridge_name, "up"], timeout=8)
-            actions.append(f"Bridge '{bridge_name}' ativada (UP).")
+        if not live_target["adminUp"]:
+            rc, _, _ = run_cmd(["ip", "link", "set", bridge_name, "up"], timeout=8)
+            if rc == 0:
+                actions.append(
+                    f"Bridge existente '{bridge_name}' confirmada via ip link show, preservada sem sobrescrever e colocada em UP."
+                )
+            else:
+                actions.append(
+                    f"Bridge existente '{bridge_name}' confirmada via ip link show e preservada (estado: {live_target['state']})."
+                )
         else:
-            actions.append(f"Bridge '{bridge_name}' ja existente e ativa (UP).")
+            actions.append(
+                f"Bridge existente '{bridge_name}' confirmada via ip link show e preservada sem sobrescrever (ativa/UP)."
+            )
+        _run_post_bridge_connectivity_action(bridge_name, cfg, actions)
         return
 
-    # During unattended install, create the bridge interface cleanly WITHOUT ripping the active IP
-    # off the physical uplink (to guarantee zero SSH / network disconnect during apt install).
+    # 2. Verificacao global via 'ip link show type bridge' + snapshot: se qualquer outra bridge real do host existir, reutiliza em vez de criar uma ponte duplicada
+    existing_bridges = detect_existing_host_bridges(interfaces)
+    if existing_bridges:
+        reused = existing_bridges[0]
+        reused_name = reused["name"]
+        br["name"] = reused_name
+        live_reused = verify_bridge_exists(reused_name)
+        if not live_reused["adminUp"]:
+            rc, _, _ = run_cmd(["ip", "link", "set", reused_name, "up"], timeout=8)
+            if rc == 0:
+                actions.append(
+                    f"Bridge existente '{reused_name}' detectada via ip link show e colocada em UP — nenhuma outra ponte foi criada."
+                )
+            else:
+                actions.append(
+                    f"Bridge existente '{reused_name}' reutilizada sem criar outra ponte (estado: {live_reused['state']})."
+                )
+        else:
+            actions.append(
+                f"Bridge existente '{reused_name}' ja ativa no servidor (ip link show) — reutilizada sem criar outra ponte nem sobrescrever configuracoes."
+            )
+        _run_post_bridge_connectivity_action(reused_name, cfg, actions)
+        return
+
+    # 3. Somente cria uma nova bridge quando 'ip link show' confirmar ausencia total de pontes de host
     rc, _, err = run_cmd(
         [
             "ip",
@@ -757,7 +1008,9 @@ def ensure_linux_bridge(
         return
 
     run_cmd(["ip", "link", "set", bridge_name, "up"], timeout=8)
-    actions.append(f"Bridge Linux '{bridge_name}' criada e colocada em UP.")
+    actions.append(
+        f"Bridge Linux '{bridge_name}' criada (verificado via ip link show que nenhuma ponte previa existia) e colocada em UP."
+    )
 
     if mode == "apply" and allow_migrate_uplink and uplink and uplink != bridge_name and uplink in by_name:
         uplink_info = by_name[uplink]
@@ -765,6 +1018,7 @@ def ensure_linux_bridge(
             actions.append(
                 f"Migracao ignorada: interface '{uplink}' e Wi-Fi e nao suporta bridge L2 tradicional. Use Macvlan ou bridge isolada."
             )
+            _run_post_bridge_connectivity_action(bridge_name, cfg, actions)
             return
 
         uplink_ipv4 = br["ipv4Cidr"] or (uplink_info["ipv4"][0] if uplink_info["ipv4"] else "")
@@ -773,6 +1027,7 @@ def ensure_linux_bridge(
             actions.append(
                 f"Migracao de '{uplink}' para '{bridge_name}' ignorada: nenhum IPv4/CIDR encontrado."
             )
+            _run_post_bridge_connectivity_action(bridge_name, cfg, actions)
             return
 
         # Atomic-style migration with gateway verification and automatic rollback
@@ -782,15 +1037,21 @@ def ensure_linux_bridge(
         if gw:
             run_cmd(["ip", "route", "replace", "default", "via", gw, "dev", bridge_name, "onlink"], timeout=10)
 
-        # Verify connectivity to gateway; rollback immediately if unreachable
+        # Verify connectivity to gateway (ICMP ping + TCP socket fallback); rollback immediately if unreachable
         reachable = True
         if gw:
-            rc_ping, _, _ = run_cmd(["ping", "-c", "1", "-W", "2", gw], timeout=6)
-            reachable = rc_ping == 0
+            rc_ping, _, _ = run_cmd(["ping", "-I", bridge_name, "-c", "1", "-W", "2", gw], timeout=6)
+            if rc_ping == 0:
+                reachable = True
+            else:
+                sock_ok, _, _ = _tcp_socket_probe(gw, 53, bind_iface=bridge_name, timeout=2.0)
+                if not sock_ok:
+                    sock_ok, _, _ = _tcp_socket_probe("1.1.1.1", 443, bind_iface=bridge_name, timeout=2.0)
+                reachable = sock_ok
 
         if reachable:
             actions.append(
-                f"Uplink '{uplink}' anexado a '{bridge_name}' com IP {uplink_ipv4} e gateway {gw} validado."
+                f"Uplink '{uplink}' anexado a '{bridge_name}' com IP {uplink_ipv4} e conectividade via gateway {gw} validada."
             )
         else:
             # Rollback safely
@@ -806,6 +1067,33 @@ def ensure_linux_bridge(
         actions.append(
             f"Bridge '{bridge_name}' criada sem alterar o IP ativo de '{uplink}' durante a instalacao (seguro para acesso remoto). Ative a migracao de uplink no painel ou use o driver Macvlan diretamente em '{uplink}'."
         )
+
+    _run_post_bridge_connectivity_action(bridge_name, cfg, actions)
+
+
+def _run_post_bridge_connectivity_action(
+    bridge_name: str,
+    cfg: Dict[str, Any],
+    actions: List[str],
+) -> None:
+    """Executa teste imediato de conectividade logo apos verificar/provisionar a bridge."""
+    refreshed = detect_interfaces()
+    by_name = {i["name"]: i for i in refreshed}
+    br_info = by_name.get(bridge_name)
+    if not br_info:
+        live = verify_bridge_exists(bridge_name)
+        br_info = {
+            "name": bridge_name,
+            "kind": "bridge" if live["isBridge"] else "unknown",
+            "state": live["state"],
+            "ipv4": [],
+            "bridgePorts": [],
+        }
+    _, default_gw = detect_default_route()
+    result = test_bridge_connectivity(bridge_name, br_info, cfg, default_gw)
+    actions.append(
+        f"Teste de conectividade da bridge '{bridge_name}' [{result['status'].upper()}]: {result['detail']}"
+    )
 
 
 def update_lxc_default_conf(cfg: Dict[str, Any], actions: List[str]) -> None:
@@ -851,6 +1139,299 @@ def update_lxc_default_conf(cfg: Dict[str, Any], actions: List[str]) -> None:
     actions.append(
         f"/etc/lxc/default.conf atualizado para driver '{driver}' ({net_block[2]})."
     )
+
+
+def _parse_ping_metrics(output: str) -> Tuple[Optional[str], Optional[str]]:
+    """Extrai latencia media (ms) e percentual de perda de pacotes da saida do ping."""
+    loss_match = re.search(r"(\d+(?:\.\d+)?)%\s+packet loss", output)
+    loss_str = f"{loss_match.group(1)}%" if loss_match else None
+
+    rtt_match = re.search(
+        r"(?:rtt|round-trip)\s+min/avg/max(?:/\w+)?\s*=\s*[\d.]+/([\d.]+)/",
+        output,
+    )
+    if rtt_match:
+        return f"{rtt_match.group(1)} ms", loss_str
+
+    time_match = re.search(r"time[=<]\s*([\d.]+)\s*ms", output)
+    if time_match:
+        return f"{time_match.group(1)} ms", loss_str
+
+    return None, loss_str
+
+
+def _is_bridge_admin_up(br_name: str, oper_state: str) -> bool:
+    flags_raw = read_sysfs(f"/sys/class/net/{br_name}/flags")
+    if flags_raw:
+        try:
+            return bool(int(flags_raw, 16) & 0x1)
+        except ValueError:
+            pass
+    return oper_state == "UP"
+
+
+def _read_bridge_port_states(ports: List[str]) -> Dict[str, str]:
+    state_map = {
+        "0": "DISABLED",
+        "1": "LISTENING",
+        "2": "LEARNING",
+        "3": "FORWARDING",
+        "4": "BLOCKING",
+    }
+    result: Dict[str, str] = {}
+    for port in ports:
+        raw = read_sysfs(f"/sys/class/net/{port}/brport/state")
+        result[port] = state_map.get(raw, "UNKNOWN") if raw else "UNKNOWN"
+    return result
+
+
+def _tcp_socket_probe(
+    host: str,
+    port: int,
+    bind_iface: Optional[str] = None,
+    timeout: float = 2.0,
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """Testa conectividade TCP via socket (com SO_BINDTODEVICE opcional quando root)."""
+    sock: Optional[socket.socket] = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        if bind_iface and hasattr(socket, "SO_BINDTODEVICE") and is_root():
+            try:
+                sock.setsockopt(
+                    socket.SOL_SOCKET,
+                    socket.SO_BINDTODEVICE,
+                    (bind_iface + "\0").encode("utf-8"),
+                )
+            except OSError:
+                pass
+        t0 = time.monotonic()
+        sock.connect((host, port))
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        return True, f"{elapsed_ms:.1f} ms", None
+    except OSError as exc:
+        return False, None, str(exc)
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _local_ip_socket_bind_check(ip_addr: str) -> bool:
+    """Valida se o IP local da bridge aceita bind de socket no stack IPv4 do host."""
+    sock: Optional[socket.socket] = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind((ip_addr, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def test_bridge_connectivity(
+    br_name: str,
+    br_info: Dict[str, Any],
+    cfg: Dict[str, Any],
+    default_gw: Optional[str],
+) -> Dict[str, Any]:
+    """Executa teste ativo de conectividade da bridge (carrier, STP, ping ICMP + socket TCP/bind)."""
+    oper_state = br_info.get("state", "UNKNOWN")
+    admin_up = _is_bridge_admin_up(br_name, oper_state)
+    carrier = read_sysfs(f"/sys/class/net/{br_name}/carrier")
+    has_carrier = carrier == "1" or oper_state == "UP"
+    ports = br_info.get("bridgePorts", []) or []
+    port_states = _read_bridge_port_states(ports)
+    ipv4_list = br_info.get("ipv4", []) or []
+
+    port_summary = ""
+    if ports:
+        port_parts = [f"{p}({port_states.get(p, '?')})" for p in ports]
+        port_summary = f" Portas: {', '.join(port_parts)}."
+
+    if not admin_up:
+        return {
+            "id": "bridge-connectivity",
+            "category": "bridge",
+            "label": f"Teste de conexao da bridge ({br_name})",
+            "status": "warn",
+            "detail": f"Bridge '{br_name}' esta administrativamente DOWN (carrier={carrier or '0'}).{port_summary}",
+            "remediation": f"Ative a bridge com: sudo ip link set {br_name} up",
+        }
+
+    target_gw = validate_ipv4(cfg.get("bridge", {}).get("gateway", "")) or default_gw
+    target_dns = validate_ipv4(cfg.get("bridge", {}).get("dns", ""))
+
+    # Identifica se a bridge possui IPv4 na mesma sub-rede do gateway (ponte LAN/roteada)
+    routed_gw_match = False
+    bridge_primary_ip: Optional[str] = None
+    for cidr in ipv4_list:
+        try:
+            iface_obj = ipaddress.IPv4Interface(cidr)
+            if bridge_primary_ip is None:
+                bridge_primary_ip = str(iface_obj.ip)
+            if target_gw and ipaddress.IPv4Address(target_gw) in iface_obj.network:
+                routed_gw_match = True
+        except ValueError:
+            continue
+
+    # Caso 1: Bridge roteada na LAN (mesma sub-rede do gateway)
+    if routed_gw_match and target_gw:
+        rc_gw, out_gw, err_gw = run_cmd(
+            ["ping", "-I", br_name, "-c", "2", "-W", "2", target_gw],
+            timeout=6,
+        )
+        rtt_gw, loss_gw = _parse_ping_metrics(out_gw)
+        if rc_gw == 0:
+            rc_wan, out_wan, _ = run_cmd(
+                ["ping", "-I", br_name, "-c", "1", "-W", "2", "1.1.1.1"],
+                timeout=4,
+            )
+            rtt_wan, _ = _parse_ping_metrics(out_wan)
+            if rc_wan == 0:
+                wan_note = f" Saida externa ICMP (1.1.1.1): OK ({rtt_wan or 'acessivel'})."
+            else:
+                sock_ext_ok, sock_ext_ms, _ = _tcp_socket_probe("1.1.1.1", 443, bind_iface=br_name, timeout=2.0)
+                wan_note = (
+                    f" Saida externa TCP (1.1.1.1:443): OK ({sock_ext_ms})."
+                    if sock_ext_ok
+                    else " Saida externa (1.1.1.1): sem resposta (rede interna/isolada ou firewall)."
+                )
+            metrics = ", ".join(p for p in [f"latencia {rtt_gw}" if rtt_gw else None, f"perda {loss_gw}" if loss_gw else None] if p)
+            metrics_txt = f" ({metrics})" if metrics else ""
+            return {
+                "id": "bridge-connectivity",
+                "category": "bridge",
+                "label": f"Teste de conexao da bridge ({br_name})",
+                "status": "ok",
+                "detail": f"Gateway {target_gw} acessivel via '{br_name}'{metrics_txt}.{port_summary}{wan_note}",
+                "remediation": None,
+            }
+
+        # Fallback TCP socket check caso o gateway bloqueie ICMP
+        probe_targets: List[Tuple[str, int]] = []
+        if target_dns:
+            probe_targets.append((target_dns, 53))
+        probe_targets.append((target_gw, 53))
+        probe_targets.append(("1.1.1.1", 443))
+        for host, port in probe_targets:
+            sock_ok, sock_ms, _ = _tcp_socket_probe(host, port, bind_iface=br_name, timeout=2.0)
+            if sock_ok:
+                return {
+                    "id": "bridge-connectivity",
+                    "category": "bridge",
+                    "label": f"Teste de conexao da bridge ({br_name})",
+                    "status": "ok",
+                    "detail": (
+                        f"Ping ICMP ao gateway {target_gw} sem resposta, mas socket TCP via '{br_name}' "
+                        f"conectou em {host}:{port} ({sock_ms}).{port_summary}"
+                    ),
+                    "remediation": None,
+                }
+
+        return {
+            "id": "bridge-connectivity",
+            "category": "bridge",
+            "label": f"Teste de conexao da bridge ({br_name})",
+            "status": "error",
+            "detail": (
+                f"Gateway {target_gw} nao respondeu ao ping nem a testes de socket TCP via bridge '{br_name}' "
+                f"(carrier={'1' if has_carrier else '0'}, perda={loss_gw or '100%'}).{port_summary}"
+                + (f" Detalhe: {err_gw}" if err_gw else "")
+            ),
+            "remediation": f"Verifique cabo/uplink anexado em '{br_name}', estado STP das portas e rotas IPv4 ('ip route show').",
+        }
+
+    # Caso 2: Bridge local/NAT (ex.: lxcbr0 com 10.0.3.1/24)
+    if bridge_primary_ip:
+        rc_self, out_self, _ = run_cmd(
+            ["ping", "-c", "1", "-W", "1", bridge_primary_ip],
+            timeout=4,
+        )
+        rtt_self, _ = _parse_ping_metrics(out_self)
+        local_ok = rc_self == 0
+        local_method = f"ping ({rtt_self or 'OK'})"
+        if not local_ok and _local_ip_socket_bind_check(bridge_primary_ip):
+            local_ok = True
+            local_method = "socket bind IPv4 OK"
+
+        ip_fwd = read_sysfs("/proc/sys/net/ipv4/ip_forward")
+        uplink_ok = True
+        uplink_note = ""
+        if default_gw:
+            rc_up, out_up, _ = run_cmd(["ping", "-c", "1", "-W", "2", default_gw], timeout=4)
+            if rc_up == 0:
+                rtt_up, _ = _parse_ping_metrics(out_up)
+                uplink_ok = True
+                uplink_note = f" Gateway do host ({default_gw}): OK ({rtt_up or 'acessivel'})."
+            else:
+                sock_up_ok, sock_up_ms, _ = _tcp_socket_probe("1.1.1.1", 443, timeout=2.0)
+                uplink_ok = sock_up_ok
+                uplink_note = (
+                    f" Saida TCP do host (1.1.1.1:443): OK ({sock_up_ms})."
+                    if sock_up_ok
+                    else f" Gateway do host ({default_gw}): sem resposta ICMP/TCP."
+                )
+
+        if local_ok:
+            port_hint = (
+                port_summary
+                if ports
+                else " Sem conteineres/portas ativos anexados no momento (pronta para uso)."
+            )
+            fwd_note = " ip_forward=1." if ip_fwd == "1" else " ip_forward=0 (NAT/saida de conteineres pode falhar)."
+            status = "ok" if (ip_fwd == "1" and uplink_ok) else "warn"
+            return {
+                "id": "bridge-connectivity",
+                "category": "bridge",
+                "label": f"Teste de conexao da bridge ({br_name})",
+                "status": status,
+                "detail": f"IP local da bridge ({bridge_primary_ip}) operacional via {local_method}.{port_hint}{fwd_note}{uplink_note}",
+                "remediation": (
+                    None
+                    if status == "ok"
+                    else "Habilite 'net.ipv4.ip_forward=1' e verifique o gateway padrao do servidor para trafego externo."
+                ),
+            }
+        return {
+            "id": "bridge-connectivity",
+            "category": "bridge",
+            "label": f"Teste de conexao da bridge ({br_name})",
+            "status": "error",
+            "detail": f"IP local {bridge_primary_ip} da bridge '{br_name}' nao respondeu ao ping nem ao teste de socket.{port_summary}",
+            "remediation": f"Verifique 'ip addr show dev {br_name}' e regras de firewall locais.",
+        }
+
+    # Caso 3: Bridge somente L2 (sem IPv4 configurado no host)
+    forwarding_ports = [p for p, st in port_states.items() if st == "FORWARDING"]
+    if has_carrier and forwarding_ports:
+        return {
+            "id": "bridge-connectivity",
+            "category": "bridge",
+            "label": f"Teste de conexao da bridge ({br_name})",
+            "status": "ok",
+            "detail": f"Bridge L2 '{br_name}' ativa com carrier=1 e porta(s) em FORWARDING: {', '.join(forwarding_ports)}.",
+            "remediation": None,
+        }
+
+    return {
+        "id": "bridge-connectivity",
+        "category": "bridge",
+        "label": f"Teste de conexao da bridge ({br_name})",
+        "status": "warn",
+        "detail": (
+            f"Bridge '{br_name}' esta UP sem IPv4 configurado"
+            + (f" e sem portas em FORWARDING.{port_summary}" if ports else " e sem portas anexadas.")
+        ),
+        "remediation": f"Anexe uma interface de rede a '{br_name}' ou atribua uma faixa IPv4 local/NAT para trafego de conteineres.",
+    }
 
 
 def run_validations(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -936,33 +1517,44 @@ def run_validations(cfg: Dict[str, Any]) -> Dict[str, Any]:
             }
         )
 
-    # 5. Linux Bridge status
+    # 5. Linux Bridge status & active connectivity test
     br_name = cfg["bridge"]["name"]
-    if br_name in by_name and by_name[br_name]["kind"] == "bridge":
-        br_info = by_name[br_name]
-        ports = br_info["bridgePorts"]
+    existing_bridges = detect_existing_host_bridges(interfaces)
+    active_br_info = (
+        by_name[br_name]
+        if (br_name in by_name and by_name[br_name]["kind"] == "bridge")
+        else (existing_bridges[0] if existing_bridges else None)
+    )
+    if active_br_info:
+        real_br_name = active_br_info["name"]
+        ports = active_br_info["bridgePorts"]
         has_uplink_port = len(ports) > 0
-        if br_info["state"] == "UP" and has_uplink_port:
+        if active_br_info["state"] == "UP" and has_uplink_port:
             br_status = "ok"
-            br_detail = f"Bridge '{br_name}' ativa (UP) com porta(s): {', '.join(ports)}."
+            br_detail = f"Bridge '{real_br_name}' ativa (UP) com porta(s): {', '.join(ports)}."
             br_rem = None
-        elif br_info["state"] == "UP":
+        elif active_br_info["state"] == "UP":
             br_status = "warn"
-            br_detail = f"Bridge '{br_name}' existe e esta UP, mas sem interface fisica anexada (sem uplink L2)."
-            br_rem = f"Anexe '{cfg['bridge']['uplinkInterface']}' a '{br_name}' (migracao de uplink) ou utilize o driver Macvlan diretamente sobre '{cfg['macvlan']['parentInterface']}'."
+            br_detail = f"Bridge '{real_br_name}' existe e esta UP, mas sem interface fisica anexada (ponte local/NAT)."
+            br_rem = f"Para expor conteineres na LAN pela ponte, anexe '{cfg['bridge']['uplinkInterface']}' a '{real_br_name}' ou use o driver Macvlan em '{cfg['macvlan']['parentInterface']}'."
         else:
             br_status = "warn"
-            br_detail = f"Bridge '{br_name}' existe mas esta {br_info['state']}."
-            br_rem = f"Execute: sudo ip link set {br_name} up"
+            br_detail = f"Bridge '{real_br_name}' existe mas esta {active_br_info['state']}."
+            br_rem = f"Execute: sudo ip link set {real_br_name} up"
         checks.append(
             {
                 "id": "linux-bridge",
                 "category": "bridge",
-                "label": f"Bridge Linux ({br_name})",
+                "label": f"Bridge Linux ({real_br_name})",
                 "status": br_status,
                 "detail": br_detail,
                 "remediation": br_rem,
             }
+        )
+
+        # 5b. Active Bridge Connectivity Test (carrier, STP port state, gateway ping over bridge, DNS/WAN reachability)
+        checks.append(
+            test_bridge_connectivity(real_br_name, active_br_info, cfg, default_gw)
         )
     else:
         checks.append(
@@ -973,6 +1565,16 @@ def run_validations(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 "status": "error" if cfg["bridge"]["enabled"] else "warn",
                 "detail": f"Interface bridge '{br_name}' nao encontrada neste host.",
                 "remediation": "Clique em 'Aplicar e validar' para criar a bridge ou execute o script setup-network.py como root.",
+            }
+        )
+        checks.append(
+            {
+                "id": "bridge-connectivity",
+                "category": "bridge",
+                "label": f"Teste de conexao da bridge ({br_name})",
+                "status": "error" if cfg["bridge"]["enabled"] else "warn",
+                "detail": f"Teste nao executado porque a bridge '{br_name}' nao existe neste servidor.",
+                "remediation": "Crie ou selecione uma bridge existente antes de testar a conectividade.",
             }
         )
 
@@ -1143,11 +1745,18 @@ def main() -> int:
     actions: List[str] = []
 
     if args.mode in ("install", "apply"):
+        prev_bridge_name = cfg["bridge"]["name"]
         ensure_modules_and_sysctl(actions)
         allow_migrate = args.mode == "apply" and (
             args.migrate_uplink or bool(cfg["bridge"].get("migrateUplink", False))
         )
         ensure_linux_bridge(cfg, interfaces, args.mode, allow_migrate, actions)
+        # Se uma bridge existente foi reutilizada automaticamente, sincroniza o nome no arquivo salvo
+        if cfg["bridge"]["name"] != prev_bridge_name and is_root() and args.config:
+            try:
+                atomic_write_json(args.config, cfg, 0o600)
+            except OSError:
+                pass
         # Re-detect after bridge creation so subsequent steps see updated state
         interfaces = detect_interfaces()
         ensure_macvlan_host_shim(cfg, interfaces, actions)
