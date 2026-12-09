@@ -766,6 +766,7 @@ export type SystemLogCategory =
   | 'firewall'
   | 'files'
   | 'auth'
+  | 'security'
   | 'system';
 
 export interface SystemLogEntry {
@@ -928,6 +929,8 @@ export interface IpPoolOverviewResponse {
 
 export type MacvlanMode = 'bridge' | 'vepa' | 'private' | 'passthru';
 export type DefaultLxcNetworkDriver = 'bridge' | 'macvlan';
+export type HostNicMode = 'static' | 'dhcp' | 'manual' | 'bridge-port' | 'disabled';
+export type BridgeAddressMode = 'static' | 'dhcp' | 'manual';
 
 export interface HostNetworkInterfaceInfo {
   name: string;
@@ -938,6 +941,42 @@ export interface HostNetworkInterfaceInfo {
   master: string | null;
   bridgePorts: string[];
   isDefaultRoute: boolean;
+  carrier?: boolean;
+  mtu?: number | null;
+  speedMbps?: number | null;
+  duplex?: string | null;
+  driver?: string | null;
+  pciSlot?: string | null;
+  managedInInterfaces?: boolean;
+  manualInInterfaces?: boolean;
+}
+
+export interface HostNicConfig {
+  name: string;
+  mode: HostNicMode;
+  autoStart: boolean;
+  ipv4Cidr: string;
+  gateway: string;
+  dns: string;
+  mtu: number | null;
+  bridgeName: string;
+  description: string;
+}
+
+export interface LinuxBridgeConfig {
+  name: string;
+  enabled: boolean;
+  autoStart: boolean;
+  ports: string[];
+  addressMode: BridgeAddressMode;
+  ipv4Cidr: string;
+  gateway: string;
+  dns: string;
+  stp: boolean;
+  forwardDelay: number;
+  maxwait: number;
+  mtu: number | null;
+  description: string;
 }
 
 export interface BridgeDriverConfig {
@@ -976,6 +1015,9 @@ export interface NetworkDriverSetupConfig {
   defaultLxcDriver: DefaultLxcNetworkDriver;
   bridge: BridgeDriverConfig;
   macvlan: MacvlanDriverConfig;
+  hostInterfaces?: HostNicConfig[];
+  bridges?: LinuxBridgeConfig[];
+  applyHostInterfaces?: boolean;
   updateLxcDefaultConf: boolean;
   updatedAt: string;
 }
@@ -1003,6 +1045,7 @@ export interface NetworkValidationReport {
   actions: string[];
   interfaces: HostNetworkInterfaceInfo[];
   checks: NetworkValidationCheck[];
+  interfacesPreview?: string;
 }
 
 export interface NetworkSetupOverviewResponse {
@@ -1011,5 +1054,67 @@ export interface NetworkSetupOverviewResponse {
   scriptPath: string;
   configFilePath: string;
 }
+
+export type TlsCertificateSource = 'custom' | 'self-signed';
+
+export type TlsKeyAlgorithm = 'ecdsa-p256' | 'rsa-2048' | 'rsa-4096';
+
+export interface TlsCertificateInfo {
+  source: TlsCertificateSource;
+  commonName: string;
+  subject: string;
+  issuer: string;
+  serialNumber: string;
+  validFrom: string;
+  validTo: string;
+  daysRemaining: number;
+  isExpired: boolean;
+  isSelfSigned: boolean;
+  fingerprint256: string;
+  sans: string[];
+  keyType: string;
+  hasCaChain: boolean;
+  installedAt: string;
+  installedBy: string;
+}
+
+export interface TlsStatusResponse {
+  httpsEnabled: boolean;
+  httpDisabled: boolean;
+  liveProtocol: 'http' | 'https';
+  httpsPort: number;
+  httpPort: number;
+  liveSwitchSupported: boolean;
+  previewNotice: string | null;
+  tlsDir: string;
+  suggestedCommonName: string;
+  suggestedSans: string[];
+  certificate: TlsCertificateInfo | null;
+  updatedAt: string | null;
+}
+
+export interface InstallCustomTlsPayload {
+  certPem: string;
+  keyPem: string;
+  caPem?: string;
+  httpsPort?: number;
+}
+
+export interface GenerateSelfSignedTlsPayload {
+  commonName: string;
+  organization?: string;
+  validityDays?: number;
+  keyAlgorithm?: TlsKeyAlgorithm;
+  sans?: string[];
+  httpsPort?: number;
+}
+
+export interface TlsMutationResponse {
+  status: TlsStatusResponse;
+  message: string;
+  liveSwitched: boolean;
+  redirectUrl: string | null;
+}
+
 
 

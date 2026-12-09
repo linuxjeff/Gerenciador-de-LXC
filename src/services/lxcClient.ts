@@ -19,7 +19,9 @@ import type {
   FirewallDefaultPolicy,
   FirewallRule,
   FirewallStateResponse,
+  GenerateSelfSignedTlsPayload,
   HostMetricsResponse,
+  InstallCustomTlsPayload,
   IpPoolOverviewResponse,
   IpRangePool,
   LxcCachedImage,
@@ -37,6 +39,8 @@ import type {
   PullLxcImagePayload,
   SystemDiagnosticsResponse,
   SystemLogsResponse,
+  TlsMutationResponse,
+  TlsStatusResponse,
   UpdateContainerConfigPayload,
   UpdateDockerContainerPayload,
   UpdateDockerDaemonConfigPayload,
@@ -739,6 +743,45 @@ export const lxcClient = {
       method: 'POST',
       body: JSON.stringify(config ?? {}),
     });
+  },
+
+  getTlsStatus(): Promise<TlsStatusResponse> {
+    return requestJson<TlsStatusResponse>('/api/security/tls');
+  },
+
+  installCustomTls(payload: InstallCustomTlsPayload): Promise<TlsMutationResponse> {
+    return requestJson<TlsMutationResponse>('/api/security/tls/custom', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  generateSelfSignedTls(payload: GenerateSelfSignedTlsPayload): Promise<TlsMutationResponse> {
+    return requestJson<TlsMutationResponse>('/api/security/tls/self-signed', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  disableTls(): Promise<TlsMutationResponse> {
+    return requestJson<TlsMutationResponse>('/api/security/tls', {
+      method: 'DELETE',
+    });
+  },
+
+  async downloadTlsCertificateBlob(): Promise<Blob> {
+    const response = await fetch('/api/security/tls/certificate.crt', {
+      headers: buildAuthHeaders(),
+    });
+    if (response.status === 401) {
+      memoryAccessToken = null;
+      unauthorizedHandler?.();
+    }
+    if (!response.ok) {
+      const errData = (await response.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errData.error ?? `Erro HTTP ${response.status}`);
+    }
+    return response.blob();
   },
 };
 

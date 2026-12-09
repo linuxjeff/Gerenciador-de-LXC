@@ -5,7 +5,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type {
+  BridgeAddressMode,
   DefaultLxcNetworkDriver,
+  HostNicConfig,
+  HostNicMode,
+  LinuxBridgeConfig,
   MacvlanMode,
   NetworkDriverSetupConfig,
   NetworkSetupOverviewResponse,
@@ -23,6 +27,14 @@ const IPV4_CIDR_REGEX =
   /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\/(?:[1-9]|[12]\d|3[0-2])$/;
 const ALLOWED_MACVLAN_MODES = new Set<MacvlanMode>(['bridge', 'vepa', 'private', 'passthru']);
 const ALLOWED_LXC_DRIVERS = new Set<DefaultLxcNetworkDriver>(['bridge', 'macvlan']);
+const ALLOWED_HOST_NIC_MODES = new Set<HostNicMode>([
+  'static',
+  'dhcp',
+  'manual',
+  'bridge-port',
+  'disabled',
+]);
+const ALLOWED_BRIDGE_ADDRESS_MODES = new Set<BridgeAddressMode>(['static', 'dhcp', 'manual']);
 
 const SYSTEM_SBIN_PATHS = [
   '/usr/local/sbin',
@@ -119,9 +131,9 @@ function atomicWriteJson(filePath: string, payload: unknown): void {
 
 function assertIface(value: unknown, fieldLabel: string): string {
   const str = typeof value === 'string' ? value.trim() : '';
-  if (!IFACE_REGEX.test(str) || str.includes('..')) {
+  if (!IFACE_REGEX.test(str) || str.includes('..') || str === 'lo') {
     throw new NetworkSetupValidationError(
-      `${fieldLabel} inválido ("${str || 'vazio'}"). Use até 15 caracteres alfanuméricos, hífen, ponto ou sublinhado.`
+      `${fieldLabel} inválido ("${str || 'vazio'}"). Use até 15 caracteres alfanuméricos, hífen, ponto ou sublinhado (exceto "lo").`
     );
   }
   return str;
@@ -154,6 +166,22 @@ function assertRequiredIpv4(value: unknown, fieldLabel: string): string {
   return str;
 }
 
+function assertOptionalDnsList(value: unknown, fieldLabel: string): string {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!raw) return '';
+  const tokens = raw.split(/[\s,;]+/).filter(Boolean);
+  const unique: string[] = [];
+  for (const token of tokens) {
+    if (!IPV4_REGEX.test(token)) {
+      throw new NetworkSetupValidationError(
+        `${fieldLabel} inválido ("${token}"). Informe um ou mais IPv4 separados por espaço (ex.: 1.1.1.1 8.8.8.8).`
+      );
+    }
+    if (!unique.includes(token)) unique.push(token);
+  }
+  return unique.join(' ');
+}
+
 function assertOptionalCidr(value: unknown, fieldLabel: string): string {
   const str = typeof value === 'string' ? value.trim() : '';
   if (!str) return '';
@@ -171,6 +199,170 @@ function assertRequiredCidr(value: unknown, fieldLabel: string): string {
     throw new NetworkSetupValidationError(`${fieldLabel} é obrigatório (ex.: 10.0.0.0/16).`);
   }
   return str;
+}
+
+function assertOptionalMtu(value: unknown, fieldLabel: string): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  if (!Number.isInteger(num) || num < 576 || num > 9000) {
+    throw new NetworkSetupValidationError(`${fieldLabel} deve ser um inteiro entre 576 e 9000.`);
+  }
+  return num;
+}
+
+function sanitizeDescription(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80);
+}
+
+function validateBridgesList(rawList: unknown): LinuxBridgeConfig[] {
+  if (!Array.isArray(rawList)) return [];
+  const bridges: LinuxBridgeConfig[] = [];
+  const seenNames = new Set<string>();
+  const portOwner = new Map<string, string>();
+
+  for (const rawItem of rawList) {
+    if (!rawItem || typeof rawItem !== 'object') {
+      throw new NetworkSetupValidationError('Entrada de bridge Linux inválida.');
+    }
+    const item = rawItem as Record<string, unknown>;
+    const name = assertIface(item.name, 'Nome da bridge');
+    if (seenNames.has(name)) {
+      throw new NetworkSetupValidationError(`Nome de bridge duplicado: "${name}".`);
+    }
+    seenNames.add(name);
+
+    const addressMode = String(item.addressMode ?? 'static').trim().toLowerCase() as BridgeAddressMode;
+    if (!ALLOWED_BRIDGE_ADDRESS_MODES.has(addressMode)) {
+      throw new NetworkSetupValidationError(
+        `Modo de endereçamento inválido na bridge "${name}". Use static, dhcp ou manual.`
+      );
+    }
+
+    const rawPorts = Array.isArray(item.ports) ? item.ports : [];
+    const ports: string[] = [];
+    for (const rawPort of rawPorts) {
+      const port = assertIface(rawPort, `Porta da bridge ${name}`);
+      if (port === name) {
+        throw new NetworkSetupValidationError(`A bridge "${name}" não pode ser porta de si mesma.`);
+      }
+      if (!ports.includes(port)) {
+        const existingOwner = portOwner.get(port);
+        if (existingOwner && existingOwner !== name && Boolean(item.enabled ?? true)) {
+          throw new NetworkSetupValidationError(
+            `A placa "${port}" está vinculada simultaneamente às bridges "${existingOwner}" e "${name}". Vincule cada placa a apenas uma bridge.`
+          );
+        }
+        if (Boolean(item.enabled ?? true)) {
+          portOwner.set(port, name);
+        }
+        ports.push(port);
+      }
+    }
+
+    const ipv4Cidr = assertOptionalCidr(item.ipv4Cidr ?? '', `IPv4/CIDR da bridge ${name}`);
+    if (addressMode === 'static' && Boolean(item.enabled ?? true) && !ipv4Cidr) {
+      throw new NetworkSetupValidationError(
+        `A bridge "${name}" em modo estático requer um endereço IPv4/CIDR (ex.: 10.0.5.0/16).`
+      );
+    }
+    const gateway = assertOptionalIpv4(item.gateway ?? '', `Gateway da bridge ${name}`);
+    const dns = assertOptionalDnsList(item.dns ?? '', `DNS da bridge ${name}`);
+
+    const forwardDelay = Number(item.forwardDelay ?? 0);
+    if (!Number.isInteger(forwardDelay) || forwardDelay < 0 || forwardDelay > 30) {
+      throw new NetworkSetupValidationError(
+        `Forward delay da bridge "${name}" deve ser um inteiro entre 0 e 30.`
+      );
+    }
+
+    const maxwait = Number(item.maxwait ?? 0);
+    if (!Number.isInteger(maxwait) || maxwait < 0 || maxwait > 30) {
+      throw new NetworkSetupValidationError(
+        `bridge_maxwait da bridge "${name}" deve ser um inteiro entre 0 e 30.`
+      );
+    }
+
+    bridges.push({
+      name,
+      enabled: Boolean(item.enabled ?? true),
+      autoStart: Boolean(item.autoStart ?? true),
+      ports,
+      addressMode,
+      ipv4Cidr: addressMode === 'static' ? ipv4Cidr : '',
+      gateway: addressMode === 'static' ? gateway : '',
+      dns: addressMode === 'static' ? dns : '',
+      stp: Boolean(item.stp ?? false),
+      forwardDelay,
+      maxwait,
+      mtu: assertOptionalMtu(item.mtu, `MTU da bridge ${name}`),
+      description: sanitizeDescription(item.description),
+    });
+  }
+
+  return bridges;
+}
+
+function validateHostInterfacesList(
+  rawList: unknown,
+  bridges: LinuxBridgeConfig[]
+): HostNicConfig[] {
+  if (!Array.isArray(rawList)) return [];
+  const nics: HostNicConfig[] = [];
+  const seenNames = new Set<string>();
+  const bridgeNames = new Set(bridges.map((b) => b.name));
+
+  for (const rawItem of rawList) {
+    if (!rawItem || typeof rawItem !== 'object') {
+      throw new NetworkSetupValidationError('Entrada de placa de rede inválida.');
+    }
+    const item = rawItem as Record<string, unknown>;
+    const name = assertIface(item.name, 'Nome da placa de rede');
+    if (seenNames.has(name)) {
+      throw new NetworkSetupValidationError(`Placa de rede duplicada na configuração: "${name}".`);
+    }
+    seenNames.add(name);
+
+    const mode = String(item.mode ?? 'manual').trim().toLowerCase() as HostNicMode;
+    if (!ALLOWED_HOST_NIC_MODES.has(mode)) {
+      throw new NetworkSetupValidationError(
+        `Modo inválido na placa "${name}". Use static, dhcp, manual, bridge-port ou disabled.`
+      );
+    }
+
+    let bridgeName = '';
+    if (mode === 'bridge-port') {
+      bridgeName = assertIface(item.bridgeName, `Bridge de destino da placa ${name}`);
+      if (bridges.length > 0 && !bridgeNames.has(bridgeName)) {
+        throw new NetworkSetupValidationError(
+          `A placa "${name}" aponta para a bridge "${bridgeName}", que não existe na lista de bridges.`
+        );
+      }
+    }
+
+    const ipv4Cidr =
+      mode === 'static'
+        ? assertRequiredCidr(item.ipv4Cidr ?? '', `IPv4/CIDR da placa ${name}`)
+        : '';
+    const gateway =
+      mode === 'static' ? assertOptionalIpv4(item.gateway ?? '', `Gateway da placa ${name}`) : '';
+    const dns =
+      mode === 'static' ? assertOptionalDnsList(item.dns ?? '', `DNS da placa ${name}`) : '';
+
+    nics.push({
+      name,
+      mode,
+      autoStart: mode === 'disabled' ? false : Boolean(item.autoStart ?? true),
+      ipv4Cidr,
+      gateway,
+      dns,
+      mtu: assertOptionalMtu(item.mtu, `MTU da placa ${name}`),
+      bridgeName,
+      description: sanitizeDescription(item.description),
+    });
+  }
+
+  return nics;
 }
 
 function validateConfigPayload(raw: unknown): NetworkDriverSetupConfig {
@@ -202,8 +394,40 @@ function validateConfigPayload(raw: unknown): NetworkDriverSetupConfig {
     throw new NetworkSetupValidationError('Forward delay da bridge deve ser um número inteiro entre 0 e 30.');
   }
 
-  const bridgeName = assertIface(rawBridge.name ?? 'br0', 'Nome da bridge');
-  const uplinkInterface = assertIface(rawBridge.uplinkInterface ?? 'eth0', 'Interface uplink da bridge');
+  const validatedBridges = Array.isArray(obj.bridges) ? validateBridgesList(obj.bridges) : undefined;
+  const validatedHostInterfaces = Array.isArray(obj.hostInterfaces)
+    ? validateHostInterfacesList(obj.hostInterfaces, validatedBridges ?? [])
+    : undefined;
+
+  // Keep bridge ports & hostInterfaces synchronized when both are supplied
+  if (validatedBridges && validatedHostInterfaces) {
+    const bridgeMap = new Map(validatedBridges.map((b) => [b.name, b]));
+    for (const nic of validatedHostInterfaces) {
+      if (nic.mode === 'bridge-port' && nic.bridgeName) {
+        const target = bridgeMap.get(nic.bridgeName);
+        if (target && !target.ports.includes(nic.name)) {
+          target.ports.push(nic.name);
+        }
+      } else {
+        for (const brItem of validatedBridges) {
+          brItem.ports = brItem.ports.filter((p) => p !== nic.name);
+        }
+      }
+    }
+  }
+
+  const primaryBridgeFromList =
+    validatedBridges?.find((b) => b.enabled && b.name === String(rawBridge.name ?? '')) ??
+    validatedBridges?.find((b) => b.enabled);
+
+  const bridgeName = assertIface(
+    primaryBridgeFromList?.name ?? rawBridge.name ?? 'br0',
+    'Nome da bridge'
+  );
+  const uplinkInterface = assertIface(
+    primaryBridgeFromList?.ports[0] ?? rawBridge.uplinkInterface ?? 'eth0',
+    'Interface uplink da bridge'
+  );
   const parentInterface = assertIface(
     rawMacvlan.parentInterface ?? uplinkInterface,
     'Interface pai do Macvlan'
@@ -216,8 +440,15 @@ function validateConfigPayload(raw: unknown): NetworkDriverSetupConfig {
     );
   }
 
-  const bridgeGateway = assertRequiredIpv4(rawBridge.gateway ?? '10.0.0.1', 'Gateway da bridge');
-  const bridgeDns = assertOptionalIpv4(rawBridge.dns ?? bridgeGateway, 'DNS da bridge') || bridgeGateway;
+  const bridgeGateway = assertRequiredIpv4(
+    primaryBridgeFromList?.gateway || rawBridge.gateway || '10.0.0.1',
+    'Gateway da bridge'
+  );
+  const bridgeDns =
+    assertOptionalDnsList(
+      primaryBridgeFromList?.dns || rawBridge.dns || '1.1.1.1 8.8.8.8',
+      'DNS da bridge'
+    ) || '1.1.1.1 8.8.8.8';
   const macvlanGateway = assertRequiredIpv4(rawMacvlan.gateway ?? bridgeGateway, 'Gateway do Macvlan');
 
   return {
@@ -227,12 +458,17 @@ function validateConfigPayload(raw: unknown): NetworkDriverSetupConfig {
       enabled: Boolean(rawBridge.enabled ?? true),
       name: bridgeName,
       uplinkInterface,
-      ipv4Cidr: assertOptionalCidr(rawBridge.ipv4Cidr ?? '', 'IPv4/CIDR da bridge'),
+      ipv4Cidr: assertOptionalCidr(
+        primaryBridgeFromList?.addressMode === 'static'
+          ? primaryBridgeFromList.ipv4Cidr
+          : (rawBridge.ipv4Cidr ?? ''),
+        'IPv4/CIDR da bridge'
+      ),
       gateway: bridgeGateway,
       dns: bridgeDns,
-      stp: Boolean(rawBridge.stp ?? false),
-      forwardDelay: forwardDelayNum,
-      migrateUplink: Boolean(rawBridge.migrateUplink ?? false),
+      stp: Boolean(primaryBridgeFromList?.stp ?? rawBridge.stp ?? false),
+      forwardDelay: primaryBridgeFromList?.forwardDelay ?? forwardDelayNum,
+      migrateUplink: Boolean(rawBridge.migrateUplink ?? true),
       persistConfig: Boolean(rawBridge.persistConfig ?? true),
       dockerBridgeName: assertDockerNetName(
         rawBridge.dockerBridgeName ?? 'lxc-bridge',
@@ -264,6 +500,9 @@ function validateConfigPayload(raw: unknown): NetworkDriverSetupConfig {
       ipRange: assertOptionalCidr(rawMacvlan.ipRange ?? '', 'Faixa IP Docker Macvlan'),
       auxHostIp: assertOptionalIpv4(rawMacvlan.auxHostIp ?? '', 'IP auxiliar reservado do host'),
     },
+    hostInterfaces: validatedHostInterfaces,
+    bridges: validatedBridges,
+    applyHostInterfaces: Boolean(obj.applyHostInterfaces ?? false),
     updateLxcDefaultConf: Boolean(obj.updateLxcDefaultConf ?? true),
     updatedAt: new Date().toISOString(),
   };
@@ -271,7 +510,7 @@ function validateConfigPayload(raw: unknown): NetworkDriverSetupConfig {
 
 async function runPythonScript(
   mode: 'validate' | 'apply',
-  options?: { migrateUplink?: boolean }
+  options?: { migrateUplink?: boolean; applyHostInterfaces?: boolean }
 ): Promise<{ config: NetworkDriverSetupConfig; report: NetworkValidationReport }> {
   const scriptPath = resolveScriptPath();
   const configPath = resolveConfigFilePath();
@@ -297,11 +536,14 @@ async function runPythonScript(
   if (mode === 'apply' && options?.migrateUplink) {
     args.push('--migrate-uplink');
   }
+  if (mode === 'apply' && options?.applyHostInterfaces) {
+    args.push('--apply-host-interfaces');
+  }
 
   try {
     const { stdout } = await execFileAsync('python3', args, {
       env: getSystemExecEnv(),
-      timeout: 30000,
+      timeout: 35000,
       maxBuffer: 4 * 1024 * 1024,
     });
     const parsed = JSON.parse(stdout) as {
@@ -342,11 +584,13 @@ export const networkSetupService = {
     const configPath = resolveConfigFilePath();
     atomicWriteJson(configPath, validated);
 
+    const nicCount = validated.hostInterfaces?.length ?? 0;
+    const bridgeCount = validated.bridges?.length ?? 1;
     systemLogService.record({
       level: 'info',
       category: 'system',
       source: 'networkSetupService.saveConfig',
-      message: `Configuração de rede salva (driver padrão: ${validated.defaultLxcDriver}, bridge: ${validated.bridge.name}, macvlan pai: ${validated.macvlan.parentInterface}).`,
+      message: `Configuração de rede salva (${nicCount} placa(s), ${bridgeCount} bridge(s), driver padrão: ${validated.defaultLxcDriver}, bridge principal: ${validated.bridge.name}).`,
     });
 
     const { config, report } = await runPythonScript('validate');
@@ -364,7 +608,7 @@ export const networkSetupService = {
       level: report.overallStatus === 'error' ? 'warn' : 'info',
       category: 'system',
       source: 'networkSetupService.validate',
-      message: `Validação de rede Bridge & Macvlan concluída em ${os.hostname()}: status=${report.overallStatus} (${report.checks.filter((c) => c.status === 'ok').length}/${report.checks.length} OK).`,
+      message: `Validação de placas e redes concluída em ${os.hostname()}: status=${report.overallStatus} (${report.checks.filter((c) => c.status === 'ok').length}/${report.checks.length} OK).`,
     });
     return {
       config,
@@ -377,22 +621,33 @@ export const networkSetupService = {
   async apply(payload?: unknown): Promise<NetworkSetupOverviewResponse> {
     const configPath = resolveConfigFilePath();
     let migrateUplink = false;
+    let applyHostInterfaces = false;
 
     if (payload && typeof payload === 'object' && 'bridge' in (payload as Record<string, unknown>)) {
       const validated = validateConfigPayload(payload);
       atomicWriteJson(configPath, validated);
       migrateUplink = validated.bridge.migrateUplink;
-    } else if (payload && typeof payload === 'object' && 'migrateUplink' in (payload as Record<string, unknown>)) {
-      migrateUplink = Boolean((payload as Record<string, unknown>).migrateUplink);
+      applyHostInterfaces = Boolean(
+        validated.applyHostInterfaces ||
+          (validated.hostInterfaces && validated.hostInterfaces.length > 0) ||
+          (validated.bridges && validated.bridges.length > 0)
+      );
+    } else if (payload && typeof payload === 'object') {
+      const p = payload as Record<string, unknown>;
+      if ('migrateUplink' in p) migrateUplink = Boolean(p.migrateUplink);
+      if ('applyHostInterfaces' in p) applyHostInterfaces = Boolean(p.applyHostInterfaces);
     }
 
-    const { config, report } = await runPythonScript('apply', { migrateUplink });
+    const { config, report } = await runPythonScript('apply', {
+      migrateUplink,
+      applyHostInterfaces,
+    });
 
     systemLogService.record({
       level: report.overallStatus === 'error' ? 'warn' : 'info',
       category: 'system',
       source: 'networkSetupService.apply',
-      message: `Provisionamento Bridge & Macvlan aplicado (${report.actions.length} ação(ões), status=${report.overallStatus}).`,
+      message: `Provisionamento de rede aplicado (${report.actions.length} ação(ões), modo=${applyHostInterfaces ? 'multi-placa' : 'bridge'}, status=${report.overallStatus}).`,
       details: report.actions.length > 0 ? { actions: report.actions } : undefined,
     });
 

@@ -1,6 +1,8 @@
 import express from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { AuthError, authService, canAccessContainer } from './src/server/authService.ts';
@@ -24,9 +26,17 @@ import {
   attachHostTerminalSession,
   attachTerminalSession,
 } from './src/server/terminalService.ts';
+import {
+  TlsValidationError,
+  tlsService,
+  type ActiveTlsCredentials,
+} from './src/server/tlsService.ts';
 import type { AuthUser, FileTargetKind, PermissionKey, SystemLogCategory } from './src/types/lxc.ts';
 
 const PORT = Number(process.env.LXC_PANEL_PORT) || 3000;
+const LIVE_TLS_SWITCH =
+  process.env.LXC_TLS_LIVE_SWITCH === 'true' ||
+  (process.env.NODE_ENV === 'production' && process.env.LXC_TLS_PREVIEW_ONLY !== 'true');
 const RELEASE_DIR = path.resolve(process.cwd(), 'release');
 const DEFAULT_DEB_FILENAME = 'gerenciador-lxc_1.3.0_all.deb';
 
@@ -177,10 +187,102 @@ function enforceFileScope(
   return true;
 }
 
+function requireGlobalAdmin(
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const user = req.authUser;
+  if (!user) {
+    res.status(401).json({ error: 'Sessão expirada ou não autenticada.' });
+    return;
+  }
+  if (!user.permissions.usersManage || user.allowedContainers !== null) {
+    res.status(403).json({
+      error: 'Apenas administradores globais podem gerenciar certificados HTTPS/TLS.',
+    });
+    return;
+  }
+  next();
+}
+
+const SAFE_REDIRECT_HOST_REGEX =
+  /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+
+function buildRedirectUrl(
+  req: express.Request,
+  protocol: 'http' | 'https',
+  port: number
+): string {
+  const rawHost = (req.hostname || '').trim().replace(/^\[|\]$/g, '');
+  let host = 'gerenciado-lxc.local';
+  if (rawHost && (net.isIP(rawHost) !== 0 || SAFE_REDIRECT_HOST_REGEX.test(rawHost))) {
+    host = net.isIP(rawHost) === 6 ? `[${rawHost}]` : rawHost;
+  }
+  const isDefaultPort =
+    (protocol === 'https' && port === 443) || (protocol === 'http' && port === 80);
+  return `${protocol}://${host}${isDefaultPort ? '' : `:${port}`}/`;
+}
+
+function listenServer(server: http.Server | https.Server, port: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onError = (err: NodeJS.ErrnoException) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, '0.0.0.0');
+  });
+}
+
+function closeServerGracefully(server: http.Server | https.Server | null): Promise<void> {
+  if (!server) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const timeout = setTimeout(finish, 2000);
+    try {
+      server.close(() => {
+        clearTimeout(timeout);
+        finish();
+      });
+      if (typeof server.closeIdleConnections === 'function') {
+        server.closeIdleConnections();
+      }
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
+    } catch {
+      clearTimeout(timeout);
+      finish();
+    }
+  });
+}
+
 async function startServer() {
   const app = express();
-  const httpServer = http.createServer(app);
+  let activeServer: http.Server | https.Server | null = null;
+  let activePort = PORT;
+  let tlsSwitchInProgress = false;
+
   app.use(express.json({ limit: '1mb' }));
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'same-origin');
+    if (req.secure || tlsService.getLiveProtocol() === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
 
   app.use((req: AuthenticatedRequest, res, next) => {
     const urlPath = req.path || req.originalUrl || '';
@@ -229,9 +331,11 @@ async function startServer() {
             ? 'firewall'
             : urlPath.startsWith('/api/files')
               ? 'files'
-              : urlPath.startsWith('/api/auth') || urlPath.startsWith('/api/users')
-                ? 'auth'
-                : 'api';
+              : urlPath.startsWith('/api/security')
+                ? 'security'
+                : urlPath.startsWith('/api/auth') || urlPath.startsWith('/api/users')
+                  ? 'auth'
+                  : 'api';
 
       const level = status >= 500 ? 'error' : status >= 400 ? 'warn' : isMutation ? 'info' : 'debug';
 
@@ -416,7 +520,7 @@ async function startServer() {
 
   app.get('/api/host/metrics', requireAuth, requirePermission('hostView'), async (_req, res) => {
     try {
-      const metrics = await hostService.getHostMetrics(PORT);
+      const metrics = await hostService.getHostMetrics(activePort);
       res.json(metrics);
     } catch (error) {
       const message =
@@ -1878,158 +1982,507 @@ async function startServer() {
     }
   );
 
+  const terminalWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 64 * 1024,
+  });
+
+  const attachTerminalUpgrades = (targetServer: http.Server | https.Server) => {
+    const existingUpgradeListeners = targetServer.listeners('upgrade').slice();
+    targetServer.removeAllListeners('upgrade');
+
+    targetServer.on('upgrade', (req, socket, head) => {
+      const parsedUrl = new URL(req.url || '/', 'http://localhost');
+      const containerMatch = parsedUrl.pathname.match(/^\/api\/containers\/([^/]+)\/terminal$/);
+      const dockerMatch = parsedUrl.pathname.match(/^\/api\/docker\/containers\/([^/]+)\/terminal$/);
+      const isHostTerminal = parsedUrl.pathname === '/api/host/terminal';
+
+      if (!containerMatch && !dockerMatch && !isHostTerminal) {
+        for (const listener of existingUpgradeListeners) {
+          (listener as (...args: unknown[]) => void).call(targetServer, req, socket, head);
+        }
+        return;
+      }
+
+      const originHeader = req.headers.origin;
+      if (originHeader) {
+        try {
+          const originHost = new URL(originHeader).host;
+          const forwardedHost = String(req.headers['x-forwarded-host'] ?? '')
+            .split(',')[0]
+            .trim();
+          const hostHeader = String(req.headers.host ?? '').trim();
+          if (originHost !== forwardedHost && originHost !== hostHeader) {
+            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+        } catch {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      }
+
+      const ticketParam = parsedUrl.searchParams.get('ticket');
+      const authHeader = req.headers.authorization;
+      const headerBearer =
+        typeof authHeader === 'string'
+          ? authHeader.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || null
+          : null;
+
+      const authedUser =
+        authService.consumeWsTicket(ticketParam) ||
+        authService.verifyBearerToken(headerBearer);
+
+      if (!authedUser) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      if (authedUser.passwordChangeRequired) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      const requiredWsPerm: PermissionKey = isHostTerminal
+        ? 'hostTerminal'
+        : dockerMatch
+          ? 'dockerTerminal'
+          : 'containersTerminal';
+      if (!authedUser.permissions[requiredWsPerm]) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      const cols = Number(parsedUrl.searchParams.get('cols')) || 80;
+      const rows = Number(parsedUrl.searchParams.get('rows')) || 24;
+
+      if (isHostTerminal) {
+        if (authedUser.allowedContainers !== null) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        terminalWss.handleUpgrade(req, socket, head, (ws) => {
+          void attachHostTerminalSession(ws, cols, rows, activePort);
+        });
+        return;
+      }
+
+      if (dockerMatch) {
+        const dockerName = decodeURIComponent(dockerMatch[1]);
+        terminalWss.handleUpgrade(req, socket, head, (ws) => {
+          void attachDockerTerminalSession(ws, dockerName, cols, rows);
+        });
+        return;
+      }
+
+      const containerName = decodeURIComponent(containerMatch![1]);
+      if (!canAccessContainer(authedUser, containerName)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      terminalWss.handleUpgrade(req, socket, head, (ws) => {
+        void attachTerminalSession(ws, containerName, cols, rows);
+      });
+    });
+  };
+
+  const createHttpsServerFromCreds = (creds: ActiveTlsCredentials): https.Server => {
+    const server = https.createServer(
+      {
+        key: creds.key,
+        cert: creds.cert,
+        ...(creds.ca ? { ca: creds.ca } : {}),
+        minVersion: 'TLSv1.2',
+      },
+      app
+    );
+    attachTerminalUpgrades(server);
+    return server;
+  };
+
+  const prepareSwitchToHttps = async (
+    creds: ActiveTlsCredentials
+  ): Promise<{ liveSwitched: boolean; finalize: (() => void) | null }> => {
+    if (!LIVE_TLS_SWITCH) {
+      return { liveSwitched: false, finalize: null };
+    }
+
+    // Hot-swap certificate in-place when already running HTTPS on the same port
+    if (activeServer instanceof https.Server && activePort === creds.httpsPort) {
+      activeServer.setSecureContext({
+        key: creds.key,
+        cert: creds.cert,
+        ...(creds.ca ? { ca: creds.ca } : {}),
+        minVersion: 'TLSv1.2',
+      });
+      tlsService.setLiveProtocol('https');
+      mdnsService.setEndpoint('https', creds.httpsPort);
+      return { liveSwitched: true, finalize: null };
+    }
+
+    // Switching across ports (standard: HTTP 80 -> HTTPS 443, or HTTP -> new HTTPS port)
+    if (creds.httpsPort !== activePort) {
+      const nextHttpsServer = createHttpsServerFromCreds(creds);
+      try {
+        await listenServer(nextHttpsServer, creds.httpsPort);
+      } catch (err) {
+        const e = err as NodeJS.ErrnoException;
+        const reason =
+          e.code === 'EADDRINUSE'
+            ? `A porta HTTPS ${creds.httpsPort} já está em uso por outro processo.`
+            : e.code === 'EACCES'
+              ? `Sem permissão para abrir a porta HTTPS ${creds.httpsPort} (execute como root ou escolha porta >= 1024).`
+              : e.message || String(err);
+        throw new TlsValidationError(reason, 400);
+      }
+
+      const previousServer = activeServer;
+      activeServer = nextHttpsServer;
+      activePort = creds.httpsPort;
+      tlsService.setLiveProtocol('https');
+      mdnsService.setEndpoint('https', creds.httpsPort);
+
+      return {
+        liveSwitched: true,
+        finalize: () => {
+          void closeServerGracefully(previousServer).then(() => {
+            console.log(
+              `[TLS] HTTPS ativo na porta ${creds.httpsPort}. Servidor HTTP comum encerrado.`
+            );
+          });
+        },
+      };
+    }
+
+    // Same-port HTTP -> HTTPS transition: close HTTP after JSON response flushes, then bind HTTPS
+    const previousServer = activeServer;
+    return {
+      liveSwitched: true,
+      finalize: () => {
+        void (async () => {
+          await closeServerGracefully(previousServer);
+          const nextHttpsServer = createHttpsServerFromCreds(creds);
+          try {
+            await listenServer(nextHttpsServer, creds.httpsPort);
+            activeServer = nextHttpsServer;
+            activePort = creds.httpsPort;
+            tlsService.setLiveProtocol('https');
+            mdnsService.setEndpoint('https', creds.httpsPort);
+            console.log(
+              `[TLS] HTTPS ativo na porta ${creds.httpsPort}. Servidor HTTP comum encerrado.`
+            );
+          } catch (err) {
+            console.error('[TLS] Falha ao iniciar HTTPS na mesma porta; restaurando HTTP:', err);
+            const fallbackHttp = http.createServer(app);
+            attachTerminalUpgrades(fallbackHttp);
+            await listenServer(fallbackHttp, PORT);
+            activeServer = fallbackHttp;
+            activePort = PORT;
+            tlsService.setLiveProtocol('http');
+            mdnsService.setEndpoint('http', PORT);
+          }
+        })();
+      },
+    };
+  };
+
+  const prepareSwitchToHttp = async (): Promise<{
+    liveSwitched: boolean;
+    finalize: (() => void) | null;
+  }> => {
+    if (!LIVE_TLS_SWITCH || !(activeServer instanceof https.Server)) {
+      return { liveSwitched: false, finalize: null };
+    }
+
+    if (PORT !== activePort) {
+      const nextHttpServer = http.createServer(app);
+      attachTerminalUpgrades(nextHttpServer);
+      await listenServer(nextHttpServer, PORT);
+      const previousServer = activeServer;
+      activeServer = nextHttpServer;
+      activePort = PORT;
+      tlsService.setLiveProtocol('http');
+      mdnsService.setEndpoint('http', PORT);
+      return {
+        liveSwitched: true,
+        finalize: () => {
+          void closeServerGracefully(previousServer).then(() => {
+            console.log(`[TLS] HTTPS desativado. Servidor HTTP reativado na porta ${PORT}.`);
+          });
+        },
+      };
+    }
+
+    const previousServer = activeServer;
+    return {
+      liveSwitched: true,
+      finalize: () => {
+        void (async () => {
+          await closeServerGracefully(previousServer);
+          const nextHttpServer = http.createServer(app);
+          attachTerminalUpgrades(nextHttpServer);
+          await listenServer(nextHttpServer, PORT);
+          activeServer = nextHttpServer;
+          activePort = PORT;
+          tlsService.setLiveProtocol('http');
+          mdnsService.setEndpoint('http', PORT);
+          console.log(`[TLS] HTTPS desativado. Servidor HTTP reativado na porta ${PORT}.`);
+        })();
+      },
+    };
+  };
+
+  // HTTPS / TLS Certificate Management (strictly global administrators)
+  app.get('/api/security/tls', requireAuth, requireGlobalAdmin, (_req, res) => {
+    res.json(tlsService.getStatus());
+  });
+
+  app.get('/api/security/tls/certificate.crt', requireAuth, requireGlobalAdmin, (_req, res) => {
+    const cert = tlsService.getPublicCertificatePem();
+    if (!cert) {
+      res.status(404).json({ error: 'Nenhum certificado HTTPS ativo para download.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/x-x509-ca-cert; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${cert.filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(cert.pem);
+  });
+
+  app.post(
+    '/api/security/tls/custom',
+    requireAuth,
+    requireGlobalAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      if (tlsSwitchInProgress) {
+        res.status(409).json({
+          error: 'Já existe uma atualização de certificado TLS em andamento. Aguarde alguns segundos.',
+        });
+        return;
+      }
+      tlsSwitchInProgress = true;
+      try {
+        tlsService.installCustomCertificate(req.body ?? {}, req.authUser!.username);
+        const creds = tlsService.getActiveCredentials();
+        if (!creds) {
+          throw new TlsValidationError('Falha ao carregar o certificado recém-instalado.', 500);
+        }
+
+        const transition = await prepareSwitchToHttps(creds);
+        const updatedStatus = tlsService.getStatus();
+        const redirectUrl = transition.liveSwitched
+          ? buildRedirectUrl(req, 'https', creds.httpsPort)
+          : null;
+
+        if (transition.finalize) {
+          res.on('finish', () => {
+            setTimeout(() => {
+              transition.finalize?.();
+            }, 150);
+          });
+        }
+
+        res.json({
+          status: updatedStatus,
+          liveSwitched: transition.liveSwitched,
+          redirectUrl,
+          message: transition.liveSwitched
+            ? `Certificado instalado com sucesso! O HTTP comum foi desativado e o painel agora responde somente em HTTPS na porta ${creds.httpsPort}.`
+            : `Certificado instalado e validado com sucesso (porta HTTPS ${creds.httpsPort}). Em produção (Debian 13), o HTTP comum é desativado automaticamente.`,
+        });
+      } catch (error) {
+        if (error instanceof TlsValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao instalar certificado TLS.';
+        res.status(500).json({ error: message });
+      } finally {
+        tlsSwitchInProgress = false;
+      }
+    }
+  );
+
+  app.post(
+    '/api/security/tls/self-signed',
+    requireAuth,
+    requireGlobalAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      if (tlsSwitchInProgress) {
+        res.status(409).json({
+          error: 'Já existe uma atualização de certificado TLS em andamento. Aguarde alguns segundos.',
+        });
+        return;
+      }
+      tlsSwitchInProgress = true;
+      try {
+        await tlsService.generateSelfSignedCertificate(req.body ?? {}, req.authUser!.username);
+        const creds = tlsService.getActiveCredentials();
+        if (!creds) {
+          throw new TlsValidationError('Falha ao carregar o certificado autoassinado gerado.', 500);
+        }
+
+        const transition = await prepareSwitchToHttps(creds);
+        const updatedStatus = tlsService.getStatus();
+        const redirectUrl = transition.liveSwitched
+          ? buildRedirectUrl(req, 'https', creds.httpsPort)
+          : null;
+
+        if (transition.finalize) {
+          res.on('finish', () => {
+            setTimeout(() => {
+              transition.finalize?.();
+            }, 150);
+          });
+        }
+
+        res.json({
+          status: updatedStatus,
+          liveSwitched: transition.liveSwitched,
+          redirectUrl,
+          message: transition.liveSwitched
+            ? `Certificado autoassinado gerado e ativado! O HTTP comum foi desativado e o painel agora responde somente em HTTPS na porta ${creds.httpsPort}.`
+            : `Certificado autoassinado gerado e validado com sucesso (porta HTTPS ${creds.httpsPort}). Em produção (Debian 13), o HTTP comum é desativado automaticamente.`,
+        });
+      } catch (error) {
+        if (error instanceof TlsValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao gerar certificado autoassinado.';
+        res.status(500).json({ error: message });
+      } finally {
+        tlsSwitchInProgress = false;
+      }
+    }
+  );
+
+  app.delete(
+    '/api/security/tls',
+    requireAuth,
+    requireGlobalAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      if (tlsSwitchInProgress) {
+        res.status(409).json({
+          error: 'Já existe uma atualização de certificado TLS em andamento. Aguarde alguns segundos.',
+        });
+        return;
+      }
+      tlsSwitchInProgress = true;
+      try {
+        tlsService.disableTls(req.authUser!.username);
+        const transition = await prepareSwitchToHttp();
+        const updatedStatus = tlsService.getStatus();
+        const redirectUrl = transition.liveSwitched ? buildRedirectUrl(req, 'http', PORT) : null;
+
+        if (transition.finalize) {
+          res.on('finish', () => {
+            setTimeout(() => {
+              transition.finalize?.();
+            }, 150);
+          });
+        }
+
+        res.json({
+          status: updatedStatus,
+          liveSwitched: transition.liveSwitched,
+          redirectUrl,
+          message: transition.liveSwitched
+            ? `Certificado removido. O servidor voltou para HTTP comum na porta ${PORT}.`
+            : 'Certificado removido com sucesso.',
+        });
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao remover certificado HTTPS.';
+        res.status(500).json({ error: message });
+      } finally {
+        tlsSwitchInProgress = false;
+      }
+    }
+  );
+
+  const initialTlsCreds = LIVE_TLS_SWITCH ? tlsService.getActiveCredentials() : null;
+
   if (process.env.NODE_ENV !== 'production') {
+    const devHttpServer = http.createServer(app);
+    activeServer = devHttpServer;
+    activePort = PORT;
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        ws: { server: httpServer },
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        ws: { server: devHttpServer },
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: devHttpServer },
       },
       appType: 'spa',
     });
     app.use(vite.middlewares);
+    attachTerminalUpgrades(devHttpServer);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
+
+    if (initialTlsCreds) {
+      activeServer = createHttpsServerFromCreds(initialTlsCreds);
+      activePort = initialTlsCreds.httpsPort;
+    } else {
+      const prodHttpServer = http.createServer(app);
+      attachTerminalUpgrades(prodHttpServer);
+      activeServer = prodHttpServer;
+      activePort = PORT;
+    }
   }
 
-  const terminalWss = new WebSocketServer({
-    noServer: true,
-    maxPayload: 64 * 1024,
+  const initialProtocol: 'http' | 'https' = activeServer instanceof https.Server ? 'https' : 'http';
+  tlsService.configureRuntime({
+    httpPort: PORT,
+    liveProtocol: initialProtocol,
+    liveSwitchSupported: LIVE_TLS_SWITCH,
   });
 
-  const existingUpgradeListeners = httpServer.listeners('upgrade').slice();
-  httpServer.removeAllListeners('upgrade');
-
-  httpServer.on('upgrade', (req, socket, head) => {
-    const parsedUrl = new URL(req.url || '/', 'http://localhost');
-    const containerMatch = parsedUrl.pathname.match(/^\/api\/containers\/([^/]+)\/terminal$/);
-    const dockerMatch = parsedUrl.pathname.match(/^\/api\/docker\/containers\/([^/]+)\/terminal$/);
-    const isHostTerminal = parsedUrl.pathname === '/api/host/terminal';
-
-    if (!containerMatch && !dockerMatch && !isHostTerminal) {
-      for (const listener of existingUpgradeListeners) {
-        (listener as (...args: unknown[]) => void).call(httpServer, req, socket, head);
-      }
-      return;
-    }
-
-    const originHeader = req.headers.origin;
-    if (originHeader) {
-      try {
-        const originHost = new URL(originHeader).host;
-        const forwardedHost = String(req.headers['x-forwarded-host'] ?? '')
-          .split(',')[0]
-          .trim();
-        const hostHeader = String(req.headers.host ?? '').trim();
-        if (originHost !== forwardedHost && originHost !== hostHeader) {
-          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-          socket.destroy();
-          return;
-        }
-      } catch {
-        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-    }
-
-    const ticketParam = parsedUrl.searchParams.get('ticket');
-    const authHeader = req.headers.authorization;
-    const headerBearer =
-      typeof authHeader === 'string'
-        ? authHeader.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || null
-        : null;
-
-    const authedUser =
-      authService.consumeWsTicket(ticketParam) ||
-      authService.verifyBearerToken(headerBearer);
-
-    if (!authedUser) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-
-    if (authedUser.passwordChangeRequired) {
-      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-
-    const requiredWsPerm: PermissionKey = isHostTerminal
-      ? 'hostTerminal'
-      : dockerMatch
-        ? 'dockerTerminal'
-        : 'containersTerminal';
-    if (!authedUser.permissions[requiredWsPerm]) {
-      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-
-    const cols = Number(parsedUrl.searchParams.get('cols')) || 80;
-    const rows = Number(parsedUrl.searchParams.get('rows')) || 24;
-
-    if (isHostTerminal) {
-      if (authedUser.allowedContainers !== null) {
-        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      terminalWss.handleUpgrade(req, socket, head, (ws) => {
-        void attachHostTerminalSession(ws, cols, rows, PORT);
-      });
-      return;
-    }
-
-    if (dockerMatch) {
-      const dockerName = decodeURIComponent(dockerMatch[1]);
-      terminalWss.handleUpgrade(req, socket, head, (ws) => {
-        void attachDockerTerminalSession(ws, dockerName, cols, rows);
-      });
-      return;
-    }
-
-    const containerName = decodeURIComponent(containerMatch![1]);
-    if (!canAccessContainer(authedUser, containerName)) {
-      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-    terminalWss.handleUpgrade(req, socket, head, (ws) => {
-      void attachTerminalSession(ws, containerName, cols, rows);
-    });
-  });
-
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    mdnsService.start(PORT);
-    void firewallService.syncAll();
-    lxcCatalogService.startScheduler();
-    const mdns = mdnsService.getStatus();
-    console.log(`Gerenciador de LXC em execução na porta ${PORT} (mDNS: ${mdns.url})`);
-    systemLogService.record({
-      level: 'info',
-      category: 'system',
-      source: 'server.start',
-      message: `Gerenciador de LXC iniciado na porta ${PORT} (mDNS: ${mdns.url}).`,
-      details: {
-        port: PORT,
-        node: process.version,
-        uid: typeof process.getuid === 'function' ? process.getuid() : null,
-        mdnsUrl: mdns.url,
-      },
-    });
+  await listenServer(activeServer, activePort);
+  mdnsService.start(activePort, initialProtocol);
+  void firewallService.syncAll();
+  lxcCatalogService.startScheduler();
+  const mdns = mdnsService.getStatus();
+  console.log(
+    `Gerenciador de LXC em execução em ${initialProtocol.toUpperCase()} na porta ${activePort} (mDNS: ${mdns.url})${
+      initialProtocol === 'https' ? ' · HTTP comum desativado' : ''
+    }`
+  );
+  systemLogService.record({
+    level: 'info',
+    category: 'system',
+    source: 'server.start',
+    message: `Gerenciador de LXC iniciado em ${initialProtocol.toUpperCase()} na porta ${activePort} (mDNS: ${mdns.url})${
+      initialProtocol === 'https' ? ' · HTTP comum desativado.' : '.'
+    }`,
+    details: {
+      protocol: initialProtocol,
+      port: activePort,
+      httpDisabled: initialProtocol === 'https',
+      node: process.version,
+      uid: typeof process.getuid === 'function' ? process.getuid() : null,
+      mdnsUrl: mdns.url,
+    },
   });
 
   const handleShutdown = () => {
     lxcCatalogService.stopScheduler();
     mdnsService.stop();
-    httpServer.close(() => {
+    void closeServerGracefully(activeServer).then(() => {
       process.exit(0);
     });
   };

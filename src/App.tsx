@@ -11,6 +11,7 @@ import { ExpandDiskModal } from './components/ExpandDiskModal.tsx';
 import { FileTransferView } from './components/FileTransferView.tsx';
 import { FirewallView } from './components/FirewallView.tsx';
 import { ForcePasswordChangeScreen } from './components/ForcePasswordChangeScreen.tsx';
+import { HttpsSecurityView } from './components/HttpsSecurityView.tsx';
 import { ImagesView } from './components/ImagesView.tsx';
 import { LogsView } from './components/LogsView.tsx';
 import { LxcView, type LxcSubTab } from './components/LxcView.tsx';
@@ -54,6 +55,7 @@ const SECTION_LABELS: Record<NavSection, string> = {
   logs: 'Logs e Diagnóstico',
   files: 'Arquivos',
   users: 'Usuários',
+  security: 'HTTPS / TLS',
   manual: 'Manual do Sistema',
 };
 
@@ -81,6 +83,8 @@ function isSectionAllowed(section: NavSection, user: AuthUser): boolean {
       return user.permissions.filesRead;
     case 'users':
       return user.permissions.usersManage;
+    case 'security':
+      return user.permissions.usersManage && user.allowedContainers === null;
     case 'manual':
       return true;
   }
@@ -602,6 +606,10 @@ export default function App() {
                 }
               }}
             />
+          ) : activeSection === 'security' &&
+            authUser.permissions.usersManage &&
+            authUser.allowedContainers === null ? (
+            <HttpsSecurityView />
           ) : activeSection === 'server' && authUser.permissions.hostView ? (
             <ServerMonitorView
               metrics={hostMetrics}

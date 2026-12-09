@@ -26,7 +26,7 @@ let sequence = 0;
 let loadedFromDisk = false;
 const entriesBuffer: SystemLogEntry[] = [];
 
-const SENSITIVE_KEY_PATTERN = /(password|passwd|secret|token|cookie|authorization|hash|salt|privatekey)/i;
+const SENSITIVE_KEY_PATTERN = /(password|passwd|secret|token|cookie|authorization|hash|salt|privatekey|keypem)/i;
 
 function resolveLogFilePath(): string {
   const custom = process.env.LXC_SYSTEM_LOG_FILE?.trim();

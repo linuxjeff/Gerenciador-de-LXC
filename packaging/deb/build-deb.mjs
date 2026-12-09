@@ -135,6 +135,8 @@ fs.writeFileSync(
   `# Configuração do Gerenciador de LXC
 NODE_ENV=production
 LXC_PANEL_PORT=80
+LXC_HTTPS_PORT=443
+LXC_TLS_DIR=/etc/gerenciador-lxc/tls
 LXC_MDNS_HOSTNAME=gerenciado-lxc.local
 LXC_AUTH_FILE=/etc/gerenciador-lxc/auth.json
 LXC_FIREWALL_FILE=/etc/gerenciador-lxc/firewall.json
@@ -221,8 +223,16 @@ set -e
 if [ "$1" = "configure" ]; then
   mkdir -p /etc/gerenciador-lxc
   chmod 700 /etc/gerenciador-lxc
+  mkdir -p /etc/gerenciador-lxc/tls
+  chmod 700 /etc/gerenciador-lxc/tls
   mkdir -p /var/log/lxc
   chmod 755 /var/log/lxc
+  if [ -f /etc/gerenciador-lxc/tls/server.key ]; then
+    chmod 600 /etc/gerenciador-lxc/tls/server.key || true
+  fi
+  if [ -f /etc/gerenciador-lxc/tls/tls-config.json ]; then
+    chmod 600 /etc/gerenciador-lxc/tls/tls-config.json || true
+  fi
   if [ -f /etc/gerenciador-lxc/auth.json ]; then
     chmod 600 /etc/gerenciador-lxc/auth.json || true
   fi
@@ -260,10 +270,10 @@ if [ "$1" = "configure" ]; then
     systemctl restart gerenciador-lxc.service >/dev/null 2>&1 || systemctl start gerenciador-lxc.service >/dev/null 2>&1 || true
   fi
   echo ""
-  echo "Gerenciador de LXC v${PKG_VERSION} instalado e em execucao na porta 80:"
-  echo "  -> http://gerenciado-lxc.local/ (mDNS)"
-  echo "  -> http://<IP-DO-HOST>/"
-  echo "Contas, firewall e configuracoes Docker preservados em /etc/gerenciador-lxc/ (auth.json, firewall.json e docker.json)."
+  echo "Gerenciador de LXC v${PKG_VERSION} instalado e em execucao:"
+  echo "  -> http://gerenciado-lxc.local/ (ou https://gerenciado-lxc.local/ se TLS estiver ativo)"
+  echo "  -> http://<IP-DO-HOST>/ (ou https://<IP-DO-HOST>/ se TLS estiver ativo)"
+  echo "Contas, certificados TLS, firewall e configuracoes preservados em /etc/gerenciador-lxc/."
   echo "Para alterar porta, mDNS ou credenciais fixas, edite /etc/default/gerenciador-lxc e reinicie o servico."
 fi
 

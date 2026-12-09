@@ -6,6 +6,7 @@ import {
   FolderUp,
   HardDriveDownload,
   KeyRound,
+  Lock,
   LogOut,
   Moon,
   ScrollText,
@@ -28,6 +29,7 @@ export type NavSection =
   | 'logs'
   | 'files'
   | 'users'
+  | 'security'
   | 'manual';
 
 interface DebStatus {
@@ -122,6 +124,12 @@ export function Sidebar({
     },
     { id: 'files', label: 'Arquivos', icon: FolderUp, visible: permissions.filesRead },
     { id: 'users', label: 'Usuários', icon: Users, visible: permissions.usersManage },
+    {
+      id: 'security',
+      label: 'HTTPS / TLS',
+      icon: Lock,
+      visible: permissions.usersManage && allowedContainers === null,
+    },
     { id: 'manual', label: 'Manual', icon: BookOpen, visible: true },
   ];
 

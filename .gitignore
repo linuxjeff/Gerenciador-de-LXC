@@ -12,5 +12,9 @@ coverage/
 .lxc-docker-state.json
 .lxc-daemon.json
 .lxc-sandbox-files/
+.lxc-tls/
+.lxc-*.json
+.panel-logs.jsonl*
+.aistudio/
 release/
 dist-server/

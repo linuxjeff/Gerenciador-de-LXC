@@ -137,6 +137,7 @@ function buildMdnsAResponse(hostname: string, ipv4: string): Buffer | null {
 class MdnsResponderService {
   private hostname = normalizeMdnsHostname(process.env.LXC_MDNS_HOSTNAME);
   private panelPort = 3000;
+  private protocol: 'http' | 'https' = 'http';
   private mode: HostMdnsStatus['mode'] = 'standby';
   private active = false;
   private activeIp: string | null = null;
@@ -146,9 +147,10 @@ class MdnsResponderService {
   private monitorTimer: ReturnType<typeof setInterval> | null = null;
   private stopped = false;
 
-  start(panelPort: number): void {
+  start(panelPort: number, protocol: 'http' | 'https' = 'http'): void {
     this.stopped = false;
     this.panelPort = panelPort;
+    this.protocol = protocol;
     this.hostname = normalizeMdnsHostname(process.env.LXC_MDNS_HOSTNAME);
     this.startPublisher();
 
@@ -342,11 +344,19 @@ class MdnsResponderService {
     this.active = false;
   }
 
+  setEndpoint(protocol: 'http' | 'https', panelPort: number): void {
+    this.protocol = protocol;
+    this.panelPort = panelPort;
+  }
+
   getStatus(): HostMdnsStatus {
-    const portSuffix = this.panelPort === 80 ? '' : `:${this.panelPort}`;
+    const isDefaultPort =
+      (this.protocol === 'http' && this.panelPort === 80) ||
+      (this.protocol === 'https' && this.panelPort === 443);
+    const portSuffix = isDefaultPort ? '' : `:${this.panelPort}`;
     return {
       hostname: this.hostname,
-      url: `http://${this.hostname}${portSuffix}`,
+      url: `${this.protocol}://${this.hostname}${portSuffix}`,
       ip: this.activeIp || detectPrimaryLanIpv4(),
       mode: this.mode,
       active: this.active,

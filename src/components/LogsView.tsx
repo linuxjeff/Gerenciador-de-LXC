@@ -39,6 +39,7 @@ const CATEGORY_OPTIONS: Array<{ id: 'all' | SystemLogCategory; label: string }> 
   { id: 'firewall', label: 'Firewall' },
   { id: 'files', label: 'Arquivos' },
   { id: 'auth', label: 'Auth' },
+  { id: 'security', label: 'HTTPS / TLS' },
   { id: 'system', label: 'Sistema' },
 ];
 

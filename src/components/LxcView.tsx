@@ -21,7 +21,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
 import type {
   BackingStoreType,
@@ -134,6 +134,8 @@ export function LxcView({
   const [logLevel, setLogLevel] = useState<LxcLogLevel>('WARN');
   const [isSavingDaemon, setIsSavingDaemon] = useState(false);
 
+  const hasLoadedOverviewRef = useRef(false);
+
   const loadOverview = useCallback(
     async (silent = false) => {
       if (!silent) setIsLoading(true);
@@ -141,6 +143,7 @@ export function LxcView({
       try {
         const data = await lxcClient.getLxcOverview();
         setOverview(data);
+        hasLoadedOverviewRef.current = true;
         onContainersSynced(data.containers);
         onImagesSynced?.(data.images);
         setLxcPath(data.daemonConfig.lxcPath);
@@ -159,14 +162,14 @@ export function LxcView({
           error instanceof Error ? error.message : 'Não foi possível carregar os contêineres LXC.'
         );
       } finally {
-        if (!silent) setIsLoading(false);
+        setIsLoading(false);
       }
     },
     [onContainersSynced, onImagesSynced]
   );
 
   useEffect(() => {
-    void loadOverview(refreshToken > 0);
+    void loadOverview(hasLoadedOverviewRef.current && refreshToken > 0);
   }, [loadOverview, refreshToken]);
 
   useEffect(() => {
@@ -443,7 +446,7 @@ export function LxcView({
               { id: 'containers', label: `Contêineres (${containers.length})`, icon: Layers, show: true },
               { id: 'images', label: `Imagens (${images.length})`, icon: Download, show: isGlobalAccess },
               { id: 'ip-pools', label: 'Faixas de IP', icon: Network, show: isGlobalAccess },
-              { id: 'network-drivers', label: 'Bridge & Macvlan', icon: Cable, show: isGlobalAccess },
+              { id: 'network-drivers', label: 'Placas & Redes', icon: Cable, show: isGlobalAccess },
               { id: 'daemon', label: 'Armazenamento e Daemon', icon: Settings2, show: isGlobalAccess },
             ] as const
           )

@@ -64,6 +64,7 @@ export function IpPoolsPanel({
 
   const onPoolsChangedRef = useRef(onPoolsChanged);
   onPoolsChangedRef.current = onPoolsChanged;
+  const hasLoadedRef = useRef(false);
 
   const loadPools = useCallback(async (silent = false) => {
     if (!silent) setIsLoading(true);
@@ -71,18 +72,19 @@ export function IpPoolsPanel({
     try {
       const data = await lxcClient.getIpPools();
       setOverview(data);
+      hasLoadedRef.current = true;
       onPoolsChangedRef.current?.(data);
     } catch (error) {
       setErrorMessage(
         error instanceof Error ? error.message : 'Não foi possível carregar as faixas de IP.'
       );
     } finally {
-      if (!silent) setIsLoading(false);
+      setIsLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadPools(refreshToken > 0);
+    void loadPools(hasLoadedRef.current && refreshToken > 0);
   }, [loadPools, refreshToken]);
 
   const fillFromHostNetwork = () => {

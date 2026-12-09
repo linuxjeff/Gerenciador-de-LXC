@@ -1,0 +1,14 @@
+auto lo
+iface lo inet loopback
+
+iface enp3s0f0 inet manual
+
+auto br0
+iface br0 inet static
+    address 10.0.5.0/16
+    gateway 10.0.0.1
+    dns-nameservers 1.1.1.1 8.8.8.8
+    bridge_ports enp3s0f0
+    bridge_stp off
+    bridge_fd 0
+    bridge_maxwait 0

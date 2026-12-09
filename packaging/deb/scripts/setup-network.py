@@ -9,12 +9,12 @@ Cria, persiste e valida configuracoes de rede para conteineres LXC e Docker:
 Modos de execucao:
   --mode validate : Somente leitura; inspeciona interfaces, modulos, rotas, LXC e Docker.
   --mode install  : Seguro para execucao automatica no postinst do pacote .deb.
-                    Carrega modulos, persiste sysctl/modules-load, cria configuracao inicial,
-                    valida conexoes e prepara macvlan/Docker sem derrubar o link fisico ativo.
+                    Preserva qualquer bridge ja existente (verificada via ip link show ou
+                    /etc/network/interfaces). Se nao houver bridge e o uplink for Ethernet
+                    cabeada, cria br0 com bridge_ports <uplink>, bridge_maxwait 0 e testa
+                    a conectividade com rollback automatico em caso de falha.
   --mode apply    : Aplica a configuracao salva (bridge, shim macvlan, LXC default.conf,
-                    redes Docker bridge/macvlan). Migracao de uplink fisico para br0 so ocorre
-                    quando explicitamente habilitada (migrateUplink=true / --migrate-uplink)
-                    e inclui rollback automatico caso o gateway fique inacessivel.
+                    redes Docker bridge/macvlan) com validacao e rollback automatico.
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ IFACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$")
 DOCKER_NET_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$")
 ALLOWED_MACVLAN_MODES = {"bridge", "vepa", "private", "passthru"}
 ALLOWED_LXC_DRIVERS = {"bridge", "macvlan"}
+ALLOWED_HOST_NIC_MODES = {"static", "dhcp", "manual", "bridge-port", "disabled"}
+ALLOWED_BRIDGE_ADDRESS_MODES = {"static", "dhcp", "manual"}
 
 DEFAULT_CONFIG_PATH = os.environ.get(
     "LXC_NETWORK_SETUP_FILE", "/etc/gerenciador-lxc/network-setup.json"
@@ -133,6 +135,88 @@ def validate_ipv4(value: str) -> Optional[str]:
         return None
 
 
+def validate_dns_servers(value: str, fallback: str = "1.1.1.1 8.8.8.8") -> str:
+    """Valida um ou mais servidores DNS IPv4 separados por espaco ou virgula (ex.: '1.1.1.1 8.8.8.8')."""
+    tokens = [t.strip() for t in re.split(r"[\s,;]+", value or "") if t.strip()]
+    valid: List[str] = []
+    for tok in tokens:
+        ip = validate_ipv4(tok)
+        if ip and ip not in valid:
+            valid.append(ip)
+    if valid:
+        return " ".join(valid)
+    return fallback
+
+
+def detect_host_dns_servers(
+    interfaces_path: pathlib.Path = pathlib.Path("/etc/network/interfaces"),
+    resolv_path: pathlib.Path = pathlib.Path("/etc/resolv.conf"),
+) -> str:
+    """Detecta servidores DNS atuais do host ou retorna o padrao '1.1.1.1 8.8.8.8'."""
+    found: List[str] = []
+    if interfaces_path.exists():
+        try:
+            text = interfaces_path.read_text(encoding="utf-8", errors="ignore")
+            for m in re.finditer(r"^\s*dns-nameservers\s+(.+)$", text, re.MULTILINE):
+                for tok in re.split(r"[\s,]+", m.group(1).strip()):
+                    ip = validate_ipv4(tok)
+                    if ip and not ip.startswith("127.") and ip != "0.0.0.0" and ip not in found:
+                        found.append(ip)
+        except OSError:
+            pass
+    if not found and resolv_path.exists():
+        try:
+            text = resolv_path.read_text(encoding="utf-8", errors="ignore")
+            for m in re.finditer(r"^\s*nameserver\s+([0-9.]+)", text, re.MULTILINE):
+                ip = validate_ipv4(m.group(1))
+                if ip and not ip.startswith("127.") and ip != "0.0.0.0" and ip not in found:
+                    found.append(ip)
+        except OSError:
+            pass
+    return " ".join(found[:3]) if found else "1.1.1.1 8.8.8.8"
+
+
+def validate_mtu(value: Any) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return None
+    if 576 <= num <= 9000:
+        return num
+    return None
+
+
+def _parse_interfaces_file_membership(
+    interfaces_path: pathlib.Path = pathlib.Path("/etc/network/interfaces"),
+) -> Tuple[set, set]:
+    """Retorna (managed_ifaces, manual_ifaces) declaradas em /etc/network/interfaces."""
+    managed: set = set()
+    manual: set = set()
+    if not interfaces_path.exists():
+        return managed, manual
+    try:
+        text = interfaces_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return managed, manual
+
+    m = re.search(
+        rf"{re.escape(MANAGED_BEGIN_MARKER)}(.*?){re.escape(MANAGED_END_MARKER)}",
+        text,
+        re.DOTALL,
+    )
+    if m:
+        for match in re.finditer(r"^\s*iface\s+([^\s]+)\s+", m.group(1), re.MULTILINE):
+            managed.add(match.group(1))
+
+    manual_text = _strip_managed_block(text)
+    for match in re.finditer(r"^\s*iface\s+([^\s]+)\s+", manual_text, re.MULTILINE):
+        if match.group(1) != "lo":
+            manual.add(match.group(1))
+    return managed, manual
+
+
 def read_sysfs(path_str: str) -> str:
     try:
         return pathlib.Path(path_str).read_text(encoding="utf-8").strip()
@@ -164,6 +248,7 @@ def detect_interfaces() -> List[Dict[str, Any]]:
             raw_items = []
 
     default_dev, _ = detect_default_route()
+    managed_ifaces, manual_ifaces = _parse_interfaces_file_membership()
 
     for item in raw_items:
         name = str(item.get("ifname") or "")
@@ -209,6 +294,42 @@ def detect_interfaces() -> List[Dict[str, Any]]:
             else "physical"
         )
 
+        carrier_raw = read_sysfs(f"/sys/class/net/{name}/carrier")
+        carrier = carrier_raw == "1" if carrier_raw in ("0", "1") else (operstate == "UP")
+
+        mtu_val: Optional[int] = None
+        if isinstance(item.get("mtu"), int):
+            mtu_val = item["mtu"]
+        else:
+            mtu_raw = read_sysfs(f"/sys/class/net/{name}/mtu")
+            if mtu_raw.isdigit():
+                mtu_val = int(mtu_raw)
+
+        speed_mbps: Optional[int] = None
+        speed_raw = read_sysfs(f"/sys/class/net/{name}/speed")
+        if speed_raw:
+            try:
+                sp = int(speed_raw)
+                if sp > 0:
+                    speed_mbps = sp
+            except ValueError:
+                pass
+
+        duplex_raw = read_sysfs(f"/sys/class/net/{name}/duplex").lower()
+        duplex = duplex_raw if duplex_raw in ("full", "half") else None
+
+        driver: Optional[str] = None
+        pci_slot: Optional[str] = None
+        dev_path = pathlib.Path(f"/sys/class/net/{name}/device")
+        try:
+            if dev_path.exists():
+                pci_slot = os.path.basename(os.readlink(str(dev_path)))
+                drv_path = dev_path / "driver"
+                if drv_path.exists():
+                    driver = os.path.basename(os.readlink(str(drv_path)))
+        except OSError:
+            pass
+
         interfaces.append(
             {
                 "name": name,
@@ -219,6 +340,14 @@ def detect_interfaces() -> List[Dict[str, Any]]:
                 "master": master,
                 "bridgePorts": bridge_ports,
                 "isDefaultRoute": name == default_dev,
+                "carrier": carrier,
+                "mtu": mtu_val,
+                "speedMbps": speed_mbps,
+                "duplex": duplex,
+                "driver": driver,
+                "pciSlot": pci_slot,
+                "managedInInterfaces": name in managed_ifaces,
+                "manualInInterfaces": name in manual_ifaces,
             }
         )
 
@@ -596,6 +725,103 @@ def build_default_config(interfaces: List[Dict[str, Any]]) -> Dict[str, Any]:
         except Exception:
             gw = "10.0.0.1"
 
+    by_name = {i["name"]: i for i in interfaces}
+    uplink_info = by_name.get(uplink)
+    is_wired_uplink = bool(uplink_info and uplink_info.get("kind") == "physical")
+    default_dns = detect_host_dns_servers()
+
+    default_bridges: List[Dict[str, Any]] = []
+    if existing_bridges:
+        for idx, br_item in enumerate(existing_bridges):
+            br_ipv4 = br_item["ipv4"][0] if br_item.get("ipv4") else ""
+            is_primary = bool(br_item.get("isDefaultRoute")) or idx == 0
+            physical_ports = [
+                p for p in (br_item.get("bridgePorts") or [])
+                if p in by_name and by_name[p].get("kind") in ("physical", "wireless")
+            ]
+            default_bridges.append(
+                {
+                    "name": br_item["name"],
+                    "enabled": True,
+                    "autoStart": True,
+                    "ports": physical_ports,
+                    "addressMode": "static" if br_ipv4 else "manual",
+                    "ipv4Cidr": br_ipv4,
+                    "gateway": (gw or "") if is_primary and br_ipv4 else "",
+                    "dns": default_dns if is_primary and br_ipv4 else "",
+                    "stp": False,
+                    "forwardDelay": 0,
+                    "maxwait": 0,
+                    "mtu": br_item.get("mtu"),
+                    "description": "Ponte principal" if is_primary else f"Ponte {br_item['name']}",
+                }
+            )
+    else:
+        default_bridges.append(
+            {
+                "name": detected_bridge_name,
+                "enabled": True,
+                "autoStart": True,
+                "ports": [uplink] if is_wired_uplink else [],
+                "addressMode": "static" if host_cidr else "dhcp",
+                "ipv4Cidr": host_cidr or "",
+                "gateway": gw or "",
+                "dns": default_dns,
+                "stp": False,
+                "forwardDelay": 0,
+                "maxwait": 0,
+                "mtu": None,
+                "description": "Ponte principal",
+            }
+        )
+
+    bridge_port_owner: Dict[str, str] = {}
+    for br_cfg in default_bridges:
+        for port in br_cfg["ports"]:
+            bridge_port_owner[port] = br_cfg["name"]
+
+    default_host_ifaces: List[Dict[str, Any]] = []
+    for iface_item in interfaces:
+        if iface_item.get("kind") not in ("physical", "wireless"):
+            continue
+        iname = iface_item["name"]
+        owner_bridge = iface_item.get("master") or bridge_port_owner.get(iname) or ""
+        if owner_bridge and owner_bridge in {b["name"] for b in default_bridges}:
+            mode = "bridge-port"
+            nic_ip = ""
+            nic_gw = ""
+            nic_dns = ""
+        elif iface_item.get("ipv4"):
+            mode = "static"
+            nic_ip = iface_item["ipv4"][0]
+            nic_gw = (gw or "") if iface_item.get("isDefaultRoute") else ""
+            nic_dns = default_dns if iface_item.get("isDefaultRoute") else ""
+        elif iface_item.get("state") == "UP":
+            mode = "manual"
+            nic_ip = ""
+            nic_gw = ""
+            nic_dns = ""
+        else:
+            mode = "disabled"
+            nic_ip = ""
+            nic_gw = ""
+            nic_dns = ""
+            owner_bridge = ""
+
+        default_host_ifaces.append(
+            {
+                "name": iname,
+                "mode": mode,
+                "autoStart": mode != "disabled",
+                "ipv4Cidr": nic_ip,
+                "gateway": nic_gw,
+                "dns": nic_dns,
+                "mtu": iface_item.get("mtu"),
+                "bridgeName": owner_bridge if mode == "bridge-port" else "",
+                "description": "",
+            }
+        )
+
     return {
         "schemaVersion": 1,
         "defaultLxcDriver": "bridge",
@@ -605,10 +831,10 @@ def build_default_config(interfaces: List[Dict[str, Any]]) -> Dict[str, Any]:
             "uplinkInterface": uplink,
             "ipv4Cidr": host_cidr or "",
             "gateway": gw,
-            "dns": gw,
+            "dns": default_dns,
             "stp": False,
             "forwardDelay": 0,
-            "migrateUplink": False,
+            "migrateUplink": is_wired_uplink,
             "persistConfig": True,
             "dockerBridgeName": "lxc-bridge",
             "dockerBridgeSubnet": "172.26.0.0/24",
@@ -628,6 +854,9 @@ def build_default_config(interfaces: List[Dict[str, Any]]) -> Dict[str, Any]:
             "ipRange": macvlan_ip_range,
             "auxHostIp": "",
         },
+        "hostInterfaces": default_host_ifaces,
+        "bridges": default_bridges,
+        "applyHostInterfaces": False,
         "updateLxcDefaultConf": True,
         "updatedAt": utc_now(),
     }
@@ -639,6 +868,7 @@ def merge_and_validate_config(raw: Dict[str, Any], defaults: Dict[str, Any]) -> 
     default_driver = str(raw.get("defaultLxcDriver") or cfg["defaultLxcDriver"]).strip().lower()
     cfg["defaultLxcDriver"] = default_driver if default_driver in ALLOWED_LXC_DRIVERS else "bridge"
     cfg["updateLxcDefaultConf"] = bool(raw.get("updateLxcDefaultConf", cfg["updateLxcDefaultConf"]))
+    cfg["applyHostInterfaces"] = bool(raw.get("applyHostInterfaces", False))
 
     raw_br = raw.get("bridge") if isinstance(raw.get("bridge"), dict) else {}
     br = cfg["bridge"]
@@ -649,7 +879,7 @@ def merge_and_validate_config(raw: Dict[str, Any], defaults: Dict[str, Any]) -> 
     )
     br["ipv4Cidr"] = validate_ipv4_interface(str(raw_br.get("ipv4Cidr", br["ipv4Cidr"]))) or ""
     br["gateway"] = validate_ipv4(str(raw_br.get("gateway", br["gateway"]))) or br["gateway"]
-    br["dns"] = validate_ipv4(str(raw_br.get("dns", br["dns"]))) or br["gateway"]
+    br["dns"] = validate_dns_servers(str(raw_br.get("dns", br["dns"])), br["dns"])
     br["stp"] = bool(raw_br.get("stp", br["stp"]))
     try:
         br["forwardDelay"] = max(0, min(30, int(raw_br.get("forwardDelay", br["forwardDelay"]))))
@@ -694,6 +924,105 @@ def merge_and_validate_config(raw: Dict[str, Any], defaults: Dict[str, Any]) -> 
     mv["gateway"] = validate_ipv4(str(raw_mv.get("gateway", mv["gateway"]))) or mv["gateway"]
     mv["ipRange"] = validate_cidr(str(raw_mv.get("ipRange", mv["ipRange"]))) or ""
     mv["auxHostIp"] = validate_ipv4(str(raw_mv.get("auxHostIp", mv["auxHostIp"]))) or ""
+
+    # Multi-bridge configuration
+    if isinstance(raw.get("bridges"), list):
+        validated_bridges: List[Dict[str, Any]] = []
+        seen_br: set = set()
+        for item in raw["bridges"]:
+            if not isinstance(item, dict):
+                continue
+            bname = validate_iface_name(str(item.get("name") or ""), "")
+            if not bname or bname == "lo" or bname in seen_br:
+                continue
+            seen_br.add(bname)
+            addr_mode = str(item.get("addressMode") or "static").strip().lower()
+            if addr_mode not in ALLOWED_BRIDGE_ADDRESS_MODES:
+                addr_mode = "static"
+            raw_ports = item.get("ports") if isinstance(item.get("ports"), list) else []
+            clean_ports: List[str] = []
+            for p in raw_ports:
+                pn = validate_iface_name(str(p or ""), "")
+                if pn and pn != "lo" and pn != bname and pn not in clean_ports:
+                    clean_ports.append(pn)
+            try:
+                fd_val = max(0, min(30, int(item.get("forwardDelay", 0))))
+            except (TypeError, ValueError):
+                fd_val = 0
+            try:
+                mw_val = max(0, min(30, int(item.get("maxwait", 0))))
+            except (TypeError, ValueError):
+                mw_val = 0
+            validated_bridges.append(
+                {
+                    "name": bname,
+                    "enabled": bool(item.get("enabled", True)),
+                    "autoStart": bool(item.get("autoStart", True)),
+                    "ports": clean_ports,
+                    "addressMode": addr_mode,
+                    "ipv4Cidr": validate_ipv4_interface(str(item.get("ipv4Cidr") or "")) or "",
+                    "gateway": validate_ipv4(str(item.get("gateway") or "")) or "",
+                    "dns": validate_dns_servers(str(item.get("dns") or ""), ""),
+                    "stp": bool(item.get("stp", False)),
+                    "forwardDelay": fd_val,
+                    "maxwait": mw_val,
+                    "mtu": validate_mtu(item.get("mtu")),
+                    "description": str(item.get("description") or "").strip()[:80],
+                }
+            )
+        cfg["bridges"] = validated_bridges
+
+    # Multi-NIC configuration (always merge newly detected physical NICs so added cards show up)
+    if isinstance(raw.get("hostInterfaces"), list):
+        by_default = {item["name"]: item for item in cfg.get("hostInterfaces", [])}
+        validated_nics: List[Dict[str, Any]] = []
+        seen_nics: set = set()
+        for item in raw["hostInterfaces"]:
+            if not isinstance(item, dict):
+                continue
+            nname = validate_iface_name(str(item.get("name") or ""), "")
+            if not nname or nname == "lo" or nname in seen_nics:
+                continue
+            seen_nics.add(nname)
+            nmode = str(item.get("mode") or "manual").strip().lower()
+            if nmode not in ALLOWED_HOST_NIC_MODES:
+                nmode = "manual"
+            btarget = validate_iface_name(str(item.get("bridgeName") or ""), "") if nmode == "bridge-port" else ""
+            validated_nics.append(
+                {
+                    "name": nname,
+                    "mode": nmode,
+                    "autoStart": bool(item.get("autoStart", nmode != "disabled")),
+                    "ipv4Cidr": validate_ipv4_interface(str(item.get("ipv4Cidr") or "")) or "" if nmode == "static" else "",
+                    "gateway": validate_ipv4(str(item.get("gateway") or "")) or "" if nmode == "static" else "",
+                    "dns": validate_dns_servers(str(item.get("dns") or ""), "") if nmode == "static" else "",
+                    "mtu": validate_mtu(item.get("mtu")),
+                    "bridgeName": btarget,
+                    "description": str(item.get("description") or "").strip()[:80],
+                }
+            )
+        for dname, ditem in by_default.items():
+            if dname not in seen_nics:
+                validated_nics.append(ditem)
+        cfg["hostInterfaces"] = validated_nics
+
+    # Sincroniza bridge primaria com bridges[0] quando ha bridges configuradas
+    if cfg.get("bridges"):
+        primary_br = next((b for b in cfg["bridges"] if b.get("enabled") and b["name"] == br["name"]), None)
+        if primary_br is None:
+            primary_br = next((b for b in cfg["bridges"] if b.get("enabled")), cfg["bridges"][0])
+        if primary_br and raw.get("bridges"):
+            br["name"] = primary_br["name"]
+            if primary_br["ports"]:
+                br["uplinkInterface"] = primary_br["ports"][0]
+            if primary_br["addressMode"] == "static" and primary_br["ipv4Cidr"]:
+                br["ipv4Cidr"] = primary_br["ipv4Cidr"]
+            if primary_br["gateway"]:
+                br["gateway"] = primary_br["gateway"]
+            if primary_br["dns"]:
+                br["dns"] = primary_br["dns"]
+            br["stp"] = bool(primary_br["stp"])
+            br["forwardDelay"] = int(primary_br["forwardDelay"])
 
     cfg["updatedAt"] = str(raw.get("updatedAt") or utc_now())
     return cfg
@@ -957,11 +1286,582 @@ def _comment_out_uplink_stanza(text: str, uplink: str) -> str:
     return "\n".join(out_lines)
 
 
+def _managed_block_has_broken_none_bridge(
+    interfaces_path: pathlib.Path = pathlib.Path("/etc/network/interfaces"),
+) -> bool:
+    """Detecta se um bloco gerenciado antigo gravou 'bridge_ports none' (sem uplink fisico)."""
+    if not interfaces_path.exists():
+        return False
+    try:
+        text = interfaces_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    m = re.search(
+        rf"{re.escape(MANAGED_BEGIN_MARKER)}(.*?){re.escape(MANAGED_END_MARKER)}",
+        text,
+        re.DOTALL,
+    )
+    if not m:
+        return False
+    return bool(re.search(r"^\s*bridge_ports\s+none\b", m.group(1), re.MULTILINE))
+
+
+def _comment_out_managed_stanzas(text: str, iface_names: List[str]) -> str:
+    """Comenta de forma segura stanzas antigas das interfaces agora gerenciadas pelo bloco do Gerenciador de LXC."""
+    targets = {n for n in iface_names if n and n != "lo"}
+    if not targets:
+        return text
+    out_lines: List[str] = []
+    in_target_stanza = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            in_target_stanza = False
+            out_lines.append(line)
+            continue
+        m_auto = re.match(r"^(auto|allow-hotplug)\s+(.+)$", stripped)
+        if m_auto:
+            in_target_stanza = False
+            tokens = m_auto.group(2).split()
+            remaining = [t for t in tokens if t not in targets]
+            if not remaining:
+                out_lines.append(f"# [gerenciador-lxc] {line}")
+            elif len(remaining) < len(tokens):
+                out_lines.append(f"{m_auto.group(1)} {' '.join(remaining)}")
+            else:
+                out_lines.append(line)
+            continue
+        m_iface = re.match(r"^iface\s+([^\s]+)\b", stripped)
+        if m_iface:
+            if m_iface.group(1) in targets:
+                in_target_stanza = True
+                out_lines.append(f"# [gerenciador-lxc] {line}")
+                continue
+            in_target_stanza = False
+            out_lines.append(line)
+            continue
+        if in_target_stanza:
+            if line[:1].isspace():
+                out_lines.append(f"# [gerenciador-lxc] {line}")
+                continue
+            in_target_stanza = False
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def render_debian_bridge_block(
+    bridge_name: str,
+    uplink: str,
+    ipv4_cidr: str,
+    gateway: str,
+    dns: str,
+    stp: bool = False,
+    forward_delay: int = 0,
+    maxwait: int = 0,
+) -> str:
+    """Gera o bloco exato de bridge para /etc/network/interfaces no Debian 13 (ifupdown)."""
+    stp_val = "on" if stp else "off"
+    dns_clean = validate_dns_servers(dns, "1.1.1.1 8.8.8.8")
+    lines: List[str] = [
+        MANAGED_BEGIN_MARKER,
+        f"iface {uplink} inet manual",
+        "",
+        f"auto {bridge_name}",
+    ]
+    if ipv4_cidr:
+        iface_obj = ipaddress.IPv4Interface(ipv4_cidr)
+        lines.extend(
+            [
+                f"iface {bridge_name} inet static",
+                f"    address {iface_obj.ip}/{iface_obj.network.prefixlen}",
+            ]
+        )
+        if gateway:
+            lines.append(f"    gateway {gateway}")
+        if dns_clean:
+            lines.append(f"    dns-nameservers {dns_clean}")
+    else:
+        lines.append(f"iface {bridge_name} inet dhcp")
+
+    lines.extend(
+        [
+            f"    bridge_ports {uplink}",
+            f"    bridge_stp {stp_val}",
+            f"    bridge_fd {forward_delay}",
+            f"    bridge_maxwait {maxwait}",
+            MANAGED_END_MARKER,
+        ]
+    )
+    return "\n".join(lines)
+
+
+def render_debian_network_block(cfg: Dict[str, Any]) -> str:
+    """Gera o bloco completo Debian 13 (ifupdown) para multiplas placas de rede e multiplas bridges."""
+    bridges_cfg = [b for b in (cfg.get("bridges") or []) if b.get("enabled", True)]
+    nics_cfg = list(cfg.get("hostInterfaces") or [])
+
+    if not bridges_cfg and not nics_cfg:
+        br = cfg["bridge"]
+        return render_debian_bridge_block(
+            bridge_name=br["name"],
+            uplink=br["uplinkInterface"],
+            ipv4_cidr=br["ipv4Cidr"],
+            gateway=br["gateway"],
+            dns=br["dns"],
+            stp=bool(br["stp"]),
+            forward_delay=int(br["forwardDelay"]),
+            maxwait=0,
+        )
+
+    # Identifica todas as interfaces fisicas vinculadas como portas de alguma bridge ativa
+    bridge_ports_ordered: List[str] = []
+    for br_item in bridges_cfg:
+        for port in br_item.get("ports") or []:
+            if port and port not in bridge_ports_ordered:
+                bridge_ports_ordered.append(port)
+
+    nic_by_name = {n["name"]: n for n in nics_cfg}
+    for nic in nics_cfg:
+        if nic.get("mode") == "bridge-port" and nic["name"] not in bridge_ports_ordered:
+            # Se a NIC aponta para uma bridge ativa mas ainda nao estava em ports, inclui
+            target_br = nic.get("bridgeName") or ""
+            for br_item in bridges_cfg:
+                if br_item["name"] == target_br:
+                    br_item.setdefault("ports", [])
+                    if nic["name"] not in br_item["ports"]:
+                        br_item["ports"].append(nic["name"])
+                    bridge_ports_ordered.append(nic["name"])
+                    break
+
+    bridge_port_set = set(bridge_ports_ordered)
+    stanzas: List[str] = []
+
+    # 1. Placas fisicas vinculadas a bridges (sem 'auto', apenas 'iface <nic> inet manual')
+    if bridge_ports_ordered:
+        port_lines: List[str] = []
+        for port in bridge_ports_ordered:
+            nic_meta = nic_by_name.get(port)
+            port_lines.append(f"iface {port} inet manual")
+            if nic_meta and nic_meta.get("mtu"):
+                port_lines.append(f"    mtu {nic_meta['mtu']}")
+        stanzas.append("\n".join(port_lines))
+
+    # 2. Placas fisicas independentes (static, dhcp, manual ou disabled)
+    for nic in nics_cfg:
+        name = nic["name"]
+        if name in bridge_port_set:
+            continue
+        mode = nic.get("mode", "manual")
+        auto_start = bool(nic.get("autoStart", mode != "disabled"))
+        mtu = nic.get("mtu")
+        if mode == "disabled":
+            stanzas.append(f"# {name}: desativada pelo Gerenciador de LXC")
+            continue
+        nic_lines: List[str] = []
+        if auto_start:
+            nic_lines.append(f"auto {name}")
+        if mode == "static" and nic.get("ipv4Cidr"):
+            iface_obj = ipaddress.IPv4Interface(nic["ipv4Cidr"])
+            nic_lines.append(f"iface {name} inet static")
+            nic_lines.append(f"    address {iface_obj.ip}/{iface_obj.network.prefixlen}")
+            if nic.get("gateway"):
+                nic_lines.append(f"    gateway {nic['gateway']}")
+            dns_clean = validate_dns_servers(nic.get("dns", ""), "")
+            if dns_clean:
+                nic_lines.append(f"    dns-nameservers {dns_clean}")
+            if mtu:
+                nic_lines.append(f"    mtu {mtu}")
+        elif mode == "dhcp":
+            nic_lines.append(f"iface {name} inet dhcp")
+            if mtu:
+                nic_lines.append(f"    mtu {mtu}")
+        else:
+            nic_lines.append(f"iface {name} inet manual")
+            if mtu:
+                nic_lines.append(f"    mtu {mtu}")
+            nic_lines.append("    up ip link set $IFACE up")
+        stanzas.append("\n".join(nic_lines))
+
+    # 3. Bridges Linux configuradas (br0, br1, ...)
+    for br_item in bridges_cfg:
+        bname = br_item["name"]
+        ports = br_item.get("ports") or []
+        addr_mode = br_item.get("addressMode", "static")
+        stp_val = "on" if br_item.get("stp") else "off"
+        fd_val = int(br_item.get("forwardDelay", 0))
+        mw_val = int(br_item.get("maxwait", 0))
+        mtu = br_item.get("mtu")
+        br_lines: List[str] = []
+        if br_item.get("autoStart", True):
+            br_lines.append(f"auto {bname}")
+        if addr_mode == "static" and br_item.get("ipv4Cidr"):
+            iface_obj = ipaddress.IPv4Interface(br_item["ipv4Cidr"])
+            br_lines.append(f"iface {bname} inet static")
+            br_lines.append(f"    address {iface_obj.ip}/{iface_obj.network.prefixlen}")
+            if br_item.get("gateway"):
+                br_lines.append(f"    gateway {br_item['gateway']}")
+            dns_clean = validate_dns_servers(br_item.get("dns", ""), "")
+            if dns_clean:
+                br_lines.append(f"    dns-nameservers {dns_clean}")
+        elif addr_mode == "dhcp":
+            br_lines.append(f"iface {bname} inet dhcp")
+        else:
+            br_lines.append(f"iface {bname} inet manual")
+
+        if mtu:
+            br_lines.append(f"    mtu {mtu}")
+        br_lines.append(f"    bridge_ports {' '.join(ports) if ports else 'none'}")
+        br_lines.append(f"    bridge_stp {stp_val}")
+        br_lines.append(f"    bridge_fd {fd_val}")
+        br_lines.append(f"    bridge_maxwait {mw_val}")
+        stanzas.append("\n".join(br_lines))
+
+    body = "\n\n".join(stanzas)
+    return f"{MANAGED_BEGIN_MARKER}\n{body}\n{MANAGED_END_MARKER}"
+
+
+def _probe_gateway_reachable(gw: str, iface_name: Optional[str] = None) -> bool:
+    if not gw:
+        return True
+    ping_cmd = ["ping", "-c", "2", "-W", "2", gw]
+    if iface_name:
+        ping_cmd = ["ping", "-I", iface_name, "-c", "2", "-W", "2", gw]
+    rc_ping, _, _ = run_cmd(ping_cmd, timeout=6)
+    if rc_ping == 0:
+        return True
+    sock_ok, _, _ = _tcp_socket_probe(gw, 53, bind_iface=iface_name, timeout=2.0)
+    if sock_ok:
+        return True
+    sock_ok, _, _ = _tcp_socket_probe("1.1.1.1", 443, bind_iface=iface_name, timeout=2.0)
+    return sock_ok
+
+
+def apply_host_network_layout(
+    cfg: Dict[str, Any],
+    interfaces: List[Dict[str, Any]],
+    actions: List[str],
+) -> bool:
+    """Aplica configuracao completa de multiplas placas fisicas e multiplas bridges com rollback automatico."""
+    if not is_root():
+        actions.append("Aplicacao de placas/bridges ignorada: execucao sem privilegios de root.")
+        return False
+
+    orig_default_dev, orig_default_gw = detect_default_route()
+    orig_gw_reachable = _probe_gateway_reachable(orig_default_gw, orig_default_dev) if orig_default_gw else False
+    orig_by_name = {i["name"]: i for i in interfaces}
+    created_bridges: List[str] = []
+
+    bridges_cfg = [b for b in (cfg.get("bridges") or []) if b.get("enabled", True)]
+    nics_cfg = list(cfg.get("hostInterfaces") or [])
+
+    # Mapa de portas por bridge (garantindo consistencia entre hostInterfaces e bridges)
+    port_to_bridge: Dict[str, str] = {}
+    for br_item in bridges_cfg:
+        for p in br_item.get("ports") or []:
+            port_to_bridge[p] = br_item["name"]
+    for nic in nics_cfg:
+        if nic.get("mode") == "bridge-port" and nic.get("bridgeName"):
+            btarget = nic["bridgeName"]
+            if any(b["name"] == btarget for b in bridges_cfg):
+                port_to_bridge[nic["name"]] = btarget
+
+    # 1. Cria/atualiza todas as bridges ativas
+    for br_item in bridges_cfg:
+        bname = br_item["name"]
+        live = verify_bridge_exists(bname)
+        if live["exists"] and not live["isBridge"]:
+            actions.append(f"Aviso: '{bname}' ja existe e nao e uma bridge Linux — ignorada.")
+            continue
+        if not live["exists"]:
+            rc, _, err = run_cmd(
+                [
+                    "ip", "link", "add", "name", bname, "type", "bridge",
+                    "stp_state", "1" if br_item.get("stp") else "0",
+                    "forward_delay", str(int(br_item.get("forwardDelay", 0))),
+                ],
+                timeout=10,
+            )
+            if rc != 0:
+                actions.append(f"Falha ao criar bridge '{bname}': {err}")
+                continue
+            created_bridges.append(bname)
+            actions.append(f"Bridge Linux '{bname}' criada.")
+        else:
+            run_cmd(
+                [
+                    "ip", "link", "set", bname, "type", "bridge",
+                    "stp_state", "1" if br_item.get("stp") else "0",
+                    "forward_delay", str(int(br_item.get("forwardDelay", 0))),
+                ],
+                timeout=8,
+            )
+        if br_item.get("mtu"):
+            run_cmd(["ip", "link", "set", bname, "mtu", str(br_item["mtu"])], timeout=8)
+        run_cmd(["ip", "link", "set", bname, "up"], timeout=8)
+
+    # 2. Desanexa placas que sairam de bridges antes de reatribuir IPs/masters
+    for nic in nics_cfg:
+        nname = nic["name"]
+        if nname not in orig_by_name:
+            continue
+        cur_master = orig_by_name[nname].get("master")
+        desired_master = port_to_bridge.get(nname)
+        if cur_master and cur_master != desired_master:
+            run_cmd(["ip", "link", "set", nname, "nomaster"], timeout=8)
+            actions.append(f"Placa '{nname}' desvinculada da bridge '{cur_master}'.")
+
+    # 3. Anexa portas fisicas e configura IPv4 de cada bridge
+    target_gw: Optional[str] = None
+    target_gw_dev: Optional[str] = None
+
+    for br_item in bridges_cfg:
+        bname = br_item["name"]
+        if not verify_bridge_exists(bname)["isBridge"]:
+            continue
+        br_ports = [p for p, owner in port_to_bridge.items() if owner == bname]
+        for port in br_ports:
+            pinfo = orig_by_name.get(port)
+            if not pinfo:
+                actions.append(f"Aviso: placa '{port}' nao encontrada no host para a bridge '{bname}'.")
+                continue
+            if pinfo.get("kind") == "wireless":
+                actions.append(f"Aviso: placa Wi-Fi '{port}' nao pode ser anexada a bridge L2 '{bname}'.")
+                continue
+            nic_meta = next((n for n in nics_cfg if n["name"] == port), None)
+            if nic_meta and nic_meta.get("mtu"):
+                run_cmd(["ip", "link", "set", port, "mtu", str(nic_meta["mtu"])], timeout=8)
+            run_cmd(["ip", "link", "set", port, "up"], timeout=8)
+            rc_m, _, err_m = run_cmd(["ip", "link", "set", port, "master", bname], timeout=10)
+            if rc_m == 0:
+                run_cmd(["ip", "-4", "addr", "flush", "dev", port], timeout=8)
+                actions.append(f"Placa '{port}' vinculada a bridge '{bname}'.")
+            else:
+                actions.append(f"Falha ao vincular '{port}' em '{bname}': {err_m}")
+
+        addr_mode = br_item.get("addressMode", "static")
+        if addr_mode == "static" and br_item.get("ipv4Cidr"):
+            run_cmd(["ip", "-4", "addr", "flush", "dev", bname], timeout=8)
+            run_cmd(["ip", "addr", "replace", br_item["ipv4Cidr"], "dev", bname], timeout=10)
+            actions.append(f"Bridge '{bname}' configurada com IPv4 estatico {br_item['ipv4Cidr']}.")
+            if br_item.get("gateway"):
+                run_cmd(
+                    ["ip", "route", "replace", "default", "via", br_item["gateway"], "dev", bname, "onlink"],
+                    timeout=10,
+                )
+                target_gw = br_item["gateway"]
+                target_gw_dev = bname
+        elif addr_mode == "manual":
+            run_cmd(["ip", "-4", "addr", "flush", "dev", bname], timeout=8)
+            actions.append(f"Bridge '{bname}' configurada em modo L2 puro (manual, sem IP no host).")
+        elif addr_mode == "dhcp":
+            if shutil.which("dhclient"):
+                run_cmd(["dhclient", "-1", bname], timeout=15)
+                actions.append(f"Bridge '{bname}' configurada via DHCP.")
+
+    # 4. Configura placas fisicas independentes (que nao sao portas de bridge)
+    for nic in nics_cfg:
+        nname = nic["name"]
+        if nname in port_to_bridge:
+            continue
+        if nname not in orig_by_name:
+            actions.append(f"Aviso: placa '{nname}' nao encontrada no host — ignorada.")
+            continue
+        nmode = nic.get("mode", "manual")
+        if nic.get("mtu") and nmode != "disabled":
+            run_cmd(["ip", "link", "set", nname, "mtu", str(nic["mtu"])], timeout=8)
+        if nmode == "static" and nic.get("ipv4Cidr"):
+            run_cmd(["ip", "link", "set", nname, "up"], timeout=8)
+            run_cmd(["ip", "-4", "addr", "flush", "dev", nname], timeout=8)
+            run_cmd(["ip", "addr", "replace", nic["ipv4Cidr"], "dev", nname], timeout=10)
+            actions.append(f"Placa '{nname}' configurada com IPv4 estatico {nic['ipv4Cidr']}.")
+            if nic.get("gateway"):
+                run_cmd(
+                    ["ip", "route", "replace", "default", "via", nic["gateway"], "dev", nname, "onlink"],
+                    timeout=10,
+                )
+                target_gw = nic["gateway"]
+                target_gw_dev = nname
+        elif nmode == "dhcp":
+            run_cmd(["ip", "link", "set", nname, "up"], timeout=8)
+            if shutil.which("dhclient"):
+                run_cmd(["dhclient", "-1", nname], timeout=15)
+            actions.append(f"Placa '{nname}' configurada em modo DHCP.")
+        elif nmode == "manual":
+            run_cmd(["ip", "-4", "addr", "flush", "dev", nname], timeout=8)
+            run_cmd(["ip", "link", "set", nname, "up"], timeout=8)
+            actions.append(f"Placa '{nname}' ativada em modo manual (sem IPv4).")
+        elif nmode == "disabled":
+            run_cmd(["ip", "-4", "addr", "flush", "dev", nname], timeout=8)
+            run_cmd(["ip", "link", "set", nname, "down"], timeout=8)
+            actions.append(f"Placa '{nname}' desativada (DOWN).")
+
+    # 5. Aguarda portas das bridges entrarem em FORWARDING
+    for port in port_to_bridge:
+        for _ in range(10):
+            if read_sysfs(f"/sys/class/net/{port}/brport/state") == "3":
+                break
+            time.sleep(0.2)
+
+    # 6. Valida conectividade com o gateway; executa rollback se perdeu conectividade
+    check_gw = target_gw or orig_default_gw
+    check_dev = target_gw_dev or orig_default_dev
+    if check_gw and orig_gw_reachable:
+        if not _probe_gateway_reachable(check_gw, check_dev):
+            # Rollback completo para o estado anterior
+            for nname, info in orig_by_name.items():
+                if info.get("kind") in ("physical", "wireless"):
+                    run_cmd(["ip", "link", "set", nname, "nomaster"], timeout=8)
+                    run_cmd(["ip", "-4", "addr", "flush", "dev", nname], timeout=8)
+            for bname in created_bridges:
+                run_cmd(["ip", "link", "delete", bname, "type", "bridge"], timeout=8)
+            for nname, info in orig_by_name.items():
+                if info.get("kind") == "bridge":
+                    run_cmd(["ip", "-4", "addr", "flush", "dev", nname], timeout=8)
+                    for ip_c in info.get("ipv4") or []:
+                        run_cmd(["ip", "addr", "replace", ip_c, "dev", nname], timeout=8)
+                    if info.get("state") == "UP":
+                        run_cmd(["ip", "link", "set", nname, "up"], timeout=8)
+            for nname, info in orig_by_name.items():
+                if info.get("kind") in ("physical", "wireless"):
+                    if info.get("master"):
+                        run_cmd(["ip", "link", "set", nname, "master", info["master"]], timeout=8)
+                    for ip_c in info.get("ipv4") or []:
+                        run_cmd(["ip", "addr", "replace", ip_c, "dev", nname], timeout=8)
+                    run_cmd(["ip", "link", "set", nname, "up" if info.get("state") == "UP" else "down"], timeout=8)
+            if orig_default_gw and orig_default_dev:
+                run_cmd(
+                    ["ip", "route", "replace", "default", "via", orig_default_gw, "dev", orig_default_dev, "onlink"],
+                    timeout=10,
+                )
+            actions.append(
+                f"Rollback automatico executado: gateway {check_gw} ficou inacessivel apos aplicar as alteracoes. Configuracao anterior restaurada e /etc/network/interfaces preservado."
+            )
+            return False
+
+    actions.append("Layout multi-placa e bridges aplicado e validado com sucesso.")
+    return True
+
+
+def persist_host_network_layout(
+    cfg: Dict[str, Any],
+    backend: str,
+    actions: List[str],
+    interfaces_path: pathlib.Path = pathlib.Path("/etc/network/interfaces"),
+) -> None:
+    """Persiste a configuracao completa de multiplas placas e bridges em /etc/network/interfaces (ou systemd-networkd)."""
+    if not is_root() or not cfg["bridge"].get("persistConfig", True):
+        return
+
+    bridges_cfg = [b for b in (cfg.get("bridges") or []) if b.get("enabled", True)]
+    nics_cfg = list(cfg.get("hostInterfaces") or [])
+
+    if backend == "systemd-networkd":
+        net_dir = pathlib.Path("/etc/systemd/network")
+        net_dir.mkdir(parents=True, exist_ok=True)
+        for old_file in net_dir.glob("1*-gerenciador-lxc-*.net*"):
+            try:
+                old_file.unlink()
+            except OSError:
+                pass
+        for old_file in net_dir.glob("20-gerenciador-lxc-*.network"):
+            try:
+                old_file.unlink()
+            except OSError:
+                pass
+
+        bridge_port_map: Dict[str, str] = {}
+        for br_item in bridges_cfg:
+            bname = br_item["name"]
+            netdev = net_dir / f"10-gerenciador-lxc-{bname}.netdev"
+            netdev.write_text(
+                f"[NetDev]\nName={bname}\nKind=bridge\n\n[Bridge]\nSTP={'yes' if br_item.get('stp') else 'no'}\nForwardDelaySec={int(br_item.get('forwardDelay', 0))}\n",
+                encoding="utf-8",
+            )
+            os.chmod(netdev, 0o644)
+            for p in br_item.get("ports") or []:
+                bridge_port_map[p] = bname
+                pfile = net_dir / f"15-gerenciador-lxc-{p}.network"
+                pfile.write_text(f"[Match]\nName={p}\n\n[Network]\nBridge={bname}\n", encoding="utf-8")
+                os.chmod(pfile, 0o644)
+            bfile = net_dir / f"20-gerenciador-lxc-{bname}.network"
+            blines = [f"[Match]\nName={bname}\n\n[Network]"]
+            if br_item.get("addressMode") == "static" and br_item.get("ipv4Cidr"):
+                blines.append(f"Address={br_item['ipv4Cidr']}")
+                if br_item.get("gateway"):
+                    blines.append(f"Gateway={br_item['gateway']}")
+                for dns_ip in validate_dns_servers(br_item.get("dns", ""), "").split():
+                    blines.append(f"DNS={dns_ip}")
+            elif br_item.get("addressMode") == "dhcp":
+                blines.append("DHCP=yes")
+            else:
+                blines.append("ConfigureWithoutCarrier=yes")
+            bfile.write_text("\n".join(blines) + "\n", encoding="utf-8")
+            os.chmod(bfile, 0o644)
+
+        for nic in nics_cfg:
+            nname = nic["name"]
+            if nname in bridge_port_map or nic.get("mode") == "disabled":
+                continue
+            nfile = net_dir / f"18-gerenciador-lxc-{nname}.network"
+            nlines = [f"[Match]\nName={nname}\n\n[Network]"]
+            if nic.get("mode") == "static" and nic.get("ipv4Cidr"):
+                nlines.append(f"Address={nic['ipv4Cidr']}")
+                if nic.get("gateway"):
+                    nlines.append(f"Gateway={nic['gateway']}")
+                for dns_ip in validate_dns_servers(nic.get("dns", ""), "").split():
+                    nlines.append(f"DNS={dns_ip}")
+            elif nic.get("mode") == "dhcp":
+                nlines.append("DHCP=yes")
+            else:
+                nlines.append("ConfigureWithoutCarrier=yes")
+            nfile.write_text("\n".join(nlines) + "\n", encoding="utf-8")
+            os.chmod(nfile, 0o644)
+
+        actions.append(
+            f"Configuracao multi-placa persistida via systemd-networkd ({len(nics_cfg)} placa(s), {len(bridges_cfg)} bridge(s))."
+        )
+        return
+
+    # Debian 13 ifupdown (/etc/network/interfaces)
+    if not interfaces_path.exists():
+        if not interfaces_path.parent.is_dir():
+            return
+        interfaces_path.write_text("auto lo\niface lo inet loopback\n", encoding="utf-8")
+        os.chmod(interfaces_path, 0o644)
+
+    original_text = interfaces_path.read_text(encoding="utf-8", errors="ignore")
+    backup_path = interfaces_path.with_name(f"{interfaces_path.name}.bak-gerenciador-lxc")
+    if not backup_path.exists():
+        try:
+            backup_path.write_text(original_text, encoding="utf-8")
+            os.chmod(backup_path, 0o644)
+        except OSError:
+            pass
+
+    managed_names = [n["name"] for n in nics_cfg] + [b["name"] for b in bridges_cfg]
+    for b in bridges_cfg:
+        managed_names.extend(b.get("ports") or [])
+
+    base_text = _strip_managed_block(original_text).rstrip()
+    base_text = _comment_out_managed_stanzas(base_text, managed_names).rstrip()
+    block_text = render_debian_network_block(cfg)
+
+    new_content = f"{base_text}\n\n{block_text}\n"
+    tmp_file = interfaces_path.with_name(f".{interfaces_path.name}.tmp")
+    tmp_file.write_text(new_content, encoding="utf-8")
+    os.chmod(tmp_file, 0o644)
+    os.replace(tmp_file, interfaces_path)
+    actions.append(
+        f"Configuracao de {len(nics_cfg)} placa(s) e {len(bridges_cfg)} bridge(s) persistida em {interfaces_path}."
+    )
+
+
 def persist_bridge_config_files(
     cfg: Dict[str, Any],
     backend: str,
     actions: List[str],
     mode: str = "apply",
+    bridge_ready: bool = True,
     interfaces_path: pathlib.Path = pathlib.Path("/etc/network/interfaces"),
     interfaces_d_dir: pathlib.Path = pathlib.Path("/etc/network/interfaces.d"),
 ) -> None:
@@ -977,6 +1877,7 @@ def persist_bridge_config_files(
             f"Bridge NAT do sistema '{bridge_name}' e gerenciada pelo servico lxc-net/libvirt — nao gravada em {interfaces_path}."
         )
         return
+
     # Nunca sobrescreve bridges configuradas manualmente pelo administrador (fora do bloco gerenciado)
     existing_manual = existing_bridge_config_detected(
         bridge_name,
@@ -990,8 +1891,8 @@ def persist_bridge_config_files(
         )
         return
 
-    # Durante --mode install, se nosso proprio bloco gerenciado ja existe, tambem preserva sem sobrescrever
-    if mode == "install":
+    # Durante --mode install, preserva o bloco gerenciado se ja estiver corretamente configurado com uplink fisico
+    if mode == "install" and not _managed_block_has_broken_none_bridge(interfaces_path):
         existing_any = existing_bridge_config_detected(
             bridge_name,
             exclude_managed=False,
@@ -1004,12 +1905,21 @@ def persist_bridge_config_files(
             )
             return
 
+    if not bridge_ready:
+        actions.append(
+            f"Persistencia em {interfaces_path} ignorada porque a bridge '{bridge_name}' nao teve uplink fisico validado."
+        )
+        return
+
     uplink = br["uplinkInterface"]
     ipv4_cidr = br["ipv4Cidr"]
     gateway = br["gateway"]
-    dns = br["dns"]
-    stp_val = "on" if br["stp"] else "off"
-    do_migrate = mode == "apply" and bool(br.get("migrateUplink", False)) and bool(uplink) and uplink != bridge_name
+    dns = validate_dns_servers(br["dns"], "1.1.1.1 8.8.8.8")
+    if not uplink or uplink == bridge_name:
+        actions.append(
+            f"Persistencia ignorada: nenhuma interface fisica de uplink valida definida para '{bridge_name}'."
+        )
+        return
 
     if backend == "systemd-networkd":
         net_dir = pathlib.Path("/etc/systemd/network")
@@ -1021,36 +1931,34 @@ def persist_bridge_config_files(
         )
         os.chmod(netdev_file, 0o644)
 
-        if do_migrate:
-            port_file = net_dir / f"15-gerenciador-lxc-{uplink}.network"
-            port_file.write_text(
-                f"[Match]\nName={uplink}\n\n[Network]\nBridge={bridge_name}\n",
-                encoding="utf-8",
-            )
-            os.chmod(port_file, 0o644)
+        port_file = net_dir / f"15-gerenciador-lxc-{uplink}.network"
+        port_file.write_text(
+            f"[Match]\nName={uplink}\n\n[Network]\nBridge={bridge_name}\n",
+            encoding="utf-8",
+        )
+        os.chmod(port_file, 0o644)
 
-            br_net_file = net_dir / f"20-gerenciador-lxc-{bridge_name}.network"
-            lines = [f"[Match]\nName={bridge_name}\n\n[Network]"]
-            if ipv4_cidr:
-                lines.append(f"Address={ipv4_cidr}")
-                if gateway:
-                    lines.append(f"Gateway={gateway}")
-                if dns:
-                    lines.append(f"DNS={dns}")
-            else:
-                lines.append("DHCP=yes")
-            br_net_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            os.chmod(br_net_file, 0o644)
-        actions.append(f"Definicao persistente systemd-networkd gravada para '{bridge_name}'.")
+        br_net_file = net_dir / f"20-gerenciador-lxc-{bridge_name}.network"
+        lines = [f"[Match]\nName={bridge_name}\n\n[Network]"]
+        if ipv4_cidr:
+            lines.append(f"Address={ipv4_cidr}")
+            if gateway:
+                lines.append(f"Gateway={gateway}")
+            for dns_ip in dns.split():
+                lines.append(f"DNS={dns_ip}")
+        else:
+            lines.append("DHCP=yes")
+        br_net_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.chmod(br_net_file, 0o644)
+        actions.append(f"Definicao persistente systemd-networkd gravada para '{bridge_name}' (uplink {uplink}).")
         return
 
     # Debian 13 ifupdown (/etc/network/interfaces)
     if not interfaces_path.exists():
-        # Cria apenas se /etc/network existir no sistema
         if not interfaces_path.parent.is_dir():
             return
         interfaces_path.write_text(
-            "source /etc/network/interfaces.d/*\n\nauto lo\niface lo inet loopback\n",
+            "auto lo\niface lo inet loopback\n",
             encoding="utf-8",
         )
         os.chmod(interfaces_path, 0o644)
@@ -1065,64 +1973,107 @@ def persist_bridge_config_files(
             pass
 
     base_text = _strip_managed_block(original_text).rstrip()
-    block_lines: List[str] = [MANAGED_BEGIN_MARKER]
+    base_text = _comment_out_uplink_stanza(base_text, uplink)
+    block_text = render_debian_bridge_block(
+        bridge_name=bridge_name,
+        uplink=uplink,
+        ipv4_cidr=ipv4_cidr,
+        gateway=gateway,
+        dns=dns,
+        stp=bool(br["stp"]),
+        forward_delay=int(br["forwardDelay"]),
+        maxwait=0,
+    )
 
-    if do_migrate:
-        base_text = _comment_out_uplink_stanza(base_text, uplink)
-        block_lines.extend(
-            [
-                f"# Bridge Linux '{bridge_name}' com uplink fisico '{uplink}' (Debian 13 ifupdown)",
-                f"auto {uplink}",
-                f"iface {uplink} inet manual",
-                "",
-                f"auto {bridge_name}",
-            ]
-        )
-        if ipv4_cidr:
-            iface_obj = ipaddress.IPv4Interface(ipv4_cidr)
-            block_lines.extend(
-                [
-                    f"iface {bridge_name} inet static",
-                    f"    address {iface_obj.ip}/{iface_obj.network.prefixlen}",
-                ]
-            )
-            if gateway:
-                block_lines.append(f"    gateway {gateway}")
-            if dns:
-                block_lines.append(f"    dns-nameservers {dns}")
-        else:
-            block_lines.append(f"iface {bridge_name} inet dhcp")
-        block_lines.extend(
-            [
-                f"    bridge_ports {uplink}",
-                f"    bridge_stp {stp_val}",
-                f"    bridge_fd {br['forwardDelay']}",
-            ]
-        )
-    else:
-        block_lines.extend(
-            [
-                f"# Bridge Linux '{bridge_name}' criada em modo seguro sem alterar o uplink ativo ({uplink})",
-                f"auto {bridge_name}",
-                f"iface {bridge_name} inet manual",
-                "    bridge_ports none",
-                f"    bridge_stp {stp_val}",
-                f"    bridge_fd {br['forwardDelay']}",
-                "    up ip link set $IFACE up",
-            ]
-        )
-
-    block_lines.append(MANAGED_END_MARKER)
-    new_content = f"{base_text}\n\n" + "\n".join(block_lines) + "\n"
+    new_content = f"{base_text}\n\n{block_text}\n"
     tmp_file = interfaces_path.with_name(f".{interfaces_path.name}.tmp")
     tmp_file.write_text(new_content, encoding="utf-8")
     os.chmod(tmp_file, 0o644)
     os.replace(tmp_file, interfaces_path)
     actions.append(
-        f"Bridge '{bridge_name}' persistida em {interfaces_path} (Debian 13 ifupdown"
-        + (f" com bridge_ports {uplink}" if do_migrate else " em modo seguro bridge_ports none, sem derrubar o uplink ativo")
-        + ")."
+        f"Bridge '{bridge_name}' persistida em {interfaces_path} (Debian 13 ifupdown: iface {uplink} inet manual + auto {bridge_name} com bridge_ports {uplink}, bridge_stp {'on' if br['stp'] else 'off'}, bridge_fd {br['forwardDelay']}, bridge_maxwait 0)."
     )
+
+
+def _migrate_uplink_into_bridge(
+    bridge_name: str,
+    uplink: str,
+    uplink_info: Dict[str, Any],
+    cfg: Dict[str, Any],
+    actions: List[str],
+    created_new_bridge: bool,
+) -> bool:
+    """Anexa a interface Ethernet fisica a bridge com IPv4, rota padrao e rollback automatico se o gateway falhar."""
+    br = cfg["bridge"]
+    if uplink_info["kind"] == "wireless":
+        actions.append(
+            f"Migracao ignorada: interface '{uplink}' e Wi-Fi e nao suporta bridge L2 tradicional. Use Macvlan."
+        )
+        return False
+
+    uplink_ipv4 = br["ipv4Cidr"] or (uplink_info["ipv4"][0] if uplink_info["ipv4"] else "")
+    gw = br["gateway"]
+    if not uplink_ipv4:
+        actions.append(
+            f"Migracao de '{uplink}' para '{bridge_name}' ignorada: nenhum IPv4/CIDR encontrado."
+        )
+        return False
+
+    # Persiste no cfg o IPv4 efetivo caso tenha sido detectado dinamicamente do uplink
+    br["ipv4Cidr"] = uplink_ipv4
+
+    # Anexa uplink a bridge e transfere IPv4 + rota padrao
+    run_cmd(["ip", "link", "set", uplink, "up"], timeout=8)
+    rc_master, _, err_master = run_cmd(["ip", "link", "set", uplink, "master", bridge_name], timeout=10)
+    if rc_master != 0:
+        actions.append(f"Falha ao anexar '{uplink}' a bridge '{bridge_name}': {err_master}")
+        if created_new_bridge:
+            run_cmd(["ip", "link", "delete", bridge_name, "type", "bridge"], timeout=8)
+        return False
+
+    run_cmd(["ip", "link", "set", bridge_name, "up"], timeout=8)
+    run_cmd(["ip", "addr", "replace", uplink_ipv4, "dev", bridge_name], timeout=10)
+    run_cmd(["ip", "addr", "del", uplink_ipv4, "dev", uplink], timeout=10)
+    if gw:
+        run_cmd(["ip", "route", "replace", "default", "via", gw, "dev", bridge_name, "onlink"], timeout=10)
+
+    # Aguarda brevemente a porta da bridge entrar em FORWARDING (com forward_delay=0 costuma ser imediato)
+    for _ in range(10):
+        st = read_sysfs(f"/sys/class/net/{uplink}/brport/state")
+        if st == "3":
+            break
+        time.sleep(0.2)
+
+    # Valida conectividade com o gateway (ICMP ping + fallback TCP socket); executa rollback se falhar
+    reachable = True
+    if gw:
+        rc_ping, _, _ = run_cmd(["ping", "-I", bridge_name, "-c", "2", "-W", "2", gw], timeout=6)
+        if rc_ping == 0:
+            reachable = True
+        else:
+            sock_ok, _, _ = _tcp_socket_probe(gw, 53, bind_iface=bridge_name, timeout=2.0)
+            if not sock_ok:
+                sock_ok, _, _ = _tcp_socket_probe("1.1.1.1", 443, bind_iface=bridge_name, timeout=2.0)
+            reachable = sock_ok
+
+    if reachable:
+        actions.append(
+            f"Uplink '{uplink}' anexado a '{bridge_name}' com IP {uplink_ipv4} e conectividade via gateway {gw} validada."
+        )
+        return True
+
+    # Rollback automatico seguro
+    run_cmd(["ip", "link", "set", uplink, "nomaster"], timeout=10)
+    run_cmd(["ip", "addr", "replace", uplink_ipv4, "dev", uplink], timeout=10)
+    run_cmd(["ip", "addr", "del", uplink_ipv4, "dev", bridge_name], timeout=10)
+    if gw:
+        run_cmd(["ip", "route", "replace", "default", "via", gw, "dev", uplink, "onlink"], timeout=10)
+    if created_new_bridge:
+        run_cmd(["ip", "link", "delete", bridge_name, "type", "bridge"], timeout=8)
+    actions.append(
+        f"Rollback automatico executado: gateway {gw} nao respondeu apos mover '{uplink}' para '{bridge_name}'. Conexao original restaurada em '{uplink}'."
+    )
+    return False
 
 
 def ensure_linux_bridge(
@@ -1131,12 +2082,13 @@ def ensure_linux_bridge(
     mode: str,
     allow_migrate_uplink: bool,
     actions: List[str],
-) -> None:
+) -> bool:
+    """Garante bridge operacional com uplink fisico sem sobrescrever pontes ja existentes. Retorna True se pronta para persistir."""
     if not is_root():
-        return
+        return False
     br = cfg["bridge"]
     if not br["enabled"]:
-        return
+        return False
 
     by_name = {i["name"]: i for i in interfaces}
     bridge_name = br["name"]
@@ -1157,7 +2109,27 @@ def ensure_linux_bridge(
             actions.append(
                 f"Interface '{bridge_name}' ja existe no host e nao e uma bridge (verificado via ip link show) — criacao abortada para evitar sobrescrita."
             )
-            return
+            return False
+
+        target_info = by_name.get(bridge_name)
+        target_ports = target_info.get("bridgePorts", []) if target_info else []
+        is_manual_cfg = bool(existing_bridge_config_detected(bridge_name, exclude_managed=True))
+
+        # Se a bridge existente e apenas uma ponte vazia criada pelo bloco antigo ('bridge_ports none')
+        # e o uplink fisico precisa ser anexado, anexa o uplink sem criar outra ponte.
+        if (
+            not target_ports
+            and not is_manual_cfg
+            and allow_migrate_uplink
+            and uplink
+            and uplink != bridge_name
+            and uplink in by_name
+        ):
+            ok_mig = _migrate_uplink_into_bridge(
+                bridge_name, uplink, by_name[uplink], cfg, actions, created_new_bridge=False
+            )
+            _run_post_bridge_connectivity_action(bridge_name, cfg, actions)
+            return ok_mig
 
         if not live_target["adminUp"]:
             rc, _, _ = run_cmd(["ip", "link", "set", bridge_name, "up"], timeout=8)
@@ -1174,7 +2146,7 @@ def ensure_linux_bridge(
                 f"Bridge existente '{bridge_name}' confirmada via ip link show e preservada sem sobrescrever (ativa/UP)."
             )
         _run_post_bridge_connectivity_action(bridge_name, cfg, actions)
-        return
+        return bool(target_ports)
 
     # 2. Verificacao global via 'ip link show type bridge' + snapshot: se qualquer outra bridge real do host existir, reutiliza em vez de criar uma ponte duplicada
     existing_bridges = detect_existing_host_bridges(interfaces)
@@ -1198,9 +2170,21 @@ def ensure_linux_bridge(
                 f"Bridge existente '{reused_name}' ja ativa no servidor (ip link show) — reutilizada sem criar outra ponte nem sobrescrever configuracoes."
             )
         _run_post_bridge_connectivity_action(reused_name, cfg, actions)
-        return
+        return bool(reused.get("bridgePorts"))
 
     # 3. Somente cria uma nova bridge quando 'ip link show' confirmar ausencia total de pontes de host
+    if not (allow_migrate_uplink and uplink and uplink != bridge_name and uplink in by_name):
+        actions.append(
+            f"Bridge '{bridge_name}' nao foi criada porque a migracao do uplink '{uplink}' esta desativada ou a interface nao foi encontrada (evitando ponte isolada 'bridge_ports none' sem acesso a rede)."
+        )
+        return False
+
+    if by_name[uplink]["kind"] == "wireless":
+        actions.append(
+            f"Bridge '{bridge_name}' nao foi criada sobre '{uplink}' (interface Wi-Fi nao suporta bridge L2). Use o driver Macvlan."
+        )
+        return False
+
     rc, _, err = run_cmd(
         [
             "ip",
@@ -1219,70 +2203,19 @@ def ensure_linux_bridge(
     )
     if rc != 0:
         actions.append(f"Falha ao criar bridge '{bridge_name}': {err}")
-        return
+        return False
 
     run_cmd(["ip", "link", "set", bridge_name, "up"], timeout=8)
     actions.append(
         f"Bridge Linux '{bridge_name}' criada (verificado via ip link show que nenhuma ponte previa existia) e colocada em UP."
     )
 
-    if mode == "apply" and allow_migrate_uplink and uplink and uplink != bridge_name and uplink in by_name:
-        uplink_info = by_name[uplink]
-        if uplink_info["kind"] == "wireless":
-            actions.append(
-                f"Migracao ignorada: interface '{uplink}' e Wi-Fi e nao suporta bridge L2 tradicional. Use Macvlan ou bridge isolada."
-            )
-            _run_post_bridge_connectivity_action(bridge_name, cfg, actions)
-            return
-
-        uplink_ipv4 = br["ipv4Cidr"] or (uplink_info["ipv4"][0] if uplink_info["ipv4"] else "")
-        gw = br["gateway"]
-        if not uplink_ipv4:
-            actions.append(
-                f"Migracao de '{uplink}' para '{bridge_name}' ignorada: nenhum IPv4/CIDR encontrado."
-            )
-            _run_post_bridge_connectivity_action(bridge_name, cfg, actions)
-            return
-
-        # Atomic-style migration with gateway verification and automatic rollback
-        run_cmd(["ip", "link", "set", uplink, "master", bridge_name], timeout=10)
-        run_cmd(["ip", "addr", "replace", uplink_ipv4, "dev", bridge_name], timeout=10)
-        run_cmd(["ip", "addr", "del", uplink_ipv4, "dev", uplink], timeout=10)
-        if gw:
-            run_cmd(["ip", "route", "replace", "default", "via", gw, "dev", bridge_name, "onlink"], timeout=10)
-
-        # Verify connectivity to gateway (ICMP ping + TCP socket fallback); rollback immediately if unreachable
-        reachable = True
-        if gw:
-            rc_ping, _, _ = run_cmd(["ping", "-I", bridge_name, "-c", "1", "-W", "2", gw], timeout=6)
-            if rc_ping == 0:
-                reachable = True
-            else:
-                sock_ok, _, _ = _tcp_socket_probe(gw, 53, bind_iface=bridge_name, timeout=2.0)
-                if not sock_ok:
-                    sock_ok, _, _ = _tcp_socket_probe("1.1.1.1", 443, bind_iface=bridge_name, timeout=2.0)
-                reachable = sock_ok
-
-        if reachable:
-            actions.append(
-                f"Uplink '{uplink}' anexado a '{bridge_name}' com IP {uplink_ipv4} e conectividade via gateway {gw} validada."
-            )
-        else:
-            # Rollback safely
-            run_cmd(["ip", "link", "set", uplink, "nomaster"], timeout=10)
-            run_cmd(["ip", "addr", "replace", uplink_ipv4, "dev", uplink], timeout=10)
-            run_cmd(["ip", "addr", "del", uplink_ipv4, "dev", bridge_name], timeout=10)
-            if gw:
-                run_cmd(["ip", "route", "replace", "default", "via", gw, "dev", uplink, "onlink"], timeout=10)
-            actions.append(
-                f"Rollback automatico executado: gateway {gw} nao respondeu apos mover '{uplink}' para '{bridge_name}'. Conexao original restaurada em '{uplink}'."
-            )
-    elif mode == "install":
-        actions.append(
-            f"Bridge '{bridge_name}' criada sem alterar o IP ativo de '{uplink}' durante a instalacao (seguro para acesso remoto). Ative a migracao de uplink no painel ou use o driver Macvlan diretamente em '{uplink}'."
-        )
-
-    _run_post_bridge_connectivity_action(bridge_name, cfg, actions)
+    ok_mig = _migrate_uplink_into_bridge(
+        bridge_name, uplink, by_name[uplink], cfg, actions, created_new_bridge=True
+    )
+    if ok_mig:
+        _run_post_bridge_connectivity_action(bridge_name, cfg, actions)
+    return ok_mig
 
 
 def _run_post_bridge_connectivity_action(
@@ -1481,7 +2414,7 @@ def test_bridge_connectivity(
         }
 
     target_gw = validate_ipv4(cfg.get("bridge", {}).get("gateway", "")) or default_gw
-    target_dns = validate_ipv4(cfg.get("bridge", {}).get("dns", ""))
+    target_dns_list = validate_dns_servers(cfg.get("bridge", {}).get("dns", ""), "").split()
 
     # Identifica se a bridge possui IPv4 na mesma sub-rede do gateway (ponte LAN/roteada)
     routed_gw_match = False
@@ -1531,8 +2464,8 @@ def test_bridge_connectivity(
 
         # Fallback TCP socket check caso o gateway bloqueie ICMP
         probe_targets: List[Tuple[str, int]] = []
-        if target_dns:
-            probe_targets.append((target_dns, 53))
+        for dns_ip in target_dns_list:
+            probe_targets.append((dns_ip, 53))
         probe_targets.append((target_gw, 53))
         probe_targets.append(("1.1.1.1", 443))
         for host, port in probe_targets:
@@ -1901,6 +2834,44 @@ def run_validations(cfg: Dict[str, Any]) -> Dict[str, Any]:
             }
         )
 
+    # 9. Multi-NIC & Multi-Bridge consistency check
+    configured_bridges = [b for b in (cfg.get("bridges") or []) if b.get("enabled", True)]
+    configured_nics = list(cfg.get("hostInterfaces") or [])
+    gw_owners: List[str] = []
+    for b in configured_bridges:
+        if b.get("addressMode") == "static" and b.get("gateway"):
+            gw_owners.append(b["name"])
+    for n in configured_nics:
+        if n.get("mode") == "static" and n.get("gateway"):
+            gw_owners.append(n["name"])
+    if len(gw_owners) > 1:
+        checks.append(
+            {
+                "id": "multi-gateway-conflict",
+                "category": "host",
+                "label": "Multiplos gateways padrao configurados",
+                "status": "warn",
+                "detail": f"Mais de uma interface declara gateway padrao ({', '.join(gw_owners)}). No Debian ifupdown, apenas a interface principal deve definir 'gateway'.",
+                "remediation": "Deixe o campo Gateway preenchido apenas na placa ou bridge de gerenciamento principal.",
+            }
+        )
+    if len(configured_bridges) > 1:
+        missing_extra = [b["name"] for b in configured_bridges if b["name"] not in by_name]
+        checks.append(
+            {
+                "id": "multi-bridges-status",
+                "category": "bridge",
+                "label": f"Pontes configuradas ({len(configured_bridges)})",
+                "status": "ok" if not missing_extra else "warn",
+                "detail": (
+                    f"Todas as bridges configuradas estao ativas no kernel: {', '.join(b['name'] for b in configured_bridges)}."
+                    if not missing_extra
+                    else f"Bridge(s) pendente(s) de aplicacao: {', '.join(missing_extra)}."
+                ),
+                "remediation": None if not missing_extra else "Clique em 'Aplicar configuracao de rede' para provisionar as bridges pendentes.",
+            }
+        )
+
     overall = "ok"
     if any(c["status"] == "error" for c in checks):
         overall = "error"
@@ -1917,6 +2888,7 @@ def run_validations(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "overallStatus": overall,
         "interfaces": interfaces,
         "checks": checks,
+        "interfacesPreview": render_debian_network_block(cfg),
     }
 
 
@@ -1946,6 +2918,11 @@ def main() -> int:
         help="Permite migrar o IP/uplink fisico para a bridge (apenas no modo apply).",
     )
     parser.add_argument(
+        "--apply-host-interfaces",
+        action="store_true",
+        help="Aplica o layout multi-placa e multi-bridge salvo em hostInterfaces/bridges (apenas no modo apply).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Imprime o resultado estruturado em JSON no stdout.",
@@ -1961,27 +2938,53 @@ def main() -> int:
     if args.mode in ("install", "apply"):
         prev_bridge_name = cfg["bridge"]["name"]
         ensure_modules_and_sysctl(actions)
-        allow_migrate = args.mode == "apply" and (
-            args.migrate_uplink or bool(cfg["bridge"].get("migrateUplink", False))
+        use_multi_nic_apply = bool(
+            args.mode == "apply"
+            and (args.apply_host_interfaces or cfg.get("applyHostInterfaces", False))
         )
-        ensure_linux_bridge(cfg, interfaces, args.mode, allow_migrate, actions)
-        # Se uma bridge existente foi reutilizada automaticamente, sincroniza o nome no arquivo salvo
-        if cfg["bridge"]["name"] != prev_bridge_name and is_root() and args.config:
-            try:
-                atomic_write_json(args.config, cfg, 0o600)
-            except OSError:
-                pass
-        # Re-detect after bridge creation so subsequent steps see updated state
-        interfaces = detect_interfaces()
-        ensure_macvlan_host_shim(cfg, interfaces, actions)
-        interfaces = detect_interfaces()
 
-        backend = detect_network_manager_backend()
-        persist_bridge_config_files(cfg, backend, actions, mode=args.mode)
-        if args.mode == "apply":
-            update_lxc_default_conf(cfg, actions)
-        ensure_docker_bridge_network(cfg, actions)
-        ensure_docker_macvlan_network(cfg, interfaces, actions)
+        if use_multi_nic_apply:
+            layout_ok = apply_host_network_layout(cfg, interfaces, actions)
+            interfaces = detect_interfaces()
+            ensure_macvlan_host_shim(cfg, interfaces, actions)
+            interfaces = detect_interfaces()
+            backend = detect_network_manager_backend()
+            if layout_ok:
+                persist_host_network_layout(cfg, backend, actions)
+                update_lxc_default_conf(cfg, actions)
+                if is_root() and args.config:
+                    try:
+                        atomic_write_json(args.config, cfg, 0o600)
+                    except OSError:
+                        pass
+            ensure_docker_bridge_network(cfg, actions)
+            ensure_docker_macvlan_network(cfg, interfaces, actions)
+        else:
+            allow_migrate = bool(
+                args.migrate_uplink
+                or cfg["bridge"].get("migrateUplink", False)
+                or (args.mode == "install")
+            )
+            bridge_ready = ensure_linux_bridge(cfg, interfaces, args.mode, allow_migrate, actions)
+            # Se uma bridge existente foi reutilizada automaticamente ou IPv4 foi atualizado, sincroniza o arquivo salvo
+            if is_root() and args.config and (cfg["bridge"]["name"] != prev_bridge_name or bridge_ready):
+                try:
+                    atomic_write_json(args.config, cfg, 0o600)
+                except OSError:
+                    pass
+            # Re-detect after bridge creation so subsequent steps see updated state
+            interfaces = detect_interfaces()
+            ensure_macvlan_host_shim(cfg, interfaces, actions)
+            interfaces = detect_interfaces()
+
+            backend = detect_network_manager_backend()
+            persist_bridge_config_files(
+                cfg, backend, actions, mode=args.mode, bridge_ready=bridge_ready
+            )
+            if args.mode == "apply" or bridge_ready:
+                update_lxc_default_conf(cfg, actions)
+            ensure_docker_bridge_network(cfg, actions)
+            ensure_docker_macvlan_network(cfg, interfaces, actions)
 
     report = run_validations(cfg)
     report["mode"] = args.mode
