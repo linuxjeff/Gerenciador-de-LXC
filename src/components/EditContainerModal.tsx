@@ -14,8 +14,10 @@ import type {
   LxcLogLevel,
   LxcMountEntry,
   LxcNetType,
+  SystemLogEntry,
   UpdateContainerConfigPayload,
 } from '../types/lxc.ts';
+import { lxcClient } from '../services/lxcClient.ts';
 import { copyToClipboard } from '../utils/clipboard.ts';
 
 interface EditContainerModalProps {
@@ -64,20 +66,25 @@ const ARCH_OPTIONS = ['amd64', 'arm64', 'i386', 'armhf'];
 const ARCH_ALIASES: Record<string, string> = {
   amd64: 'amd64',
   x86_64: 'amd64',
+  'x86-64': 'amd64',
   linux64: 'amd64',
   x64: 'amd64',
   i386: 'i386',
   i686: 'i386',
   x86: 'i386',
+  ia32: 'i386',
   linux32: 'i386',
   arm64: 'arm64',
   aarch64: 'arm64',
+  armv8: 'arm64',
   armhf: 'armhf',
   armv7l: 'armhf',
+  arm: 'armhf',
 };
 
 function normalizeClientArch(raw: string | undefined | null): string {
-  const cleaned = (raw ?? '').trim().toLowerCase();
+  const withoutComment = (raw ?? '').split('#')[0] ?? '';
+  const cleaned = withoutComment.trim().toLowerCase();
   if (!cleaned) return 'amd64';
   const mapped = ARCH_ALIASES[cleaned] ?? cleaned;
   return ARCH_OPTIONS.includes(mapped) ? mapped : 'amd64';
@@ -164,12 +171,37 @@ export function EditContainerModal({
   const [environmentVars, setEnvironmentVars] = useState<LxcEnvVar[]>([]);
   const [customParams, setCustomParams] = useState<LxcCustomParam[]>([]);
   const [restartIfRunning, setRestartIfRunning] = useState(false);
+  const [showErrorLogs, setShowErrorLogs] = useState(false);
+  const [errorLogs, setErrorLogs] = useState<SystemLogEntry[]>([]);
+  const [isLoadingErrorLogs, setIsLoadingErrorLogs] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
     setActiveTab('system');
     setCopiedPreview(false);
+    setShowErrorLogs(false);
+    setErrorLogs([]);
   }, [isOpen, containerName]);
+
+  useEffect(() => {
+    if (!isOpen || !errorMessage || !showErrorLogs || !containerName) return;
+    let cancelled = false;
+    setIsLoadingErrorLogs(true);
+    lxcClient
+      .getSystemLogs({ category: 'lxc', search: containerName, limit: 15 })
+      .then((res) => {
+        if (!cancelled) setErrorLogs(res.entries ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setErrorLogs([]);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingErrorLogs(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, errorMessage, showErrorLogs, containerName]);
 
   useEffect(() => {
     if (!initialConfig) return;
@@ -361,7 +393,7 @@ export function EditContainerModal({
       name,
       hostname,
       image,
-      architecture,
+      architecture: normalizeClientArch(architecture),
       autostart,
       startOrder: Number(startOrder) || 0,
       startDelay: Number(startDelay) || 0,
@@ -453,16 +485,52 @@ export function EditContainerModal({
         <form onSubmit={handleSubmit} className="flex-1 min-h-0 flex flex-col">
           <div className="flex-1 overflow-y-auto p-5 space-y-4">
             {errorMessage && (
-              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs font-medium text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900 rounded-lg">
-                <span>{errorMessage}</span>
-                {!initialConfig && (
-                  <button
-                    type="button"
-                    onClick={onRetryLoad}
-                    className="underline font-semibold whitespace-nowrap"
-                  >
-                    Tentar novamente
-                  </button>
+              <div className="px-3.5 py-2.5 text-xs font-medium text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900 rounded-lg space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>{errorMessage}</span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setShowErrorLogs((prev) => !prev)}
+                      className="underline font-semibold whitespace-nowrap"
+                    >
+                      {showErrorLogs ? 'Ocultar logs do sistema' : 'Ver logs detalhados do sistema'}
+                    </button>
+                    {!initialConfig && (
+                      <button
+                        type="button"
+                        onClick={onRetryLoad}
+                        className="underline font-semibold whitespace-nowrap"
+                      >
+                        Tentar novamente
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {showErrorLogs && (
+                  <div className="pt-2 border-t border-rose-200/80 dark:border-rose-900/80">
+                    {isLoadingErrorLogs ? (
+                      <p className="text-[11px] font-mono text-rose-700 dark:text-rose-300">
+                        Carregando eventos detalhados de {containerName}...
+                      </p>
+                    ) : errorLogs.length === 0 ? (
+                      <p className="text-[11px] font-mono text-rose-700 dark:text-rose-300">
+                        Nenhum evento detalhado encontrado nos logs do sistema para {containerName}.
+                      </p>
+                    ) : (
+                      <pre className="p-2.5 rounded-md bg-slate-950 text-slate-100 border border-slate-800 font-mono text-[11px] leading-relaxed overflow-x-auto max-h-44 whitespace-pre-wrap break-all">
+                        {errorLogs
+                          .slice(0, 12)
+                          .map((entry) => {
+                            const detailsTxt = entry.details
+                              ? `\n  DETAILS: ${JSON.stringify(entry.details)}`
+                              : '';
+                            return `[${entry.timestamp}] [${entry.level.toUpperCase()}] (${entry.source}) ${entry.message}${detailsTxt}`;
+                          })
+                          .join('\n')}
+                      </pre>
+                    )}
+                  </div>
                 )}
               </div>
             )}

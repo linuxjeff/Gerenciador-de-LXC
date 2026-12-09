@@ -61,16 +61,20 @@ const ARCH_REGEX = /^(amd64|i386|arm64|armhf|armel|ppc64el|s390x|riscv64)$/;
 const ARCH_ALIAS_MAP: Record<string, string> = {
   amd64: 'amd64',
   x86_64: 'amd64',
+  'x86-64': 'amd64',
   linux64: 'amd64',
   x64: 'amd64',
   i386: 'i386',
   i686: 'i386',
   x86: 'i386',
+  ia32: 'i386',
   linux32: 'i386',
   arm64: 'arm64',
   aarch64: 'arm64',
+  armv8: 'arm64',
   armhf: 'armhf',
   armv7l: 'armhf',
+  arm: 'armhf',
   armel: 'armel',
   armv5tel: 'armel',
   ppc64el: 'ppc64el',
@@ -80,7 +84,8 @@ const ARCH_ALIAS_MAP: Record<string, string> = {
 };
 
 function normalizeLxcArchitecture(raw: string | undefined | null, fallback = 'amd64'): string {
-  const cleaned = (raw ?? '').trim().toLowerCase();
+  const withoutComment = (raw ?? '').split('#')[0] ?? '';
+  const cleaned = withoutComment.trim().toLowerCase();
   if (!cleaned) return fallback;
   return ARCH_ALIAS_MAP[cleaned] ?? cleaned;
 }
@@ -916,19 +921,21 @@ function configureGuestNetworkFiles(
     }
     fs.writeFileSync(
       path.join(systemdNetDir, 'eth0.network'),
-      `[Match]\nName=eth0\n\n[Network]\nAddress=${ipCidr}\nGateway=${gateway}\nDNS=${dns}\n`,
+      `[Match]\nName=eth0\n\n[Network]\nAddress=${ipCidr}\nDNS=${dns}\n\n[Route]\nGateway=${gateway}\nGatewayOnLink=yes\n`,
       'utf-8'
     );
   }
 
   const alpineRelease = path.join(mountPoint, 'etc', 'alpine-release');
   const devuanVersion = path.join(mountPoint, 'etc', 'devuan_version');
-  if (fs.existsSync(alpineRelease) || fs.existsSync(devuanVersion)) {
+  const ifupdownFile = path.join(mountPoint, 'etc', 'network', 'interfaces');
+  const hasIfupdown = fs.existsSync(ifupdownFile);
+  if (fs.existsSync(alpineRelease) || fs.existsSync(devuanVersion) || hasIfupdown) {
     const netDir = path.join(mountPoint, 'etc', 'network');
     fs.mkdirSync(netDir, { recursive: true });
     fs.writeFileSync(
       path.join(netDir, 'interfaces'),
-      `auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet static\n    address ${ipCidr}\n    gateway ${gateway}\n`,
+      `auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet static\n    address ${ipCidr}\n    gateway ${gateway}\n    dns-nameservers ${dns}\n`,
       'utf-8'
     );
   }
@@ -958,7 +965,11 @@ function configureGuestNetworkFiles(
   fs.mkdirSync(etcDir, { recursive: true });
   const resolvPath = path.join(etcDir, 'resolv.conf');
   fs.rmSync(resolvPath, { force: true });
-  fs.writeFileSync(resolvPath, `nameserver ${dns}\n`, 'utf-8');
+  const resolvLines = [`nameserver ${dns}`];
+  if (dns !== '1.1.1.1' && dns !== '8.8.8.8') {
+    resolvLines.push('nameserver 1.1.1.1');
+  }
+  fs.writeFileSync(resolvPath, `${resolvLines.join('\n')}\n`, 'utf-8');
 }
 
 function generateMacAddress(): string {
@@ -1279,7 +1290,21 @@ function parseLegacyConfigToModel(
   }
 
   base.hostname = singles.get('lxc.uts.name') || container.name;
-  base.architecture = normalizeLxcArchitecture(singles.get('lxc.arch'), base.architecture);
+  const rawParsedArch = singles.get('lxc.arch');
+  base.architecture = normalizeLxcArchitecture(rawParsedArch, base.architecture);
+  if (rawParsedArch && rawParsedArch.trim() !== base.architecture) {
+    systemLogService.record({
+      level: 'debug',
+      category: 'lxc',
+      source: 'lxcService.parseConfig',
+      message: `Arquitetura lxc.arch normalizada ao ler "${container.name}": "${rawParsedArch}" -> "${base.architecture}".`,
+      details: {
+        container: container.name,
+        rawArch: rawParsedArch,
+        normalizedArch: base.architecture,
+      },
+    });
+  }
   if (singles.has('lxc.start.auto')) {
     base.autostart = singles.get('lxc.start.auto') === '1';
   }
@@ -1357,10 +1382,37 @@ function validateUpdateConfigPayload(
     throw new LxcValidationError('Identificador de imagem inválido.');
   }
 
-  const rawArchitecture = sanitizeSingleLine(payload.architecture || 'amd64', 'Arquitetura', 20);
+  const rawArchitecture = sanitizeSingleLine(payload.architecture || 'amd64', 'Arquitetura', 40);
   const architecture = normalizeLxcArchitecture(rawArchitecture, 'amd64');
   if (!ARCH_REGEX.test(architecture)) {
-    throw new LxcValidationError('Arquitetura inválida (ex.: amd64, arm64, i386, armhf).');
+    systemLogService.record({
+      level: 'warn',
+      category: 'lxc',
+      source: 'lxcService.validateConfig',
+      message: `Validação de arquitetura rejeitada para "${name}": valor recebido "${rawArchitecture}" (normalizado: "${architecture}").`,
+      details: {
+        container: name,
+        rawArchitecture,
+        normalizedArchitecture: architecture,
+        allowedArchitectures: ['amd64', 'arm64', 'i386', 'armhf', 'armel', 'ppc64el', 's390x', 'riscv64'],
+      },
+    });
+    throw new LxcValidationError(
+      `Arquitetura inválida "${rawArchitecture}" (ex.: amd64, arm64, i386, armhf).`
+    );
+  }
+  if (rawArchitecture && rawArchitecture !== architecture) {
+    systemLogService.record({
+      level: 'info',
+      category: 'lxc',
+      source: 'lxcService.validateConfig',
+      message: `Arquitetura normalizada ao salvar "${name}": "${rawArchitecture}" -> "${architecture}".`,
+      details: {
+        container: name,
+        rawArchitecture,
+        normalizedArchitecture: architecture,
+      },
+    });
   }
 
   const startOrder = parseIntInRange(payload.startOrder, 'Ordem de autostart', 0, 10000, 0);
