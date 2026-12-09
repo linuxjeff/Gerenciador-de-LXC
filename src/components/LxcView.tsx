@@ -135,13 +135,16 @@ export function LxcView({
   const [isSavingDaemon, setIsSavingDaemon] = useState(false);
 
   const hasLoadedOverviewRef = useRef(false);
+  const overviewReqIdRef = useRef(0);
 
   const loadOverview = useCallback(
     async (silent = false) => {
+      const reqId = ++overviewReqIdRef.current;
       if (!silent) setIsLoading(true);
       setErrorMessage(null);
       try {
         const data = await lxcClient.getLxcOverview();
+        if (reqId !== overviewReqIdRef.current) return;
         setOverview(data);
         hasLoadedOverviewRef.current = true;
         onContainersSynced(data.containers);
@@ -158,11 +161,14 @@ export function LxcView({
         setApparmorProfile(data.daemonConfig.apparmorProfile);
         setLogLevel(data.daemonConfig.logLevel);
       } catch (error) {
+        if (reqId !== overviewReqIdRef.current) return;
         setErrorMessage(
           error instanceof Error ? error.message : 'Não foi possível carregar os contêineres LXC.'
         );
       } finally {
-        setIsLoading(false);
+        if (reqId === overviewReqIdRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [onContainersSynced, onImagesSynced]
@@ -549,7 +555,7 @@ export function LxcView({
       {/* SUBTAB 1: LXC CONTAINERS */}
       {subTab === 'containers' && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-          {isLoading ? (
+          {isLoading && !overview ? (
             <div className="divide-y divide-slate-200 dark:divide-slate-800">
               {[0, 1, 2].map((idx) => (
                 <div key={idx} className="px-4 h-16 flex items-center justify-between animate-pulse">

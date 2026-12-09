@@ -132,7 +132,7 @@ export function DockerView({
         error instanceof Error ? error.message : 'Erro ao consultar o ambiente Docker.'
       );
     } finally {
-      if (!silent) setIsLoading(false);
+      setIsLoading(false);
     }
   }, []);
 
@@ -635,7 +635,7 @@ export function DockerView({
       {/* SUBTAB 1: CONTAINERS TABLE */}
       {subTab === 'containers' && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-          {isLoading ? (
+          {isLoading && !overview ? (
             <div className="divide-y divide-slate-200 dark:divide-slate-800">
               {[0, 1, 2].map((idx) => (
                 <div key={idx} className="px-4 h-16 flex items-center justify-between animate-pulse">

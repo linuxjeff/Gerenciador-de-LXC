@@ -161,11 +161,14 @@ export function ImagesView({
         );
       }
 
-      await Promise.all(tasks);
-      if (errors.length > 0) {
-        setErrorMessage(errors.join(' · '));
+      try {
+        await Promise.all(tasks);
+        if (errors.length > 0) {
+          setErrorMessage(errors.join(' · '));
+        }
+      } finally {
+        setIsLoading(false);
       }
-      if (!silent) setIsLoading(false);
     },
     [canViewLxc, canViewDocker]
   );

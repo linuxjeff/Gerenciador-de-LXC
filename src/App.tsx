@@ -183,6 +183,7 @@ export default function App() {
       setEditTargetName(null);
       setIsCreateModalOpen(false);
       setIsChangePasswordOpen(false);
+      setLxcRefreshToken(0);
       void checkAuthStatus();
     });
     return () => setUnauthorizedHandler(null);
@@ -202,6 +203,7 @@ export default function App() {
     setTerminalContainerName(null);
     setHostMetrics(null);
     setContainers([]);
+    setLxcRefreshToken(0);
     await checkAuthStatus();
   };
 
@@ -267,9 +269,7 @@ export default function App() {
           : 'Não foi possível carregar as métricas do servidor.'
       );
     } finally {
-      if (!silent) {
-        setIsLoadingHost(false);
-      }
+      setIsLoadingHost(false);
     }
   }, []);
 

@@ -576,7 +576,7 @@ export function IpPoolsPanel({
               </button>
             </div>
 
-            {isLoading ? (
+            {isLoading && !overview ? (
               <div className="p-6 text-xs text-slate-500 dark:text-slate-400">
                 Consultando faixas de IP e endereços ocupados...
               </div>

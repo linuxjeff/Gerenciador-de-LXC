@@ -284,7 +284,7 @@ export function NetworkSetupPanel({
             : 'Não foi possível carregar a configuração de placas e redes.'
         );
       } finally {
-        if (!silent) setIsLoading(false);
+        setIsLoading(false);
       }
     },
     [hydrateDraft]

@@ -131,7 +131,7 @@ export function LogsView({ permissions }: LogsViewProps) {
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Erro ao carregar logs do sistema.');
     } finally {
-      if (!silent) setIsLoadingLogs(false);
+      setIsLoadingLogs(false);
     }
   }, []);
 
