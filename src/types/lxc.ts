@@ -444,6 +444,73 @@ export interface UpdateFirewallRulePayload {
   enabled?: boolean;
 }
 
+export type UfwAction = 'allow' | 'deny' | 'reject' | 'limit';
+export type UfwDirection = 'in' | 'out' | 'route';
+export type UfwProtocol = 'any' | 'tcp' | 'udp';
+export type UfwDefaultPolicy = 'allow' | 'deny' | 'reject';
+export type UfwLoggingLevel = 'off' | 'low' | 'medium' | 'high' | 'full';
+
+export interface UfwRule {
+  number: number;
+  to: string;
+  action: UfwAction;
+  direction: UfwDirection;
+  from: string;
+  port: string;
+  protocol: UfwProtocol;
+  interfaceIn: string;
+  interfaceOut: string;
+  comment: string;
+  v6: boolean;
+  rawLine: string;
+  deleteSpec: string[];
+}
+
+export interface UfwDefaults {
+  incoming: UfwDefaultPolicy;
+  outgoing: UfwDefaultPolicy;
+  routed: UfwDefaultPolicy;
+}
+
+export interface UfwStatusResponse {
+  installed: boolean;
+  available: boolean;
+  sandboxMode: boolean;
+  active: boolean;
+  logging: UfwLoggingLevel;
+  defaults: UfwDefaults;
+  rules: UfwRule[];
+  rawStatus: string;
+  panelPorts: {
+    httpPort: number;
+    httpsPort: number;
+    httpsEnabled: boolean;
+  };
+  lastError: string | null;
+}
+
+export interface CreateUfwRulePayload {
+  action: UfwAction;
+  direction: UfwDirection;
+  protocol: UfwProtocol;
+  port?: string;
+  from?: string;
+  to?: string;
+  interfaceName?: string;
+  comment?: string;
+}
+
+export interface ToggleUfwPayload {
+  enabled: boolean;
+  ensurePanelAccess?: boolean;
+  ensureSsh?: boolean;
+  ensureLxcForwarding?: boolean;
+}
+
+export interface ApplyUfwPresetPayload {
+  preset: 'ssh' | 'ssh-limit' | 'panel-web' | 'dns-mdns';
+}
+
 export interface HostDiskInfo {
   filesystem: string;
   mountPoint: string;

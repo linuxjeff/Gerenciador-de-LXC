@@ -41,6 +41,12 @@ import type {
   SystemLogsResponse,
   TlsMutationResponse,
   TlsStatusResponse,
+  ApplyUfwPresetPayload,
+  CreateUfwRulePayload,
+  ToggleUfwPayload,
+  UfwDefaults,
+  UfwLoggingLevel,
+  UfwStatusResponse,
   UpdateContainerConfigPayload,
   UpdateDockerContainerPayload,
   UpdateDockerDaemonConfigPayload,
@@ -246,6 +252,63 @@ export const lxcClient = {
 
   syncFirewall(): Promise<{ applied: boolean; error: string | null }> {
     return requestJson<{ applied: boolean; error: string | null }>('/api/firewall/sync', {
+      method: 'POST',
+    });
+  },
+
+  getUfwStatus(): Promise<UfwStatusResponse> {
+    return requestJson<UfwStatusResponse>('/api/firewall/ufw');
+  },
+
+  toggleUfw(payload: ToggleUfwPayload): Promise<UfwStatusResponse> {
+    return requestJson<UfwStatusResponse>('/api/firewall/ufw/toggle', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateUfwDefaults(payload: Partial<UfwDefaults>): Promise<UfwStatusResponse> {
+    return requestJson<UfwStatusResponse>('/api/firewall/ufw/defaults', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  setUfwLogging(level: UfwLoggingLevel): Promise<UfwStatusResponse> {
+    return requestJson<UfwStatusResponse>('/api/firewall/ufw/logging', {
+      method: 'PUT',
+      body: JSON.stringify({ level }),
+    });
+  },
+
+  addUfwRule(payload: CreateUfwRulePayload): Promise<UfwStatusResponse> {
+    return requestJson<UfwStatusResponse>('/api/firewall/ufw/rules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  applyUfwPreset(payload: ApplyUfwPresetPayload): Promise<UfwStatusResponse> {
+    return requestJson<UfwStatusResponse>('/api/firewall/ufw/presets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteUfwRule(ruleNumber: number): Promise<UfwStatusResponse> {
+    return requestJson<UfwStatusResponse>(`/api/firewall/ufw/rules/${ruleNumber}`, {
+      method: 'DELETE',
+    });
+  },
+
+  reloadUfw(): Promise<UfwStatusResponse> {
+    return requestJson<UfwStatusResponse>('/api/firewall/ufw/reload', {
+      method: 'POST',
+    });
+  },
+
+  resetUfw(): Promise<UfwStatusResponse> {
+    return requestJson<UfwStatusResponse>('/api/firewall/ufw/reset', {
       method: 'POST',
     });
   },

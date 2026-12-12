@@ -71,12 +71,12 @@ function resolveTlsDir(): string {
   return path.resolve(process.cwd(), '.lxc-tls');
 }
 
-function resolveDefaultHttpsPort(httpPort: number): number {
+function resolveDefaultHttpsPort(_httpPort?: number): number {
   const fromEnv = Number(process.env.LXC_HTTPS_PORT);
   if (Number.isInteger(fromEnv) && fromEnv >= 1 && fromEnv <= 65535) {
     return fromEnv;
   }
-  return httpPort === 80 ? 443 : 8443;
+  return 443;
 }
 
 function validatePort(raw: unknown, fallback: number): number {
@@ -399,7 +399,7 @@ function syncAvahiServiceProtocol(httpsEnabled: boolean, activePort: number): vo
 
 class TlsCertificateService {
   private liveProtocol: 'http' | 'https' = 'http';
-  private activeHttpPort = Number(process.env.LXC_PANEL_PORT) || 3000;
+  private activeHttpPort = Number(process.env.LXC_PANEL_PORT) || 80;
   private liveSwitchSupported = false;
 
   configureRuntime(opts: {

@@ -19,6 +19,7 @@ import {
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
 import { copyToClipboard } from '../utils/clipboard.ts';
+import { UfwPanel } from './UfwPanel.tsx';
 import type {
   ContainerFirewallPolicy,
   FirewallAction,
@@ -33,7 +34,10 @@ import type {
 interface FirewallViewProps {
   containers: LxcContainer[];
   canManage: boolean;
+  isGlobalAccess: boolean;
 }
+
+type FirewallSubTab = 'ufw' | 'containers';
 
 const DIRECTION_LABELS: Record<FirewallDirection, string> = {
   IN: 'Entrada',
@@ -52,7 +56,10 @@ function stripCidr(ipv4: string | null): string {
   return ipv4.split('/')[0] || ipv4;
 }
 
-export function FirewallView({ containers, canManage }: FirewallViewProps) {
+export function FirewallView({ containers, canManage, isGlobalAccess }: FirewallViewProps) {
+  const [activeTab, setActiveTab] = useState<FirewallSubTab>(
+    isGlobalAccess ? 'ufw' : 'containers'
+  );
   const [fwState, setFwState] = useState<FirewallStateResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -97,6 +104,12 @@ export function FirewallView({ containers, canManage }: FirewallViewProps) {
       setIsLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!isGlobalAccess && activeTab === 'ufw') {
+      setActiveTab('containers');
+    }
+  }, [isGlobalAccess, activeTab]);
 
   useEffect(() => {
     void loadFirewall();
@@ -356,51 +369,100 @@ export function FirewallView({ containers, canManage }: FirewallViewProps) {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            Firewall de Contêineres
+            Firewall
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Controle tráfego de entrada, saída e redirecionamento de portas (DNAT) via chains isoladas{' '}
-            <span className="font-mono text-xs">LXC_PANEL_FWD</span> e{' '}
-            <span className="font-mono text-xs">LXC_PANEL_NAT</span>.
+            {activeTab === 'ufw'
+              ? 'Gerencie o firewall UFW do servidor Debian 13 (status, políticas padrão, portas, IPs e logs).'
+              : (
+                <>
+                  Controle tráfego de entrada, saída e redirecionamento de portas (DNAT) via chains isoladas{' '}
+                  <span className="font-mono text-xs">LXC_PANEL_FWD</span> e{' '}
+                  <span className="font-mono text-xs">LXC_PANEL_NAT</span>.
+                </>
+              )}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        {activeTab === 'containers' && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadFirewall()}
+              disabled={isLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              <span>Atualizar</span>
+            </button>
+
+            {canManage && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleSyncIptables()}
+                  disabled={isSyncing}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
+                >
+                  <Shield className="w-3.5 h-3.5" />
+                  <span>{isSyncing ? 'Sincronizando...' : 'Sincronizar iptables'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openCreateModal()}
+                  disabled={containers.length === 0}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Nova Regra</span>
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Sub-tab Switcher */}
+      {isGlobalAccess && (
+        <div
+          role="tablist"
+          aria-label="Modos de firewall"
+          className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg"
+        >
           <button
             type="button"
-            onClick={() => void loadFirewall()}
-            disabled={isLoading}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap"
+            role="tab"
+            aria-selected={activeTab === 'ufw'}
+            onClick={() => setActiveTab('ufw')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              activeTab === 'ufw'
+                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-            <span>Atualizar</span>
+            Firewall do Servidor (UFW)
           </button>
-
-          {canManage && (
-            <>
-              <button
-                type="button"
-                onClick={() => void handleSyncIptables()}
-                disabled={isSyncing}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
-              >
-                <Shield className="w-3.5 h-3.5" />
-                <span>{isSyncing ? 'Sincronizando...' : 'Sincronizar iptables'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => openCreateModal()}
-                disabled={containers.length === 0}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Nova Regra</span>
-              </button>
-            </>
-          )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'containers'}
+            onClick={() => setActiveTab('containers')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              activeTab === 'containers'
+                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            Contêineres LXC (iptables)
+          </button>
         </div>
-      </div>
+      )}
+
+      {activeTab === 'ufw' && isGlobalAccess ? (
+        <UfwPanel canManage={canManage} />
+      ) : (
+        <>
 
       {feedbackMessage && (
         <div className="flex items-center justify-between gap-4 px-4 py-3 text-sm text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-900 rounded-lg">
@@ -622,7 +684,7 @@ export function FirewallView({ containers, canManage }: FirewallViewProps) {
               </span>
             </div>
 
-            {isLoading ? (
+            {isLoading && !fwState ? (
               <div className="divide-y divide-slate-200 dark:divide-slate-800">
                 {[0, 1, 2].map((row) => (
                   <div key={row} className="px-5 h-12 flex items-center justify-between animate-pulse">
@@ -839,6 +901,8 @@ export function FirewallView({ containers, canManage }: FirewallViewProps) {
               </div>
             )}
           </section>
+        </>
+      )}
         </>
       )}
 

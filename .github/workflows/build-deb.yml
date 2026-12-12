@@ -1,4 +1,4 @@
-name: Build pacote .deb
+name: Build e Publicação de Release (.deb)
 
 on:
   push:
@@ -26,7 +26,7 @@ on:
         default: ''
         type: string
       create_release:
-        description: 'Criar tag vX.Y.Z e publicar GitHub Release automaticamente'
+        description: 'Publicar arquivos gerados no GitHub Release'
         required: false
         default: true
         type: boolean
@@ -40,21 +40,20 @@ concurrency:
 
 jobs:
   build-deb:
-    name: Empacotar gerenciador-lxc (.deb)
+    name: Empacotar e publicar gerenciador-lxc (.deb)
     runs-on: ubuntu-latest
 
     steps:
       - name: Baixar código do repositório (com histórico e tags)
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
 
       - name: Configurar Node.js 22
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v4
         with:
           node-version: '22'
-          package-manager-cache: false
 
       - name: Instalar dependências
         run: npm install --legacy-peer-deps --no-audit --no-fund
@@ -78,22 +77,23 @@ jobs:
           SHOULD_RELEASE="false"
           TAG_NAME=""
           RAW_VER=""
+          PREV_TAG=""
 
           if [ "$REF_TYPE" = "tag" ]; then
             RAW_VER="${REF_NAME#v}"
             TAG_NAME="$REF_NAME"
             SHOULD_RELEASE="true"
+            PREV_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)"
             echo "Modo tag detectado: $TAG_NAME"
           else
-            # Em push de branch, se HEAD já tiver uma tag SemVer apontando para este commit,
-            # reutiliza a versão e evita duplicar release (o gatilho da tag já publica).
             HEAD_TAG="$(git tag --points-at HEAD 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
 
             if [ "$EVENT_NAME" = "push" ] && [ -n "$HEAD_TAG" ]; then
               RAW_VER="${HEAD_TAG#v}"
               TAG_NAME="$HEAD_TAG"
-              SHOULD_RELEASE="false"
-              echo "Commit já possui tag $HEAD_TAG — reutilizando versão $RAW_VER."
+              SHOULD_RELEASE="true"
+              PREV_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)"
+              echo "Commit já possui tag $HEAD_TAG — reutilizando versão $RAW_VER e garantindo publicação na Release."
             elif [ "$EVENT_NAME" = "workflow_dispatch" ] && { [ "$INPUT_BUMP" = "custom" ] || [ -n "$INPUT_VERSION" ]; }; then
               if [ -z "$INPUT_VERSION" ]; then
                 echo "Informe o campo 'version' ao selecionar bump=custom." >&2
@@ -101,12 +101,14 @@ jobs:
               fi
               RAW_VER="${INPUT_VERSION#v}"
               TAG_NAME="v${RAW_VER}"
+              PREV_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
               if [ "$INPUT_CREATE_RELEASE" = "true" ]; then
                 SHOULD_RELEASE="true"
               fi
               echo "Modo manual customizado: $RAW_VER"
             else
               LAST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+              PREV_TAG="$LAST_TAG"
               if [ -n "$LAST_TAG" ]; then
                 BASE_VER="${LAST_TAG#v}"
                 COMMIT_RANGE="${LAST_TAG}..HEAD"
@@ -181,13 +183,16 @@ jobs:
 
           echo "version=$RAW_VER" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
           echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
           echo "Versão final selecionada: $RAW_VER (tag=$TAG_NAME · publicar_release=$SHOULD_RELEASE)"
 
       - name: Gerar pacote .deb
         env:
           PKG_VERSION: ${{ steps.pkg_version.outputs.version }}
-        run: npm run build:deb
+        run: |
+          rm -rf release
+          PKG_VERSION="$PKG_VERSION" npm run build:deb
 
       - name: Validar metadados, smoke test e gerar SHA256SUMS
         env:
@@ -203,10 +208,16 @@ jobs:
 
           NODE_ENV=production \
           LXC_PANEL_PORT=18080 \
+          LXC_HTTPS_PORT=18443 \
+          LXC_TLS_DIR=/tmp/ci-tls \
           LXC_AUTH_FILE=/tmp/ci-auth.json \
           LXC_FIREWALL_FILE=/tmp/ci-firewall.json \
+          LXC_UFW_SANDBOX_FILE=/tmp/ci-ufw.json \
           LXC_DOCKER_STATE_FILE=/tmp/ci-docker.json \
           LXC_DAEMON_CONFIG_FILE=/tmp/ci-lxc-daemon.json \
+          LXC_IP_POOL_FILE=/tmp/ci-ip-pool.json \
+          LXC_NETWORK_SETUP_FILE=/tmp/ci-net-setup.json \
+          LXC_NETWORK_REPORT_FILE=/tmp/ci-net-report.json \
           LXC_SYSTEM_LOG_FILE=/tmp/ci-panel.jsonl \
           LXC_MDNS_ENABLED=false \
             node build/deb-staging/opt/gerenciador-lxc/server.mjs &
@@ -224,8 +235,8 @@ jobs:
           kill "$SERVER_PID" 2>/dev/null || true
           trap - EXIT
 
-      - name: Anexar .deb nos Artifacts da execução
-        uses: actions/upload-artifact@v6
+      - name: Anexar arquivos gerados nos Artifacts da execução
+        uses: actions/upload-artifact@v4
         with:
           name: gerenciador-lxc-${{ steps.pkg_version.outputs.version }}-deb
           path: |
@@ -233,56 +244,93 @@ jobs:
             release/SHA256SUMS.txt
           retention-days: 30
 
-      - name: Publicar GitHub Release automática (tag + .deb)
+      - name: Publicar arquivos gerados no GitHub Release
+        id: publish_release
         if: steps.pkg_version.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
           TAG_NAME: ${{ steps.pkg_version.outputs.tag }}
+          PREV_TAG: ${{ steps.pkg_version.outputs.prev_tag }}
           PKG_VERSION: ${{ steps.pkg_version.outputs.version }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           DEB_PATH="release/gerenciador-lxc_${PKG_VERSION}_all.deb"
-          SHA_LINE="$(cat release/SHA256SUMS.txt)"
+          SHA_PATH="release/SHA256SUMS.txt"
+          SHA_LINE="$(cat "$SHA_PATH")"
+
+          if [ -n "$PREV_TAG" ] && git rev-parse -q --verify "refs/tags/${PREV_TAG}" >/dev/null 2>&1; then
+            CHANGELOG="$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:'- %s (%h)' || true)"
+          else
+            CHANGELOG="$(git log -n 15 --no-merges --pretty=format:'- %s (%h)' || true)"
+          fi
+          if [ -z "$CHANGELOG" ]; then
+            CHANGELOG="- Build e empacotamento da versão ${PKG_VERSION}."
+          fi
+
           cat <<EOF > release/RELEASE_NOTES.md
-          Pacote Debian 13 (trixie) pronto para instalação ou atualização por cima de versões anteriores:
+          ### Instalação / Atualização (Debian 13)
 
           \`\`\`bash
           sudo apt update && sudo apt install ./gerenciador-lxc_${PKG_VERSION}_all.deb
           \`\`\`
 
-          **SHA256:**
+          ### Verificação de integridade (SHA256)
+
           \`\`\`text
           ${SHA_LINE}
           \`\`\`
 
-          Após instalar, acesse:
-          - \`http://gerenciado-lxc.local/\` (mDNS)
-          - \`http://<IP-DO-SERVIDOR>/\`
+          ### Acesso após instalação
+          - \`http://gerenciado-lxc.local/\` ou \`https://gerenciado-lxc.local/\` (mDNS)
+          - \`http://<IP-DO-SERVIDOR>/\` ou \`https://<IP-DO-SERVIDOR>/\` (portas padrão: HTTP 80 / HTTPS 443)
+
+          ### Alterações desta versão
+          ${CHANGELOG}
           EOF
 
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" "$DEB_PATH" release/SHA256SUMS.txt --clobber
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPO" >/dev/null 2>&1; then
+            echo "Release ${TAG_NAME} já existe — atualizando arquivos anexados e notas..."
+            gh release upload "$TAG_NAME" "$DEB_PATH" "$SHA_PATH" \
+              --repo "$GITHUB_REPO" \
+              --clobber
+            gh release edit "$TAG_NAME" \
+              --repo "$GITHUB_REPO" \
+              --title "Gerenciador de LXC v${PKG_VERSION}" \
+              --notes-file release/RELEASE_NOTES.md \
+              --latest
           else
-            gh release create "$TAG_NAME" "$DEB_PATH" release/SHA256SUMS.txt \
+            echo "Criando GitHub Release ${TAG_NAME} com arquivos gerados..."
+            gh release create "$TAG_NAME" "$DEB_PATH" "$SHA_PATH" \
+              --repo "$GITHUB_REPO" \
               --target "$TARGET_SHA" \
               --title "Gerenciador de LXC v${PKG_VERSION}" \
               --notes-file release/RELEASE_NOTES.md \
-              --generate-notes
+              --latest
           fi
+
+          RELEASE_URL="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPO" --json url --jq '.url')"
+          echo "url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
+          echo "GitHub Release publicada com sucesso: $RELEASE_URL"
 
       - name: Resumo da execução
         env:
           PKG_VERSION: ${{ steps.pkg_version.outputs.version }}
           TAG_NAME: ${{ steps.pkg_version.outputs.tag }}
           SHOULD_RELEASE: ${{ steps.pkg_version.outputs.should_release }}
+          RELEASE_URL: ${{ steps.publish_release.outputs.url }}
         run: |
           {
             echo "### Gerenciador de LXC v${PKG_VERSION}"
             echo ""
             echo "- **Pacote:** \`gerenciador-lxc_${PKG_VERSION}_all.deb\`"
+            echo "- **Checksums:** \`SHA256SUMS.txt\`"
             echo "- **Tag:** \`${TAG_NAME}\`"
             echo "- **Release publicada:** \`${SHOULD_RELEASE}\`"
+            if [ -n "$RELEASE_URL" ]; then
+              echo "- **Link da Release:** ${RELEASE_URL}"
+            fi
             echo ""
             echo '```bash'
             echo "sudo apt update && sudo apt install ./gerenciador-lxc_${PKG_VERSION}_all.deb"

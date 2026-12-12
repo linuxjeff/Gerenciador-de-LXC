@@ -321,7 +321,7 @@ export function HttpsSecurityView() {
 
         <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
           <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            HTTP Comum (Porta {status?.httpPort ?? 3000})
+            HTTP Comum (Porta {status?.httpPort ?? 80})
           </span>
           <div className="mt-2">
             <span

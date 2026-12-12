@@ -200,14 +200,14 @@ Section: admin
 Priority: optional
 Architecture: ${PKG_ARCH}
 Maintainer: Equipe LXC <dev@gerenciador-lxc.local>
-Depends: nodejs (>= 20.0.0), lxc, lxc-templates, iproute2, bridge-utils, uidmap, dnsmasq-base, iptables, openssl, xfsprogs, btrfs-progs, e2fsprogs, git, util-linux, python3, avahi-daemon, avahi-utils, libnss-mdns
+Depends: nodejs (>= 20.0.0), lxc, lxc-templates, iproute2, bridge-utils, uidmap, dnsmasq-base, iptables, ufw, openssl, xfsprogs, btrfs-progs, e2fsprogs, git, util-linux, python3, avahi-daemon, avahi-utils, libnss-mdns
 Suggests: docker.io | docker-ce, docker-compose-v2
 Description: Gerenciador Web de Conteineres LXC e Docker para Debian 13
  Painel web leve em Express + React para listar, criar, configurar,
- transferir arquivos, gerenciar firewall, acessar via terminal interativo,
- monitorar recursos do host, logs em tempo real e expandir discos virtuais
- de conteineres LXC e Docker no Debian 13 com descoberta mDNS
- (gerenciado-lxc.local).
+ transferir arquivos, gerenciar firewall (UFW e iptables), acessar via
+ terminal interativo, monitorar recursos do host, logs em tempo real e
+ expandir discos virtuais de conteineres LXC e Docker no Debian 13 com
+ descoberta mDNS (gerenciado-lxc.local).
 `;
 fs.writeFileSync(path.join(debianDir, 'control'), controlContent, 'utf-8');
 

@@ -31,9 +31,12 @@ import {
   tlsService,
   type ActiveTlsCredentials,
 } from './src/server/tlsService.ts';
+import { UfwValidationError, ufwService } from './src/server/ufwService.ts';
 import type { AuthUser, FileTargetKind, PermissionKey, SystemLogCategory } from './src/types/lxc.ts';
 
-const PORT = Number(process.env.LXC_PANEL_PORT) || 3000;
+const PORT =
+  Number(process.env.LXC_PANEL_PORT) || (process.env.NODE_ENV === 'production' ? 80 : 3000);
+const CONFIGURED_HTTP_PORT = Number(process.env.LXC_PANEL_PORT) || 80;
 const LIVE_TLS_SWITCH =
   process.env.LXC_TLS_LIVE_SWITCH === 'true' ||
   (process.env.NODE_ENV === 'production' && process.env.LXC_TLS_PREVIEW_ONLY !== 'true');
@@ -1393,6 +1396,235 @@ async function startServer() {
     }
   );
 
+  // Host UFW Firewall Management (global host scope only)
+  app.get(
+    '/api/firewall/ufw',
+    requireAuth,
+    requirePermission('firewallView'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'O firewall do servidor (UFW) está disponível apenas para contas com acesso global.',
+        });
+        return;
+      }
+      try {
+        const status = await ufwService.getStatus();
+        res.json(status);
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao consultar o status do UFW.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/firewall/ufw/toggle',
+    requireAuth,
+    requirePermission('firewallManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Apenas contas com acesso global podem alterar o estado do UFW.',
+        });
+        return;
+      }
+      try {
+        const status = await ufwService.toggleEnabled(req.body ?? {});
+        res.json(status);
+      } catch (error) {
+        if (error instanceof UfwValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao ativar/desativar o UFW.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.put(
+    '/api/firewall/ufw/defaults',
+    requireAuth,
+    requirePermission('firewallManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Apenas contas com acesso global podem alterar as políticas padrão do UFW.',
+        });
+        return;
+      }
+      try {
+        const status = await ufwService.updateDefaults(req.body ?? {});
+        res.json(status);
+      } catch (error) {
+        if (error instanceof UfwValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar políticas padrão do UFW.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.put(
+    '/api/firewall/ufw/logging',
+    requireAuth,
+    requirePermission('firewallManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Apenas contas com acesso global podem alterar os logs do UFW.',
+        });
+        return;
+      }
+      try {
+        const status = await ufwService.setLogging(req.body?.level);
+        res.json(status);
+      } catch (error) {
+        if (error instanceof UfwValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao configurar logs do UFW.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/firewall/ufw/rules',
+    requireAuth,
+    requirePermission('firewallManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Apenas contas com acesso global podem adicionar regras UFW.',
+        });
+        return;
+      }
+      try {
+        const status = await ufwService.addRule(req.body ?? {});
+        res.status(201).json(status);
+      } catch (error) {
+        if (error instanceof UfwValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao criar regra no UFW.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/firewall/ufw/presets',
+    requireAuth,
+    requirePermission('firewallManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Apenas contas com acesso global podem aplicar modelos UFW.',
+        });
+        return;
+      }
+      try {
+        const status = await ufwService.applyPreset(req.body ?? {});
+        res.json(status);
+      } catch (error) {
+        if (error instanceof UfwValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao aplicar modelo de regras UFW.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/firewall/ufw/rules/:number',
+    requireAuth,
+    requirePermission('firewallManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Apenas contas com acesso global podem remover regras UFW.',
+        });
+        return;
+      }
+      try {
+        const status = await ufwService.deleteRule(req.params.number);
+        res.json(status);
+      } catch (error) {
+        if (error instanceof UfwValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao remover regra UFW.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/firewall/ufw/reload',
+    requireAuth,
+    requirePermission('firewallManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Apenas contas com acesso global podem recarregar o UFW.',
+        });
+        return;
+      }
+      try {
+        const status = await ufwService.reload();
+        res.json(status);
+      } catch (error) {
+        if (error instanceof UfwValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao recarregar o UFW.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/firewall/ufw/reset',
+    requireAuth,
+    requirePermission('firewallManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Apenas contas com acesso global podem resetar o UFW.',
+        });
+        return;
+      }
+      try {
+        const status = await ufwService.reset();
+        res.json(status);
+      } catch (error) {
+        if (error instanceof UfwValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Erro ao resetar o UFW.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
   // Docker Container Management (configurable data-root, disk quotas, resources, live stats)
   app.get(
     '/api/docker/overview',
@@ -2447,7 +2679,7 @@ async function startServer() {
 
   const initialProtocol: 'http' | 'https' = activeServer instanceof https.Server ? 'https' : 'http';
   tlsService.configureRuntime({
-    httpPort: PORT,
+    httpPort: LIVE_TLS_SWITCH ? PORT : CONFIGURED_HTTP_PORT,
     liveProtocol: initialProtocol,
     liveSwitchSupported: LIVE_TLS_SWITCH,
   });

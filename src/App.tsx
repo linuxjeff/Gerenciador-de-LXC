@@ -594,6 +594,7 @@ export default function App() {
             <FirewallView
               containers={containers}
               canManage={authUser.permissions.firewallManage}
+              isGlobalAccess={authUser.allowedContainers === null}
             />
           ) : activeSection === 'users' && authUser.permissions.usersManage ? (
             <UsersConfigView
