@@ -3,6 +3,7 @@ import {
   ArrowDownLeft,
   ArrowLeftRight,
   ArrowUpRight,
+  Box,
   Check,
   ChevronDown,
   ChevronUp,
@@ -13,6 +14,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Server,
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
@@ -25,6 +27,7 @@ import { lxcClient } from '../services/lxcClient.ts';
 import { copyToClipboard } from '../utils/clipboard.ts';
 import type {
   ApplyUfwPresetPayload,
+  LxcContainer,
   UfwAction,
   UfwDefaultPolicy,
   UfwDirection,
@@ -36,6 +39,17 @@ import type {
 
 interface UfwPanelProps {
   canManage: boolean;
+  containers: LxcContainer[];
+  onOpenContainersTab?: () => void;
+}
+
+type RuleTargetScope = 'host' | 'container';
+
+interface ClassifiedUfwRule {
+  rule: UfwRule;
+  scope: RuleTargetScope;
+  matchedContainerName: string | null;
+  scopeDetail: string;
 }
 
 const ACTION_LABELS: Record<UfwAction, string> = {
@@ -65,7 +79,66 @@ const LOGGING_OPTIONS: Array<{ value: UfwLoggingLevel; label: string }> = [
   { value: 'full', label: 'Completo (full)' },
 ];
 
-export function UfwPanel({ canManage }: UfwPanelProps) {
+const CONTAINER_BRIDGE_IFACE_REGEX = /^(br\d+|lxcbr\d+|docker\d+|veth|virbr\d+|incusbr\d+)/i;
+
+function stripCidr(ipv4: string | null): string | null {
+  if (!ipv4) return null;
+  const ip = ipv4.split('/')[0]?.trim() || '';
+  return ip || null;
+}
+
+function classifyUfwRule(
+  rule: UfwRule,
+  containerByIp: Map<string, string>
+): ClassifiedUfwRule {
+  // 1. Check if rule targets or originates from a known LXC container IPv4
+  for (const [ip, name] of containerByIp.entries()) {
+    const escaped = ip.replace(/\./g, '\\.');
+    const ipWordRegex = new RegExp(`(^|\\s)${escaped}(\\/\\d+)?(\\s|$)`);
+    if (ipWordRegex.test(rule.to) || ipWordRegex.test(rule.from)) {
+      return {
+        rule,
+        scope: 'container',
+        matchedContainerName: name,
+        scopeDetail: `Contêiner ${name} (${ip})`,
+      };
+    }
+  }
+
+  // 2. Routed / forwarded rules (UFW route / FWD) apply to bridged/routed container traffic
+  if (rule.direction === 'route') {
+    const iface = rule.interfaceIn || rule.interfaceOut;
+    return {
+      rule,
+      scope: 'container',
+      matchedContainerName: null,
+      scopeDetail: iface ? `Encaminhamento via ${iface}` : 'Tráfego roteado (FWD)',
+    };
+  }
+
+  // 3. Rules explicitly bound to a container bridge interface (br0, lxcbr0, docker0, veth...)
+  const bridgeIface = [rule.interfaceIn, rule.interfaceOut].find(
+    (iface) => iface && CONTAINER_BRIDGE_IFACE_REGEX.test(iface)
+  );
+  if (bridgeIface) {
+    return {
+      rule,
+      scope: 'container',
+      matchedContainerName: null,
+      scopeDetail: `Ponte ${bridgeIface}`,
+    };
+  }
+
+  // 4. Everything else is a direct Host / Server rule
+  return {
+    rule,
+    scope: 'host',
+    matchedContainerName: null,
+    scopeDetail: 'Servidor Host',
+  };
+}
+
+export function UfwPanel({ canManage, containers, onOpenContainersTab }: UfwPanelProps) {
   const [ufwStatus, setUfwStatus] = useState<UfwStatusResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isMutating, setIsMutating] = useState(false);
@@ -77,13 +150,16 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
   const [showRawOutput, setShowRawOutput] = useState(false);
   const [copiedRaw, setCopiedRaw] = useState(false);
 
-  // Confirmations & Modals
+  // Safe enable modal
   const [isEnableModalOpen, setIsEnableModalOpen] = useState(false);
   const [ensurePanelAccess, setEnsurePanelAccess] = useState(true);
   const [ensureSsh, setEnsureSsh] = useState(true);
   const [ensureLxcForwarding, setEnsureLxcForwarding] = useState(true);
 
+  // Create rule modal
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [formScope, setFormScope] = useState<RuleTargetScope>('host');
+  const [formContainerName, setFormContainerName] = useState('');
   const [formAction, setFormAction] = useState<UfwAction>('allow');
   const [formDirection, setFormDirection] = useState<UfwDirection>('in');
   const [formProtocol, setFormProtocol] = useState<UfwProtocol>('tcp');
@@ -123,24 +199,59 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
     void loadUfwStatus();
   }, [loadUfwStatus]);
 
-  const filteredRules = useMemo(() => {
+  const containerByIp = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of containers) {
+      const ip = stripCidr(c.ipv4);
+      if (ip) map.set(ip, c.name);
+    }
+    return map;
+  }, [containers]);
+
+  const classifiedRules = useMemo(() => {
     const rules = ufwStatus?.rules ?? [];
-    const q = searchQuery.trim().toLowerCase();
-    return rules.filter((r) => {
-      if (actionFilter !== 'all' && r.action !== actionFilter) return false;
+    return rules.map((rule) => classifyUfwRule(rule, containerByIp));
+  }, [ufwStatus, containerByIp]);
+
+  const matchesFilters = useCallback(
+    (item: ClassifiedUfwRule) => {
+      const { rule, matchedContainerName, scopeDetail } = item;
+      if (actionFilter !== 'all' && rule.action !== actionFilter) return false;
+      const q = searchQuery.trim().toLowerCase();
       if (!q) return true;
       return (
-        String(r.number).includes(q) ||
-        r.to.toLowerCase().includes(q) ||
-        r.from.toLowerCase().includes(q) ||
-        r.port.toLowerCase().includes(q) ||
-        r.comment.toLowerCase().includes(q) ||
-        r.interfaceIn.toLowerCase().includes(q) ||
-        r.interfaceOut.toLowerCase().includes(q) ||
-        r.rawLine.toLowerCase().includes(q)
+        String(rule.number).includes(q) ||
+        rule.to.toLowerCase().includes(q) ||
+        rule.from.toLowerCase().includes(q) ||
+        rule.port.toLowerCase().includes(q) ||
+        rule.comment.toLowerCase().includes(q) ||
+        rule.interfaceIn.toLowerCase().includes(q) ||
+        rule.interfaceOut.toLowerCase().includes(q) ||
+        (matchedContainerName ?? '').toLowerCase().includes(q) ||
+        scopeDetail.toLowerCase().includes(q) ||
+        rule.rawLine.toLowerCase().includes(q)
       );
-    });
-  }, [ufwStatus, searchQuery, actionFilter]);
+    },
+    [actionFilter, searchQuery]
+  );
+
+  const allHostRules = useMemo(
+    () => classifiedRules.filter((item) => item.scope === 'host'),
+    [classifiedRules]
+  );
+  const allContainerRules = useMemo(
+    () => classifiedRules.filter((item) => item.scope === 'container'),
+    [classifiedRules]
+  );
+
+  const filteredHostRules = useMemo(
+    () => allHostRules.filter(matchesFilters),
+    [allHostRules, matchesFilters]
+  );
+  const filteredContainerRules = useMemo(
+    () => allContainerRules.filter(matchesFilters),
+    [allContainerRules, matchesFilters]
+  );
 
   const commandPreview = useMemo(() => {
     const parts: string[] = ['ufw'];
@@ -160,26 +271,69 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
     return parts.join(' ');
   }, [formAction, formDirection, formProtocol, formPort, formFrom, formTo, formInterface, formComment]);
 
-  const openCreateModal = (preset?: {
-    action?: UfwAction;
-    direction?: UfwDirection;
-    protocol?: UfwProtocol;
-    port?: string;
-    from?: string;
-    to?: string;
-    interfaceName?: string;
-    comment?: string;
-  }) => {
-    setFormAction(preset?.action ?? 'allow');
-    setFormDirection(preset?.direction ?? 'in');
-    setFormProtocol(preset?.protocol ?? 'tcp');
-    setFormPort(preset?.port ?? '');
-    setFormFrom(preset?.from ?? 'any');
-    setFormTo(preset?.to ?? 'any');
-    setFormInterface(preset?.interfaceName ?? '');
-    setFormComment(preset?.comment ?? '');
+  const openCreateModal = (scope: RuleTargetScope = 'host') => {
+    setFormScope(scope);
+    setFormAction('allow');
+    setFormProtocol('tcp');
+    setFormPort('');
+    setFormFrom('any');
+    setFormInterface('');
     setFormError(null);
+
+    if (scope === 'container') {
+      setFormDirection('route');
+      const firstWithIp = containers.find((c) => Boolean(stripCidr(c.ipv4))) ?? containers[0];
+      if (firstWithIp) {
+        const ip = stripCidr(firstWithIp.ipv4);
+        setFormContainerName(firstWithIp.name);
+        setFormTo(ip ?? 'any');
+        setFormComment(`Conteiner ${firstWithIp.name}`);
+      } else {
+        setFormContainerName('');
+        setFormTo('any');
+        setFormComment('');
+      }
+    } else {
+      setFormDirection('in');
+      setFormContainerName('');
+      setFormTo('any');
+      setFormComment('');
+    }
     setIsCreateModalOpen(true);
+  };
+
+  const handleScopeSwitchInModal = (nextScope: RuleTargetScope) => {
+    setFormScope(nextScope);
+    if (nextScope === 'container') {
+      setFormDirection('route');
+      const target =
+        containers.find((c) => c.name === formContainerName) ??
+        containers.find((c) => Boolean(stripCidr(c.ipv4))) ??
+        containers[0];
+      if (target) {
+        setFormContainerName(target.name);
+        setFormTo(stripCidr(target.ipv4) ?? 'any');
+        if (!formComment.trim()) {
+          setFormComment(`Conteiner ${target.name}`);
+        }
+      }
+    } else {
+      if (formDirection === 'route') setFormDirection('in');
+      setFormContainerName('');
+      setFormTo('any');
+    }
+  };
+
+  const handleSelectContainerInModal = (name: string) => {
+    setFormContainerName(name);
+    if (!name) {
+      setFormTo('any');
+      return;
+    }
+    const found = containers.find((c) => c.name === name);
+    const ip = found ? stripCidr(found.ipv4) : null;
+    setFormTo(ip ?? 'any');
+    setFormComment(`Conteiner ${name}`);
   };
 
   const handleToggleButtonClick = () => {
@@ -232,7 +386,12 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
     try {
       const updated = await lxcClient.updateUfwDefaults({ [key]: value });
       setUfwStatus(updated);
-      const label = key === 'incoming' ? 'Entrada' : key === 'outgoing' ? 'Saída' : 'Encaminhamento';
+      const label =
+        key === 'incoming'
+          ? 'Entrada do Servidor'
+          : key === 'outgoing'
+            ? 'Saída do Servidor'
+            : 'Encaminhamento dos Contêineres';
       setFeedbackMessage(`Política padrão de ${label} alterada para ${POLICY_LABELS[value]}.`);
     } catch (error) {
       setErrorMessage(
@@ -281,7 +440,11 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
       });
       setUfwStatus(updated);
       setIsCreateModalOpen(false);
-      setFeedbackMessage('Regra adicionada ao UFW.');
+      setFeedbackMessage(
+        formScope === 'container'
+          ? 'Regra UFW para contêiner/ponte adicionada.'
+          : 'Regra UFW do servidor adicionada.'
+      );
     } catch (error) {
       setFormError(error instanceof Error ? error.message : 'Erro ao adicionar regra UFW.');
     } finally {
@@ -297,7 +460,7 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
     try {
       const updated = await lxcClient.applyUfwPreset({ preset });
       setUfwStatus(updated);
-      setFeedbackMessage(`Modelo "${label}" aplicado ao UFW.`);
+      setFeedbackMessage(`Modelo "${label}" aplicado ao UFW do servidor.`);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : 'Erro ao aplicar modelo UFW.');
     } finally {
@@ -367,12 +530,152 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
   const defaults = ufwStatus?.defaults ?? { incoming: 'deny', outgoing: 'allow', routed: 'deny' };
   const panelPorts = ufwStatus?.panelPorts ?? { httpPort: 80, httpsPort: 443, httpsEnabled: false };
 
+  const renderRulesTable = (
+    items: ClassifiedUfwRule[],
+    scope: RuleTargetScope
+  ) => (
+    <div className="overflow-x-auto">
+      <table className="w-full text-left border-collapse text-xs">
+        <thead>
+          <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/80 text-slate-500 dark:text-slate-400">
+            <th className="py-2.5 pl-5 pr-2 font-medium whitespace-nowrap">#</th>
+            <th className="py-2.5 px-3 font-medium whitespace-nowrap">Ação</th>
+            <th className="py-2.5 px-3 font-medium whitespace-nowrap">Direção</th>
+            {scope === 'container' && (
+              <th className="py-2.5 px-3 font-medium whitespace-nowrap">Alvo LXC / Ponte</th>
+            )}
+            <th className="py-2.5 px-3 font-medium whitespace-nowrap">Destino / Porta</th>
+            <th className="py-2.5 px-3 font-medium whitespace-nowrap">Origem</th>
+            <th className="py-2.5 px-3 font-medium whitespace-nowrap">Interface</th>
+            <th className="py-2.5 px-3 font-medium">Comentário</th>
+            {canManage && (
+              <th className="py-2.5 pl-3 pr-5 font-medium text-right whitespace-nowrap">
+                Remover
+              </th>
+            )}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+          {items.map(({ rule, matchedContainerName, scopeDetail }) => {
+            const isConfirming = confirmDeleteNumber === rule.number;
+            const ifaceLabel =
+              rule.interfaceIn && rule.interfaceOut
+                ? `${rule.interfaceIn} -> ${rule.interfaceOut}`
+                : rule.interfaceIn || rule.interfaceOut || 'Qualquer';
+
+            return (
+              <tr
+                key={`${rule.number}-${rule.rawLine}`}
+                className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+              >
+                <td className="py-3 pl-5 pr-2 font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                  {rule.number}
+                </td>
+
+                <td className="py-3 px-3 whitespace-nowrap font-medium">
+                  {rule.action === 'allow' ? (
+                    <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span>Permitir</span>
+                    </span>
+                  ) : rule.action === 'limit' ? (
+                    <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
+                      <Gauge className="w-3.5 h-3.5 shrink-0" />
+                      <span>Limitar</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-rose-700 dark:text-rose-400">
+                      <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                      <span>{ACTION_LABELS[rule.action]}</span>
+                    </span>
+                  )}
+                </td>
+
+                <td className="py-3 px-3 whitespace-nowrap text-slate-700 dark:text-slate-200">
+                  <span className="inline-flex items-center gap-1.5">
+                    {rule.direction === 'in' ? (
+                      <ArrowDownLeft className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                    ) : rule.direction === 'out' ? (
+                      <ArrowUpRight className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                    ) : (
+                      <ArrowLeftRight className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                    )}
+                    <span>{DIRECTION_LABELS[rule.direction]}</span>
+                  </span>
+                </td>
+
+                {scope === 'container' && (
+                  <td className="py-3 px-3 font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                    {matchedContainerName ?? scopeDetail}
+                  </td>
+                )}
+
+                <td className="py-3 px-3 font-mono tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                  {rule.to}
+                  {rule.v6 ? ' (IPv6)' : ''}
+                </td>
+
+                <td className="py-3 px-3 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                  {rule.from}
+                </td>
+
+                <td className="py-3 px-3 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                  {ifaceLabel}
+                </td>
+
+                <td className="py-3 px-3 text-slate-600 dark:text-slate-300 max-w-[200px] truncate">
+                  {rule.comment || '—'}
+                </td>
+
+                {canManage && (
+                  <td className="py-3 pl-3 pr-5 text-right whitespace-nowrap">
+                    {isConfirming ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isMutating}
+                          onClick={() => void handleDeleteRule(rule)}
+                          className="px-2.5 py-1 text-xs font-medium text-white bg-rose-600 hover:bg-rose-500 rounded-md disabled:opacity-50"
+                        >
+                          Excluir
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isMutating}
+                          onClick={() => setConfirmDeleteNumber(null)}
+                          className="px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 rounded-md"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isMutating}
+                        onClick={() => setConfirmDeleteNumber(rule.number)}
+                        title="Remover regra UFW"
+                        aria-label={`Remover regra UFW ${rule.number}`}
+                        className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-rose-700 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 rounded-md disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </td>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+
   return (
     <div className="space-y-6">
-      {/* Action Bar */}
+      {/* Top Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="text-xs text-slate-500 dark:text-slate-400">
-          <span>Firewall do host Linux via </span>
+          <span>Firewall Linux via </span>
           <span className="font-mono text-slate-700 dark:text-slate-200">UFW</span>
           {ufwStatus && (
             <>
@@ -423,16 +726,6 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
                 <Power className="w-3.5 h-3.5" />
                 <span>{ufwStatus.active ? 'Desativar UFW' : 'Ativar UFW'}</span>
               </button>
-
-              <button
-                type="button"
-                onClick={() => openCreateModal()}
-                disabled={isMutating}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Nova Regra UFW</span>
-              </button>
             </>
           )}
         </div>
@@ -471,8 +764,8 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
             <span>
-              A política padrão de <strong>Encaminhamento (routed)</strong> está definida como{' '}
-              <span className="font-mono">{defaults.routed}</span>. Em servidores com contêineres LXC ou Docker em ponte (<span className="font-mono">br0</span>), isso pode bloquear o tráfego dos contêineres.
+              A política de <strong>Encaminhamento dos Contêineres (routed)</strong> está definida como{' '}
+              <span className="font-mono">{defaults.routed}</span>. Isso pode bloquear a rede dos contêineres LXC/Docker na ponte (<span className="font-mono">br0</span>).
             </span>
           </div>
           {canManage && (
@@ -488,7 +781,7 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
         </div>
       )}
 
-      {/* 4-Column Compact Summary Strip */}
+      {/* 4-Column Summary Strip separating Host vs Containers */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3.5">
           <div className="text-xs text-slate-500 dark:text-slate-400">Status do UFW</div>
@@ -512,16 +805,22 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3.5">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Políticas Padrão</div>
-          <div className="mt-1.5 font-mono tabular-nums text-xs text-slate-800 dark:text-slate-200 truncate">
-            IN: {defaults.incoming} · OUT: {defaults.outgoing} · FWD: {defaults.routed}
+          <div className="text-xs text-slate-500 dark:text-slate-400">Regras do Servidor</div>
+          <div className="mt-1.5 font-mono tabular-nums text-base font-bold text-slate-900 dark:text-slate-100">
+            {allHostRules.length}
+            <span className="ml-2 text-xs font-normal text-slate-500 dark:text-slate-400">
+              IN: {defaults.incoming} · OUT: {defaults.outgoing}
+            </span>
           </div>
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3.5">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Regras Configuradas</div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">Regras de Contêineres</div>
           <div className="mt-1.5 font-mono tabular-nums text-base font-bold text-slate-900 dark:text-slate-100">
-            {ufwStatus?.rules.length ?? 0}
+            {allContainerRules.length}
+            <span className="ml-2 text-xs font-normal text-slate-500 dark:text-slate-400">
+              Rota: {defaults.routed}
+            </span>
           </div>
         </div>
 
@@ -533,15 +832,15 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
         </div>
       </div>
 
-      {/* Default Policies & Logging Configuration */}
+      {/* Default Policies clearly split between Server (Host) and Containers (Routed) */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
             <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Políticas Padrão e Logging do UFW
+              Políticas Padrão do UFW
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              Define o comportamento padrão para pacotes que não correspondem a nenhuma regra específica.
+              Entrada e saída protegem o servidor host; encaminhamento controla o tráfego que atravessa as pontes dos contêineres.
             </p>
           </div>
 
@@ -573,18 +872,21 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
             [
               {
                 key: 'incoming',
-                title: 'Entrada (incoming)',
-                hint: 'Recomendado: Bloquear (deny) e liberar apenas portas necessárias.',
+                groupLabel: 'Servidor (Host)',
+                title: 'Entrada no servidor (incoming)',
+                hint: 'Recomendado: Bloquear (deny) e liberar apenas portas do servidor.',
               },
               {
                 key: 'outgoing',
-                title: 'Saída (outgoing)',
+                groupLabel: 'Servidor (Host)',
+                title: 'Saída do servidor (outgoing)',
                 hint: 'Recomendado: Permitir (allow) para atualizações e DNS.',
               },
               {
                 key: 'routed',
+                groupLabel: 'Contêineres (Pontes LXC)',
                 title: 'Encaminhamento (routed)',
-                hint: 'Recomendado: Permitir (allow) para pontes LXC/Docker.',
+                hint: 'Recomendado: Permitir (allow) para tráfego das pontes LXC/Docker.',
               },
             ] as const
           ).map((item) => {
@@ -594,6 +896,9 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
                 key={item.key}
                 className="pt-3 border-t border-slate-100 dark:border-slate-800/80 space-y-2"
               >
+                <div className="text-[11px] font-medium text-sky-700 dark:text-sky-400">
+                  {item.groupLabel}
+                </div>
                 <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
                   {item.title}
                 </div>
@@ -626,7 +931,7 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
 
         {canManage && (
           <div className="pt-3 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-2 text-xs">
-            <span className="text-slate-500 dark:text-slate-400">Modelos rápidos:</span>
+            <span className="text-slate-500 dark:text-slate-400">Modelos rápidos para o servidor:</span>
             <button
               type="button"
               disabled={isMutating}
@@ -663,55 +968,77 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
         )}
       </section>
 
-      {/* UFW Rules Table */}
+      {/* Shared Search & Action Filter Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="relative flex-1 min-w-[220px] max-w-sm">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Filtrar por porta, IP, contêiner ou comentário..."
+            aria-label="Filtrar regras UFW"
+            className="w-full pl-8 pr-3 py-1.5 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+          />
+        </div>
+
+        <div className="inline-flex items-center gap-0.5 p-0.5 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
+          {(
+            [
+              { id: 'all', label: 'Todas' },
+              { id: 'allow', label: 'Permitir' },
+              { id: 'deny', label: 'Bloquear' },
+              { id: 'limit', label: 'Limitar' },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActionFilter(tab.id)}
+              className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                actionFilter === tab.id
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* SECTION 1: SERVER (HOST) UFW RULES */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Regras UFW
-            </h2>
-            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              · {filteredRules.length} {filteredRules.length === 1 ? 'regra' : 'regras'}
-            </span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Buscar porta, IP ou comentário..."
-                aria-label="Buscar regras UFW"
-                className="pl-8 pr-3 py-1.5 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 w-56"
-              />
-            </div>
-
-            <div className="inline-flex items-center gap-0.5 p-0.5 bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg">
-              {(
-                [
-                  { id: 'all', label: 'Todas' },
-                  { id: 'allow', label: 'Permitir' },
-                  { id: 'deny', label: 'Bloquear' },
-                  { id: 'limit', label: 'Limitar' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActionFilter(tab.id)}
-                  className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    actionFilter === tab.id
-                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
+          <div className="flex items-start gap-2.5">
+            <Server className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Regras do Servidor (Host)
+                </h2>
+                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  · {filteredHostRules.length}{' '}
+                  {filteredHostRules.length === 1 ? 'regra' : 'regras'}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Portas e acessos diretos ao sistema operacional Debian (SSH, Painel Web HTTP/HTTPS e serviços locais do servidor).
+              </p>
             </div>
           </div>
+
+          {canManage && (
+            <button
+              type="button"
+              onClick={() => openCreateModal('host')}
+              disabled={isMutating}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Nova Regra do Servidor</span>
+            </button>
+          )}
         </div>
 
         {isLoading && !ufwStatus ? (
@@ -723,151 +1050,85 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
               </div>
             ))}
           </div>
-        ) : filteredRules.length === 0 ? (
-          <div className="px-6 py-12 text-center">
+        ) : filteredHostRules.length === 0 ? (
+          <div className="px-6 py-10 text-center">
             <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-              Nenhuma regra UFW encontrada
+              Nenhuma regra UFW do servidor encontrada
             </p>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Adicione regras de porta ou use um dos modelos rápidos acima antes de ativar o firewall.
+              Adicione portas de acesso ao host (como SSH 22 ou Painel Web 80/443) ou ajuste os filtros.
             </p>
+          </div>
+        ) : (
+          renderRulesTable(filteredHostRules, 'host')
+        )}
+      </section>
+
+      {/* SECTION 2: CONTAINERS & BRIDGES UFW RULES */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Box className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Regras dos Contêineres e Pontes (UFW Route / Bridge)
+                </h2>
+                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  · {filteredContainerRules.length}{' '}
+                  {filteredContainerRules.length === 1 ? 'regra' : 'regras'}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Regras UFW que filtram tráfego encaminhado (FWD), interfaces de ponte (<span className="font-mono">br0</span>) ou IPs de contêineres LXC.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onOpenContainersTab && (
+              <button
+                type="button"
+                onClick={onOpenContainersTab}
+                className="px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap"
+              >
+                Regras por Contêiner (iptables)
+              </button>
+            )}
             {canManage && (
               <button
                 type="button"
-                onClick={() => openCreateModal()}
-                className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg"
+                onClick={() => openCreateModal('container')}
+                disabled={isMutating}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Nova Regra UFW</span>
+                <span>Nova Regra de Contêiner</span>
               </button>
             )}
           </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/80 text-slate-500 dark:text-slate-400">
-                  <th className="py-2.5 pl-5 pr-2 font-medium whitespace-nowrap">#</th>
-                  <th className="py-2.5 px-3 font-medium whitespace-nowrap">Ação</th>
-                  <th className="py-2.5 px-3 font-medium whitespace-nowrap">Direção</th>
-                  <th className="py-2.5 px-3 font-medium whitespace-nowrap">Destino / Porta</th>
-                  <th className="py-2.5 px-3 font-medium whitespace-nowrap">Origem</th>
-                  <th className="py-2.5 px-3 font-medium whitespace-nowrap">Interface</th>
-                  <th className="py-2.5 px-3 font-medium">Comentário</th>
-                  {canManage && (
-                    <th className="py-2.5 pl-3 pr-5 font-medium text-right whitespace-nowrap">
-                      Remover
-                    </th>
-                  )}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {filteredRules.map((rule) => {
-                  const isConfirming = confirmDeleteNumber === rule.number;
-                  const ifaceLabel =
-                    rule.interfaceIn && rule.interfaceOut
-                      ? `${rule.interfaceIn} -> ${rule.interfaceOut}`
-                      : rule.interfaceIn || rule.interfaceOut || 'Qualquer';
+        </div>
 
-                  return (
-                    <tr
-                      key={`${rule.number}-${rule.rawLine}`}
-                      className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                    >
-                      <td className="py-3 pl-5 pr-2 font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                        {rule.number}
-                      </td>
-
-                      <td className="py-3 px-3 whitespace-nowrap font-medium">
-                        {rule.action === 'allow' ? (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
-                            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                            <span>Permitir</span>
-                          </span>
-                        ) : rule.action === 'limit' ? (
-                          <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
-                            <Gauge className="w-3.5 h-3.5 shrink-0" />
-                            <span>Limitar</span>
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-rose-700 dark:text-rose-400">
-                            <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                            <span>{ACTION_LABELS[rule.action]}</span>
-                          </span>
-                        )}
-                      </td>
-
-                      <td className="py-3 px-3 whitespace-nowrap text-slate-700 dark:text-slate-200">
-                        <span className="inline-flex items-center gap-1.5">
-                          {rule.direction === 'in' ? (
-                            <ArrowDownLeft className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
-                          ) : rule.direction === 'out' ? (
-                            <ArrowUpRight className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
-                          ) : (
-                            <ArrowLeftRight className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                          )}
-                          <span>{DIRECTION_LABELS[rule.direction]}</span>
-                        </span>
-                      </td>
-
-                      <td className="py-3 px-3 font-mono tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                        {rule.to}
-                        {rule.v6 ? ' (IPv6)' : ''}
-                      </td>
-
-                      <td className="py-3 px-3 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                        {rule.from}
-                      </td>
-
-                      <td className="py-3 px-3 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                        {ifaceLabel}
-                      </td>
-
-                      <td className="py-3 px-3 text-slate-600 dark:text-slate-300 max-w-[200px] truncate">
-                        {rule.comment || '—'}
-                      </td>
-
-                      {canManage && (
-                        <td className="py-3 pl-3 pr-5 text-right whitespace-nowrap">
-                          {isConfirming ? (
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                disabled={isMutating}
-                                onClick={() => void handleDeleteRule(rule)}
-                                className="px-2.5 py-1 text-xs font-medium text-white bg-rose-600 hover:bg-rose-500 rounded-md disabled:opacity-50"
-                              >
-                                Excluir
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isMutating}
-                                onClick={() => setConfirmDeleteNumber(null)}
-                                className="px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 rounded-md"
-                              >
-                                Cancelar
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={isMutating}
-                              onClick={() => setConfirmDeleteNumber(rule.number)}
-                              title="Remover regra UFW"
-                              aria-label={`Remover regra UFW ${rule.number}`}
-                              className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-rose-700 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 rounded-md disabled:opacity-50"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </td>
-                      )}
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+        {isLoading && !ufwStatus ? (
+          <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            {[0, 1].map((row) => (
+              <div key={row} className="px-5 h-12 flex items-center justify-between animate-pulse">
+                <div className="h-3.5 w-52 rounded bg-slate-200 dark:bg-slate-800" />
+                <div className="h-3.5 w-28 rounded bg-slate-100 dark:bg-slate-800/70" />
+              </div>
+            ))}
           </div>
+        ) : filteredContainerRules.length === 0 ? (
+          <div className="px-6 py-10 text-center">
+            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+              Nenhuma regra UFW específica para contêineres ou pontes
+            </p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-xl mx-auto">
+              O tráfego dos contêineres atualmente segue a política padrão de encaminhamento (<span className="font-mono">{defaults.routed}</span>). Crie uma regra UFW de rota para um contêiner específico ou use a aba <strong>Contêineres LXC (iptables)</strong> para controle detalhado e redirecionamento DNAT.
+            </p>
+          </div>
+        ) : (
+          renderRulesTable(filteredContainerRules, 'container')
         )}
       </section>
 
@@ -993,7 +1254,7 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
                     className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-600"
                   />
                   <span>
-                    Liberar acesso ao <strong>Painel Web</strong> (portas{' '}
+                    <strong>Servidor:</strong> liberar acesso ao Painel Web (portas{' '}
                     <span className="font-mono">{panelPorts.httpPort}/tcp</span> e{' '}
                     <span className="font-mono">{panelPorts.httpsPort}/tcp</span>)
                   </span>
@@ -1007,7 +1268,7 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
                     className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-600"
                   />
                   <span>
-                    Liberar acesso remoto <strong>SSH</strong> (porta{' '}
+                    <strong>Servidor:</strong> liberar acesso remoto SSH (porta{' '}
                     <span className="font-mono">22/tcp</span>)
                   </span>
                 </label>
@@ -1020,7 +1281,7 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
                     className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-600"
                   />
                   <span>
-                    Permitir <strong>encaminhamento de pacotes</strong> (<span className="font-mono">default allow routed</span>) para manter a rede dos contêineres LXC funcionando
+                    <strong>Contêineres:</strong> permitir encaminhamento de pacotes (<span className="font-mono">default allow routed</span>) para manter a rede dos contêineres LXC funcionando
                   </span>
                 </label>
               </div>
@@ -1062,7 +1323,9 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
                 id="ufw-rule-modal-title"
                 className="font-display text-base font-bold text-slate-900 dark:text-slate-100"
               >
-                Nova Regra UFW
+                {formScope === 'container'
+                  ? 'Nova Regra UFW — Contêiner / Ponte'
+                  : 'Nova Regra UFW — Servidor (Host)'}
               </h2>
               <button
                 type="button"
@@ -1075,6 +1338,63 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
             </div>
 
             <form onSubmit={(e) => void handleCreateRule(e)} className="p-5 space-y-4">
+              {/* Target Scope Selector */}
+              <div className="space-y-1.5">
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Destino da regra
+                </span>
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => handleScopeSwitchInModal('host')}
+                    className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                      formScope === 'host'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    <Server className="w-3.5 h-3.5" />
+                    <span>Servidor (Host)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleScopeSwitchInModal('container')}
+                    className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                      formScope === 'container'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    <Box className="w-3.5 h-3.5" />
+                    <span>Contêiner / Ponte</span>
+                  </button>
+                </div>
+              </div>
+
+              {formScope === 'container' && containers.length > 0 && (
+                <div>
+                  <label
+                    htmlFor="ufw-container-select"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                  >
+                    Contêiner LXC (preenche o IP automaticamente)
+                  </label>
+                  <select
+                    id="ufw-container-select"
+                    value={formContainerName}
+                    onChange={(e) => handleSelectContainerInModal(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  >
+                    <option value="">Personalizado / toda a ponte</option>
+                    {containers.map((c) => (
+                      <option key={c.name} value={c.name}>
+                        {c.name} ({stripCidr(c.ipv4) ?? 'sem IPv4'})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label
@@ -1109,9 +1429,18 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
                     onChange={(e) => setFormDirection(e.target.value as UfwDirection)}
                     className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
                   >
-                    <option value="in">Entrada (in)</option>
-                    <option value="out">Saída (out)</option>
-                    <option value="route">Rota / Bridge (route)</option>
+                    {formScope === 'host' ? (
+                      <>
+                        <option value="in">Entrada (in)</option>
+                        <option value="out">Saída (out)</option>
+                      </>
+                    ) : (
+                      <>
+                        <option value="route">Rota / Bridge (route)</option>
+                        <option value="in">Entrada na ponte (in)</option>
+                        <option value="out">Saída da ponte (out)</option>
+                      </>
+                    )}
                   </select>
                 </div>
 
@@ -1165,7 +1494,7 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
                     type="text"
                     value={formInterface}
                     onChange={(e) => setFormInterface(e.target.value)}
-                    placeholder="ex: eth0 ou br0"
+                    placeholder={formScope === 'container' ? 'ex: br0' : 'ex: eth0 ou ens18'}
                     className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
                   />
                 </div>
@@ -1201,7 +1530,7 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
                     type="text"
                     value={formTo}
                     onChange={(e) => setFormTo(e.target.value)}
-                    placeholder="any ou 10.0.0.1"
+                    placeholder={formScope === 'container' ? 'ex: 192.168.1.100' : 'any ou IP do host'}
                     className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
                   />
                 </div>
@@ -1220,7 +1549,11 @@ export function UfwPanel({ canManage }: UfwPanelProps) {
                   maxLength={64}
                   value={formComment}
                   onChange={(e) => setFormComment(e.target.value)}
-                  placeholder="ex: Acesso SSH administrativo"
+                  placeholder={
+                    formScope === 'container'
+                      ? 'ex: Conteiner web-prod HTTP'
+                      : 'ex: Acesso SSH administrativo'
+                  }
                   className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
                 />
               </div>

@@ -665,7 +665,7 @@ function createDefaultSandboxStore(): SandboxUfwStore {
         from: 'any',
         to: 'any',
         interfaceName: '',
-        comment: 'Gerenciador LXC HTTP',
+        comment: 'Painel Web HTTP (Servidor)',
       },
       {
         id: 'ufw_init_panel_https',
@@ -676,7 +676,7 @@ function createDefaultSandboxStore(): SandboxUfwStore {
         from: 'any',
         to: 'any',
         interfaceName: '',
-        comment: 'Gerenciador LXC HTTPS',
+        comment: 'Painel Web HTTPS (Servidor)',
       },
     ],
   };
@@ -843,7 +843,7 @@ function getPresetRules(preset: ApplyUfwPresetPayload['preset']): Array<Omit<San
           from: 'any',
           to: 'any',
           interfaceName: '',
-          comment: 'Gerenciador LXC HTTP',
+          comment: 'Painel Web HTTP (Servidor)',
         },
         {
           action: 'allow',
@@ -853,7 +853,7 @@ function getPresetRules(preset: ApplyUfwPresetPayload['preset']): Array<Omit<San
           from: 'any',
           to: 'any',
           interfaceName: '',
-          comment: 'Gerenciador LXC HTTPS',
+          comment: 'Painel Web HTTPS (Servidor)',
         },
       ];
       return list;

@@ -460,7 +460,11 @@ export function FirewallView({ containers, canManage, isGlobalAccess }: Firewall
       )}
 
       {activeTab === 'ufw' && isGlobalAccess ? (
-        <UfwPanel canManage={canManage} />
+        <UfwPanel
+          canManage={canManage}
+          containers={containers}
+          onOpenContainersTab={() => setActiveTab('containers')}
+        />
       ) : (
         <>
 
