@@ -18,6 +18,8 @@ import { LxcView, type LxcSubTab } from './components/LxcView.tsx';
 import { ServerMonitorView } from './components/ServerMonitorView.tsx';
 import { Sidebar, type NavSection } from './components/Sidebar.tsx';
 import { SystemManualView } from './components/SystemManualView.tsx';
+import { TwoFactorModal } from './components/TwoFactorModal.tsx';
+import { TwoFactorReminderBanner } from './components/TwoFactorReminderBanner.tsx';
 import { UsersConfigView } from './components/UsersConfigView.tsx';
 import {
   lxcClient,
@@ -110,6 +112,8 @@ export default function App() {
   const [envManaged, setEnvManaged] = useState(false);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
+  const [isTwoFactorOpen, setIsTwoFactorOpen] = useState(false);
+  const [isSnoozingTwoFactor, setIsSnoozingTwoFactor] = useState(false);
 
   const [containers, setContainers] = useState<LxcContainer[]>([]);
   const [distros, setDistros] = useState<LxcDistroOption[]>([]);
@@ -183,6 +187,7 @@ export default function App() {
       setEditTargetName(null);
       setIsCreateModalOpen(false);
       setIsChangePasswordOpen(false);
+      setIsTwoFactorOpen(false);
       setLxcRefreshToken(0);
       void checkAuthStatus();
     });
@@ -196,9 +201,22 @@ export default function App() {
     setNeedsSetup(false);
   };
 
+  const handleSnoozeTwoFactor = async () => {
+    setIsSnoozingTwoFactor(true);
+    try {
+      const updatedUser = await lxcClient.snoozeTwoFactorReminder(3);
+      setAuthUser(updatedUser);
+    } catch {
+      // Keep banner visible if server failed to persist snooze
+    } finally {
+      setIsSnoozingTwoFactor(false);
+    }
+  };
+
   const handleLogout = async () => {
     await lxcClient.logout();
     setAuthUser(null);
+    setIsTwoFactorOpen(false);
     setLogsContainerName(null);
     setTerminalContainerName(null);
     setHostMetrics(null);
@@ -504,6 +522,14 @@ export default function App() {
     );
   }
 
+  const shouldShowTwoFactorBanner = Boolean(
+    !authUser.envManaged &&
+      !authUser.twoFactorEnabled &&
+      (!authUser.twoFactorRemindAfter ||
+        Number.isNaN(Date.parse(authUser.twoFactorRemindAfter)) ||
+        Date.now() >= Date.parse(authUser.twoFactorRemindAfter))
+  );
+
   return (
     <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       <Sidebar
@@ -512,6 +538,8 @@ export default function App() {
         username={authUser.username}
         permissions={authUser.permissions}
         allowedContainers={authUser.allowedContainers}
+        twoFactorEnabled={authUser.twoFactorEnabled}
+        onOpenTwoFactor={() => setIsTwoFactorOpen(true)}
         onOpenChangePassword={() => setIsChangePasswordOpen(true)}
         onLogout={() => void handleLogout()}
         isDark={isDark}
@@ -561,6 +589,13 @@ export default function App() {
         </header>
 
         <main className="flex-1 px-4 sm:px-6 py-6 max-w-7xl w-full mx-auto">
+          {shouldShowTwoFactorBanner && (
+            <TwoFactorReminderBanner
+              isSnoozing={isSnoozingTwoFactor}
+              onConfigureNow={() => setIsTwoFactorOpen(true)}
+              onSnoozeThreeDays={() => void handleSnoozeTwoFactor()}
+            />
+          )}
           {activeSection === 'manual' ? (
             <SystemManualView />
           ) : activeSection === 'images' &&
@@ -776,6 +811,17 @@ export default function App() {
         passwordExpiresAt={authUser.passwordExpiresAt}
         onClose={() => setIsChangePasswordOpen(false)}
         onPasswordChanged={(session) => {
+          setAccessToken(session.token);
+          setAuthUser(session.user);
+        }}
+      />
+
+      <TwoFactorModal
+        isOpen={isTwoFactorOpen}
+        user={authUser}
+        onClose={() => setIsTwoFactorOpen(false)}
+        onUserUpdated={(updatedUser) => setAuthUser(updatedUser)}
+        onSessionUpdated={(session) => {
           setAccessToken(session.token);
           setAuthUser(session.user);
         }}

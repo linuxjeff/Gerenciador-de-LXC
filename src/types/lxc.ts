@@ -328,6 +328,10 @@ export interface AuthUser {
   passwordExpired: boolean;
   passwordChangeRequired: boolean;
   passwordChangeReason: PasswordChangeReason;
+  twoFactorEnabled: boolean;
+  twoFactorEnabledAt: string | null;
+  twoFactorBackupCodesRemaining: number;
+  twoFactorRemindAfter: string | null;
   permissions: UserPermissions;
 }
 
@@ -344,6 +348,8 @@ export interface ManagedUser {
   passwordChangedAt: string;
   passwordExpiresAt: string | null;
   passwordExpired: boolean;
+  twoFactorEnabled: boolean;
+  twoFactorEnabledAt: string | null;
   permissions: UserPermissions;
   createdAt: string;
   updatedAt: string;
@@ -381,6 +387,30 @@ export interface AuthSessionResponse {
   user: AuthUser;
   envManaged: boolean;
   expiresAt: string;
+}
+
+export interface TwoFactorChallengeResponse {
+  requiresTwoFactor: true;
+  challengeToken: string;
+  username: string;
+  displayName: string;
+  expiresAt: string;
+}
+
+export type LoginResponse = AuthSessionResponse | TwoFactorChallengeResponse;
+
+export interface TwoFactorSetupInitResponse {
+  secret: string;
+  formattedSecret: string;
+  otpAuthUri: string;
+  issuer: string;
+  accountName: string;
+  expiresAt: string;
+}
+
+export interface TwoFactorBackupCodesResponse {
+  user: AuthUser;
+  backupCodes: string[];
 }
 
 export type FirewallDirection = 'IN' | 'OUT' | 'FORWARD';

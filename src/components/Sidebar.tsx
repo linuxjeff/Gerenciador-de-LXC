@@ -12,6 +12,7 @@ import {
   ScrollText,
   Server,
   Shield,
+  ShieldCheck,
   Sun,
   Users,
   X,
@@ -44,6 +45,8 @@ interface SidebarProps {
   username: string;
   permissions: UserPermissions;
   allowedContainers: string[] | null;
+  twoFactorEnabled: boolean;
+  onOpenTwoFactor: () => void;
   onOpenChangePassword: () => void;
   onLogout: () => void;
   isDark: boolean;
@@ -58,6 +61,8 @@ export function Sidebar({
   username,
   permissions,
   allowedContainers,
+  twoFactorEnabled,
+  onOpenTwoFactor,
   onOpenChangePassword,
   onLogout,
   isDark,
@@ -185,6 +190,23 @@ export function Sidebar({
             Sessão: <span className="font-mono">{username}</span>
           </span>
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenTwoFactor}
+              title={
+                twoFactorEnabled
+                  ? 'Autenticação em dois fatores (2FA ativa)'
+                  : 'Configurar autenticação em dois fatores (2FA)'
+              }
+              aria-label="Autenticação em dois fatores"
+              className={`p-1.5 rounded-md transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 ${
+                twoFactorEnabled
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+            </button>
             <button
               type="button"
               onClick={onOpenChangePassword}

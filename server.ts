@@ -387,9 +387,26 @@ async function startServer() {
 
   app.post('/api/auth/login', (req, res) => {
     try {
-      const session = authService.login(
+      const result = authService.login(
         req.body?.username,
         req.body?.password,
+        getClientIpKey(req)
+      );
+      res.json(result);
+    } catch (error) {
+      if (error instanceof AuthError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      res.status(500).json({ error: 'Erro ao autenticar usuário.' });
+    }
+  });
+
+  app.post('/api/auth/login/verify-2fa', (req, res) => {
+    try {
+      const session = authService.verifyTwoFactorLogin(
+        req.body?.challengeToken,
+        req.body?.code,
         getClientIpKey(req)
       );
       res.json(session);
@@ -398,7 +415,7 @@ async function startServer() {
         res.status(error.statusCode).json({ error: error.message });
         return;
       }
-      res.status(500).json({ error: 'Erro ao autenticar usuário.' });
+      res.status(500).json({ error: 'Erro ao verificar código em dois fatores.' });
     }
   });
 
@@ -421,6 +438,79 @@ async function startServer() {
         return;
       }
       res.status(500).json({ error: 'Erro ao alterar senha.' });
+    }
+  });
+
+  app.post('/api/auth/2fa/setup', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const setup = authService.beginTwoFactorSetup(req.authUser!);
+      res.json(setup);
+    } catch (error) {
+      if (error instanceof AuthError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      res.status(500).json({ error: 'Erro ao iniciar configuração de dois fatores.' });
+    }
+  });
+
+  app.post('/api/auth/2fa/enable', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const result = authService.confirmTwoFactorSetup(req.authUser!, req.body?.code);
+      res.json(result);
+    } catch (error) {
+      if (error instanceof AuthError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      res.status(500).json({ error: 'Erro ao ativar autenticação em dois fatores.' });
+    }
+  });
+
+  app.post('/api/auth/2fa/backup-codes', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const result = authService.regenerateTwoFactorBackupCodes(
+        req.authUser!,
+        req.body?.currentPassword,
+        req.body?.code
+      );
+      res.json(result);
+    } catch (error) {
+      if (error instanceof AuthError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      res.status(500).json({ error: 'Erro ao regenerar códigos de recuperação.' });
+    }
+  });
+
+  app.post('/api/auth/2fa/disable', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const session = authService.disableTwoFactor(
+        req.authUser!,
+        req.body?.currentPassword,
+        req.body?.code
+      );
+      res.json(session);
+    } catch (error) {
+      if (error instanceof AuthError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      res.status(500).json({ error: 'Erro ao desativar autenticação em dois fatores.' });
+    }
+  });
+
+  app.post('/api/auth/2fa/snooze', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const user = authService.snoozeTwoFactorReminder(req.authUser!, req.body?.days ?? 3);
+      res.json({ user });
+    } catch (error) {
+      if (error instanceof AuthError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      res.status(500).json({ error: 'Erro ao adiar lembrete de dois fatores.' });
     }
   });
 
@@ -499,6 +589,24 @@ async function startServer() {
           return;
         }
         res.status(500).json({ error: 'Erro ao redefinir senha do usuário.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/users/:id/reset-2fa',
+    requireAuth,
+    requirePermission('usersManage'),
+    (req, res) => {
+      try {
+        const user = authService.resetUserTwoFactor(req.params.id);
+        res.json({ user });
+      } catch (error) {
+        if (error instanceof AuthError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({ error: 'Erro ao resetar 2FA do usuário.' });
       }
     }
   );

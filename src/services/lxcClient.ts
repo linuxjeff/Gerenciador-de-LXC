@@ -1,6 +1,7 @@
 import type {
   AuthSessionResponse,
   AuthStatusResponse,
+  AuthUser,
   BatchImageUpdateResult,
   ContainerFirewallPolicy,
   ContainersListResponse,
@@ -24,6 +25,7 @@ import type {
   InstallCustomTlsPayload,
   IpPoolOverviewResponse,
   IpRangePool,
+  LoginResponse,
   LxcCachedImage,
   LxcCatalogResponse,
   LxcContainer,
@@ -41,6 +43,8 @@ import type {
   SystemLogsResponse,
   TlsMutationResponse,
   TlsStatusResponse,
+  TwoFactorBackupCodesResponse,
+  TwoFactorSetupInitResponse,
   ApplyUfwPresetPayload,
   CreateUfwRulePayload,
   ToggleUfwPayload,
@@ -128,12 +132,23 @@ export const lxcClient = {
     );
   },
 
-  login(username: string, password: string): Promise<AuthSessionResponse> {
-    return requestJson<AuthSessionResponse>(
+  login(username: string, password: string): Promise<LoginResponse> {
+    return requestJson<LoginResponse>(
       '/api/auth/login',
       {
         method: 'POST',
         body: JSON.stringify({ username, password }),
+      },
+      true
+    );
+  },
+
+  verifyTwoFactorLogin(challengeToken: string, code: string): Promise<AuthSessionResponse> {
+    return requestJson<AuthSessionResponse>(
+      '/api/auth/login/verify-2fa',
+      {
+        method: 'POST',
+        body: JSON.stringify({ challengeToken, code }),
       },
       true
     );
@@ -152,6 +167,44 @@ export const lxcClient = {
       method: 'POST',
       body: JSON.stringify({ currentPassword, newPassword }),
     });
+  },
+
+  beginTwoFactorSetup(): Promise<TwoFactorSetupInitResponse> {
+    return requestJson<TwoFactorSetupInitResponse>('/api/auth/2fa/setup', {
+      method: 'POST',
+    });
+  },
+
+  enableTwoFactor(code: string): Promise<TwoFactorBackupCodesResponse> {
+    return requestJson<TwoFactorBackupCodesResponse>('/api/auth/2fa/enable', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+  },
+
+  regenerateTwoFactorBackupCodes(
+    currentPassword: string,
+    code: string
+  ): Promise<TwoFactorBackupCodesResponse> {
+    return requestJson<TwoFactorBackupCodesResponse>('/api/auth/2fa/backup-codes', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, code }),
+    });
+  },
+
+  disableTwoFactor(currentPassword: string, code: string): Promise<AuthSessionResponse> {
+    return requestJson<AuthSessionResponse>('/api/auth/2fa/disable', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, code }),
+    });
+  },
+
+  async snoozeTwoFactorReminder(days = 3): Promise<AuthUser> {
+    const data = await requestJson<{ user: AuthUser }>('/api/auth/2fa/snooze', {
+      method: 'POST',
+      body: JSON.stringify({ days }),
+    });
+    return data.user;
   },
 
   async getWsTicket(): Promise<string> {
@@ -195,6 +248,16 @@ export const lxcClient = {
       {
         method: 'POST',
         body: JSON.stringify({ newPassword, requireChangeOnNextLogin }),
+      }
+    );
+    return data.user;
+  },
+
+  async resetUserTwoFactor(id: string): Promise<ManagedUser> {
+    const data = await requestJson<{ user: ManagedUser }>(
+      `/api/users/${encodeURIComponent(id)}/reset-2fa`,
+      {
+        method: 'POST',
       }
     );
     return data.user;

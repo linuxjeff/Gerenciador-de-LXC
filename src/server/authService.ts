@@ -1,13 +1,17 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AuthSessionResponse,
   AuthStatusResponse,
   AuthUser,
   CreateUserPayload,
+  LoginResponse,
   ManagedUser,
   PasswordChangeReason,
+  TwoFactorBackupCodesResponse,
+  TwoFactorSetupInitResponse,
   UpdateUserPayload,
   UserPermissions,
 } from '../types/lxc.ts';
@@ -22,6 +26,16 @@ import {
   FULL_ADMIN_PERMISSIONS,
   normalizePermissions,
 } from '../utils/permissions.ts';
+import {
+  buildOtpAuthUri,
+  formatBase32Secret,
+  generateBackupCodes,
+  generateTotpSecret,
+  hashBackupCode,
+  normalizeBackupCode,
+  verifyBackupCodeHash,
+  verifyTotpCode,
+} from './totp.ts';
 
 interface LegacyStoredAuthRecordV1 {
   username: string;
@@ -29,6 +43,11 @@ interface LegacyStoredAuthRecordV1 {
   passwordHash: string;
   createdAt?: string;
   updatedAt?: string;
+}
+
+interface StoredBackupCode {
+  salt: string;
+  hash: string;
 }
 
 interface StoredUserRecord {
@@ -43,14 +62,20 @@ interface StoredUserRecord {
   mustChangePassword: boolean;
   passwordMaxAgeDays: number;
   passwordChangedAt: string;
+  twoFactorEnabled: boolean;
+  twoFactorSecret: string | null;
+  twoFactorEnabledAt: string | null;
+  twoFactorBackupCodes: StoredBackupCode[];
+  twoFactorRemindAfter: string | null;
+  twoFactorLastCounter: number | null;
   permissions: UserPermissions;
   tokenInvalidBefore: number;
   createdAt: string;
   updatedAt: string;
 }
 
-interface StoredAuthFileV4 {
-  schemaVersion: 4;
+interface StoredAuthFileV5 {
+  schemaVersion: 5;
   users: StoredUserRecord[];
 }
 
@@ -67,12 +92,33 @@ interface WsTicketEntry {
   expiresAt: number;
 }
 
+interface PendingTwoFactorLogin {
+  userId: string;
+  username: string;
+  displayName: string;
+  expiresAt: number;
+  attempts: number;
+}
+
+interface PendingTwoFactorSetup {
+  secret: string;
+  otpAuthUri: string;
+  issuer: string;
+  accountName: string;
+  expiresAt: number;
+}
+
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const WS_TICKET_TTL_MS = 30 * 1000;
+const TWO_FACTOR_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const TWO_FACTOR_SETUP_TTL_MS = 10 * 60 * 1000;
+const TWO_FACTOR_MAX_CHALLENGE_ATTEMPTS = 5;
+const TWO_FACTOR_ISSUER = 'Gerenciador LXC';
 const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 const RATE_LIMIT_MAX_FAILURES = 10;
 const USERNAME_REGEX = /^[a-zA-Z0-9._-]{3,32}$/;
 const CONTAINER_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
+const BASE32_SECRET_REGEX = /^[A-Z2-7]{16,128}$/;
 const ENV_ADMIN_ID = 'env-admin';
 
 const SESSION_SECRET =
@@ -83,6 +129,8 @@ const SESSION_SECRET =
 const revokedJtis = new Map<string, number>();
 const wsTickets = new Map<string, WsTicketEntry>();
 const loginFailures = new Map<string, number[]>();
+const pendingTwoFactorLogins = new Map<string, PendingTwoFactorLogin>();
+const pendingTwoFactorSetups = new Map<string, PendingTwoFactorSetup>();
 
 export class AuthError extends Error {
   statusCode: number;
@@ -130,6 +178,10 @@ function makeEnvAuthUser(username: string): AuthUser {
     passwordExpired: false,
     passwordChangeRequired: false,
     passwordChangeReason: null,
+    twoFactorEnabled: false,
+    twoFactorEnabledAt: null,
+    twoFactorBackupCodesRemaining: 0,
+    twoFactorRemindAfter: null,
     permissions: { ...FULL_ADMIN_PERMISSIONS },
   };
 }
@@ -178,6 +230,12 @@ function toAuthUser(record: StoredUserRecord): AuthUser {
     passwordExpired: expiry.expired,
     passwordChangeRequired,
     passwordChangeReason,
+    twoFactorEnabled: Boolean(record.twoFactorEnabled && record.twoFactorSecret),
+    twoFactorEnabledAt: record.twoFactorEnabled ? record.twoFactorEnabledAt : null,
+    twoFactorBackupCodesRemaining: record.twoFactorEnabled
+      ? record.twoFactorBackupCodes.length
+      : 0,
+    twoFactorRemindAfter: record.twoFactorRemindAfter ?? null,
     permissions: normalizePermissions(
       record.permissions,
       record.isPrimaryAdmin ? FULL_ADMIN_PERMISSIONS : EMPTY_PERMISSIONS
@@ -200,6 +258,8 @@ function toManagedUser(record: StoredUserRecord): ManagedUser {
     passwordChangedAt: record.passwordChangedAt,
     passwordExpiresAt: expiry.expiresAt,
     passwordExpired: expiry.expired,
+    twoFactorEnabled: Boolean(record.twoFactorEnabled && record.twoFactorSecret),
+    twoFactorEnabledAt: record.twoFactorEnabled ? record.twoFactorEnabledAt : null,
     permissions: normalizePermissions(
       record.permissions,
       record.isPrimaryAdmin ? FULL_ADMIN_PERMISSIONS : EMPTY_PERMISSIONS
@@ -209,7 +269,7 @@ function toManagedUser(record: StoredUserRecord): ManagedUser {
   };
 }
 
-function writeStoreAtomic(store: StoredAuthFileV4, exclusive = false): void {
+function writeStoreAtomic(store: StoredAuthFileV5, exclusive = false): void {
   const filePath = resolveAuthFilePath();
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) {
@@ -291,6 +351,25 @@ function sanitizeStoredUser(
     allowedContainers = validNames.length > 0 ? Array.from(new Set(validNames)) : null;
   }
 
+  const validTwoFactorSecret =
+    typeof raw.twoFactorSecret === 'string' &&
+    BASE32_SECRET_REGEX.test(raw.twoFactorSecret.trim().toUpperCase())
+      ? raw.twoFactorSecret.trim().toUpperCase()
+      : null;
+  const twoFactorEnabled = Boolean(raw.twoFactorEnabled && validTwoFactorSecret);
+  const twoFactorBackupCodes: StoredBackupCode[] = Array.isArray(raw.twoFactorBackupCodes)
+    ? raw.twoFactorBackupCodes
+        .filter(
+          (item): item is StoredBackupCode =>
+            Boolean(item) &&
+            typeof item.salt === 'string' &&
+            item.salt.length > 0 &&
+            typeof item.hash === 'string' &&
+            item.hash.length > 0
+        )
+        .map((item) => ({ salt: item.salt, hash: item.hash }))
+    : [];
+
   return {
     id:
       typeof raw.id === 'string' && raw.id.trim().length > 0
@@ -316,6 +395,22 @@ function sanitizeStoredUser(
       typeof raw.passwordChangedAt === 'string' && raw.passwordChangedAt
         ? raw.passwordChangedAt
         : updatedAt,
+    twoFactorEnabled,
+    twoFactorSecret: twoFactorEnabled ? validTwoFactorSecret : null,
+    twoFactorEnabledAt:
+      twoFactorEnabled && typeof raw.twoFactorEnabledAt === 'string' && raw.twoFactorEnabledAt
+        ? raw.twoFactorEnabledAt
+        : null,
+    twoFactorBackupCodes: twoFactorEnabled ? twoFactorBackupCodes : [],
+    twoFactorRemindAfter:
+      typeof raw.twoFactorRemindAfter === 'string' &&
+      !Number.isNaN(Date.parse(raw.twoFactorRemindAfter))
+        ? raw.twoFactorRemindAfter
+        : null,
+    twoFactorLastCounter:
+      typeof raw.twoFactorLastCounter === 'number' && Number.isFinite(raw.twoFactorLastCounter)
+        ? raw.twoFactorLastCounter
+        : null,
     permissions: normalizedPerms,
     tokenInvalidBefore:
       typeof raw.tokenInvalidBefore === 'number' && Number.isFinite(raw.tokenInvalidBefore)
@@ -327,10 +422,9 @@ function sanitizeStoredUser(
 }
 
 /**
- * Reads auth.json with automatic, zero-downtime migration from v1 (1.0.0 single-admin),
- * v2 (1.1.0 multi-user) and v3 (1.2.0 firewall + container scope) to v4 (1.3.0 Docker RBAC).
+ * Reads auth.json with automatic, zero-downtime migration from v1..v4 to v5 (TOTP 2FA).
  */
-function readAuthStore(): StoredAuthFileV4 | null {
+function readAuthStore(): StoredAuthFileV5 | null {
   const filePath = resolveAuthFilePath();
   if (!fs.existsSync(filePath)) {
     return null;
@@ -341,9 +435,12 @@ function readAuthStore(): StoredAuthFileV4 | null {
       { schemaVersion?: number; users?: Partial<StoredUserRecord>[] } & LegacyStoredAuthRecordV1
     >;
 
-    // Schema v4 (current) or Schema v2/v3 (v1.1.0 / v1.2.0 -> auto-migrate to v4)
+    // Schema v5 (current) or Schema v2/v3/v4 -> auto-migrate to v5
     if (
-      (parsed.schemaVersion === 4 || parsed.schemaVersion === 3 || parsed.schemaVersion === 2) &&
+      (parsed.schemaVersion === 5 ||
+        parsed.schemaVersion === 4 ||
+        parsed.schemaVersion === 3 ||
+        parsed.schemaVersion === 2) &&
       Array.isArray(parsed.users)
     ) {
       const sourceVersion = parsed.schemaVersion;
@@ -353,8 +450,8 @@ function readAuthStore(): StoredAuthFileV4 | null {
       if (users.length === 0) {
         return null;
       }
-      const store: StoredAuthFileV4 = { schemaVersion: 4, users };
-      if (sourceVersion < 4) {
+      const store: StoredAuthFileV5 = { schemaVersion: 5, users };
+      if (sourceVersion < 5) {
         try {
           writeStoreAtomic(store, false);
         } catch {
@@ -376,8 +473,8 @@ function readAuthStore(): StoredAuthFileV4 | null {
       const nowIso = new Date().toISOString();
       const createdAt = parsed.createdAt || nowIso;
       const updatedAt = parsed.updatedAt || nowIso;
-      const migratedStore: StoredAuthFileV4 = {
-        schemaVersion: 4,
+      const migratedStore: StoredAuthFileV5 = {
+        schemaVersion: 5,
         users: [
           {
             id: `usr_${crypto.randomBytes(8).toString('hex')}`,
@@ -391,6 +488,12 @@ function readAuthStore(): StoredAuthFileV4 | null {
             mustChangePassword: false,
             passwordMaxAgeDays: DEFAULT_PASSWORD_MAX_AGE_DAYS,
             passwordChangedAt: updatedAt,
+            twoFactorEnabled: false,
+            twoFactorSecret: null,
+            twoFactorEnabledAt: null,
+            twoFactorBackupCodes: [],
+            twoFactorRemindAfter: null,
+            twoFactorLastCounter: null,
             permissions: { ...FULL_ADMIN_PERMISSIONS },
             tokenInvalidBefore: 0,
             createdAt,
@@ -580,6 +683,58 @@ function pruneTransientMaps(): void {
   for (const [ticket, entry] of wsTickets.entries()) {
     if (entry.expiresAt <= now) wsTickets.delete(ticket);
   }
+  for (const [challengeToken, entry] of pendingTwoFactorLogins.entries()) {
+    if (entry.expiresAt <= now) pendingTwoFactorLogins.delete(challengeToken);
+  }
+  for (const [userId, entry] of pendingTwoFactorSetups.entries()) {
+    if (entry.expiresAt <= now) pendingTwoFactorSetups.delete(userId);
+  }
+}
+
+function clearUserPendingTwoFactor(userId: string): void {
+  pendingTwoFactorSetups.delete(userId);
+  for (const [token, entry] of pendingTwoFactorLogins.entries()) {
+    if (entry.userId === userId) {
+      pendingTwoFactorLogins.delete(token);
+    }
+  }
+}
+
+function createHashedBackupCodes(count = 8): {
+  plaintext: string[];
+  hashed: StoredBackupCode[];
+} {
+  const plaintext = generateBackupCodes(count);
+  const hashed: StoredBackupCode[] = plaintext.map((code) => {
+    const normalized = normalizeBackupCode(code)!;
+    const salt = crypto.randomBytes(16).toString('hex');
+    return {
+      salt,
+      hash: hashBackupCode(normalized, salt),
+    };
+  });
+  return { plaintext, hashed };
+}
+
+function tryConsumeBackupCode(
+  record: StoredUserRecord,
+  rawCode: unknown
+): StoredBackupCode[] | null {
+  const normalized = normalizeBackupCode(rawCode);
+  if (!normalized || record.twoFactorBackupCodes.length === 0) {
+    return null;
+  }
+  let matchedIndex = -1;
+  for (let i = 0; i < record.twoFactorBackupCodes.length; i += 1) {
+    const entry = record.twoFactorBackupCodes[i];
+    if (verifyBackupCodeHash(normalized, entry.salt, entry.hash)) {
+      matchedIndex = i;
+    }
+  }
+  if (matchedIndex === -1) {
+    return null;
+  }
+  return record.twoFactorBackupCodes.filter((_, idx) => idx !== matchedIndex);
 }
 
 function checkRateLimit(clientKey: string): void {
@@ -700,6 +855,12 @@ export const authService = {
       mustChangePassword: false,
       passwordMaxAgeDays: DEFAULT_PASSWORD_MAX_AGE_DAYS,
       passwordChangedAt: nowIso,
+      twoFactorEnabled: false,
+      twoFactorSecret: null,
+      twoFactorEnabledAt: null,
+      twoFactorBackupCodes: [],
+      twoFactorRemindAfter: null,
+      twoFactorLastCounter: null,
       permissions: { ...FULL_ADMIN_PERMISSIONS },
       tokenInvalidBefore: 0,
       createdAt: nowIso,
@@ -707,7 +868,7 @@ export const authService = {
     };
 
     try {
-      writeStoreAtomic({ schemaVersion: 4, users: [adminRecord] }, true);
+      writeStoreAtomic({ schemaVersion: 5, users: [adminRecord] }, true);
     } catch {
       throw new AuthError('O administrador já foi configurado por outra requisição.', 409);
     }
@@ -722,7 +883,8 @@ export const authService = {
     };
   },
 
-  login(usernameRaw: unknown, passwordRaw: unknown, clientKey: string): AuthSessionResponse {
+  login(usernameRaw: unknown, passwordRaw: unknown, clientKey: string): LoginResponse {
+    pruneTransientMaps();
     checkRateLimit(clientKey);
 
     const username = typeof usernameRaw === 'string' ? usernameRaw.trim() : '';
@@ -778,6 +940,26 @@ export const authService = {
       throw new AuthError('Usuário ou senha inválidos.', 401);
     }
 
+    // If 2FA is enabled, issue a short-lived challenge token instead of a session token
+    if (matched.twoFactorEnabled && matched.twoFactorSecret) {
+      const challengeToken = crypto.randomBytes(24).toString('hex');
+      const expiresAtMs = Date.now() + TWO_FACTOR_CHALLENGE_TTL_MS;
+      pendingTwoFactorLogins.set(challengeToken, {
+        userId: matched.id,
+        username: matched.username,
+        displayName: matched.displayName || matched.username,
+        expiresAt: expiresAtMs,
+        attempts: 0,
+      });
+      return {
+        requiresTwoFactor: true,
+        challengeToken,
+        username: matched.username,
+        displayName: matched.displayName || matched.username,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+      };
+    }
+
     clearFailures(clientKey);
     const authUser = toAuthUser(matched);
     const { token, expiresAt } = signToken(authUser);
@@ -787,6 +969,380 @@ export const authService = {
       envManaged: false,
       expiresAt,
     };
+  },
+
+  verifyTwoFactorLogin(
+    challengeTokenRaw: unknown,
+    codeRaw: unknown,
+    clientKey: string
+  ): AuthSessionResponse {
+    pruneTransientMaps();
+    checkRateLimit(clientKey);
+
+    const challengeToken = typeof challengeTokenRaw === 'string' ? challengeTokenRaw.trim() : '';
+    if (!challengeToken) {
+      throw new AuthError('Desafio de verificação 2FA ausente. Faça login novamente.', 401);
+    }
+
+    const challenge = pendingTwoFactorLogins.get(challengeToken);
+    if (!challenge || challenge.expiresAt <= Date.now()) {
+      pendingTwoFactorLogins.delete(challengeToken);
+      throw new AuthError(
+        'Sessão de verificação em dois fatores expirada. Faça login novamente.',
+        401
+      );
+    }
+
+    const store = readAuthStore();
+    if (!store) {
+      pendingTwoFactorLogins.delete(challengeToken);
+      throw new AuthError('Base de usuários não encontrada.', 404);
+    }
+
+    const idx = store.users.findIndex((u) => u.id === challenge.userId);
+    if (idx === -1) {
+      pendingTwoFactorLogins.delete(challengeToken);
+      throw new AuthError('Usuário não encontrado. Faça login novamente.', 401);
+    }
+
+    const matched = store.users[idx];
+    if (!matched.enabled) {
+      pendingTwoFactorLogins.delete(challengeToken);
+      throw new AuthError('Esta conta está desativada. Contate um administrador.', 403);
+    }
+
+    if (!matched.twoFactorEnabled || !matched.twoFactorSecret) {
+      pendingTwoFactorLogins.delete(challengeToken);
+      throw new AuthError(
+        'A verificação em dois fatores desta conta foi alterada. Faça login novamente.',
+        409
+      );
+    }
+
+    const totpCheck = verifyTotpCode(matched.twoFactorSecret, codeRaw, {
+      window: 1,
+      lastUsedCounter: matched.twoFactorLastCounter,
+    });
+
+    if (totpCheck.valid) {
+      store.users[idx] = {
+        ...matched,
+        twoFactorLastCounter: totpCheck.counter,
+      };
+      writeStoreAtomic(store, false);
+    } else {
+      const remainingBackupCodes = tryConsumeBackupCode(matched, codeRaw);
+      if (remainingBackupCodes === null) {
+        challenge.attempts += 1;
+        recordFailure(clientKey);
+        if (challenge.attempts >= TWO_FACTOR_MAX_CHALLENGE_ATTEMPTS) {
+          pendingTwoFactorLogins.delete(challengeToken);
+          throw new AuthError(
+            'Muitas tentativas incorretas de código 2FA. Faça login novamente.',
+            401
+          );
+        }
+        throw new AuthError(
+          'Código 2FA inválido. Confira seu aplicativo autenticador ou use um código de recuperação.',
+          401
+        );
+      }
+      store.users[idx] = {
+        ...matched,
+        twoFactorBackupCodes: remainingBackupCodes,
+        updatedAt: new Date().toISOString(),
+      };
+      writeStoreAtomic(store, false);
+    }
+
+    pendingTwoFactorLogins.delete(challengeToken);
+    clearFailures(clientKey);
+    const authUser = toAuthUser(store.users[idx]);
+    const { token, expiresAt } = signToken(authUser);
+    return {
+      token,
+      user: authUser,
+      envManaged: false,
+      expiresAt,
+    };
+  },
+
+  beginTwoFactorSetup(authenticatedUser: AuthUser): TwoFactorSetupInitResponse {
+    pruneTransientMaps();
+    if (authenticatedUser.envManaged) {
+      throw new AuthError(
+        'A autenticação em dois fatores está disponível para contas gerenciadas pelo painel (não via variável de ambiente).',
+        409
+      );
+    }
+
+    const store = readAuthStore();
+    if (!store) {
+      throw new AuthError('Registro de usuários não encontrado.', 404);
+    }
+
+    const target = store.users.find((u) => u.id === authenticatedUser.id);
+    if (!target) {
+      throw new AuthError('Usuário autenticado não encontrado.', 404);
+    }
+
+    if (target.twoFactorEnabled && target.twoFactorSecret) {
+      throw new AuthError(
+        'A autenticação em dois fatores já está ativa nesta conta.',
+        409
+      );
+    }
+
+    const secret = generateTotpSecret(20);
+    const hostLabel = os.hostname().trim() || 'debian';
+    const accountName = `${target.username}@${hostLabel}`;
+    const otpAuthUri = buildOtpAuthUri(TWO_FACTOR_ISSUER, accountName, secret);
+    const expiresAtMs = Date.now() + TWO_FACTOR_SETUP_TTL_MS;
+
+    pendingTwoFactorSetups.set(target.id, {
+      secret,
+      otpAuthUri,
+      issuer: TWO_FACTOR_ISSUER,
+      accountName,
+      expiresAt: expiresAtMs,
+    });
+
+    return {
+      secret,
+      formattedSecret: formatBase32Secret(secret),
+      otpAuthUri,
+      issuer: TWO_FACTOR_ISSUER,
+      accountName,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+    };
+  },
+
+  confirmTwoFactorSetup(
+    authenticatedUser: AuthUser,
+    codeRaw: unknown
+  ): TwoFactorBackupCodesResponse {
+    pruneTransientMaps();
+    if (authenticatedUser.envManaged) {
+      throw new AuthError(
+        'A autenticação em dois fatores não está disponível para contas gerenciadas por variável de ambiente.',
+        409
+      );
+    }
+
+    const pending = pendingTwoFactorSetups.get(authenticatedUser.id);
+    if (!pending || pending.expiresAt <= Date.now()) {
+      pendingTwoFactorSetups.delete(authenticatedUser.id);
+      throw new AuthError(
+        'Sessão de configuração 2FA expirada. Gere um novo QR Code e tente novamente.',
+        400
+      );
+    }
+
+    const totpCheck = verifyTotpCode(pending.secret, codeRaw, { window: 1 });
+    if (!totpCheck.valid) {
+      throw new AuthError(
+        'Código de 6 dígitos inválido. Verifique se o relógio do celular e do servidor estão sincronizados.',
+        400
+      );
+    }
+
+    const store = readAuthStore();
+    if (!store) {
+      throw new AuthError('Registro de usuários não encontrado.', 404);
+    }
+
+    const idx = store.users.findIndex((u) => u.id === authenticatedUser.id);
+    if (idx === -1) {
+      throw new AuthError('Usuário autenticado não encontrado.', 404);
+    }
+
+    const { plaintext, hashed } = createHashedBackupCodes(8);
+    const nowIso = new Date().toISOString();
+
+    const updatedRecord: StoredUserRecord = {
+      ...store.users[idx],
+      twoFactorEnabled: true,
+      twoFactorSecret: pending.secret,
+      twoFactorEnabledAt: nowIso,
+      twoFactorBackupCodes: hashed,
+      twoFactorRemindAfter: null,
+      twoFactorLastCounter: totpCheck.counter,
+      updatedAt: nowIso,
+    };
+
+    store.users[idx] = updatedRecord;
+    writeStoreAtomic(store, false);
+    pendingTwoFactorSetups.delete(authenticatedUser.id);
+
+    return {
+      user: toAuthUser(updatedRecord),
+      backupCodes: plaintext,
+    };
+  },
+
+  regenerateTwoFactorBackupCodes(
+    authenticatedUser: AuthUser,
+    currentPasswordRaw: unknown,
+    codeRaw: unknown
+  ): TwoFactorBackupCodesResponse {
+    if (authenticatedUser.envManaged) {
+      throw new AuthError(
+        'Conta gerenciada por variável de ambiente não possui códigos de recuperação 2FA.',
+        409
+      );
+    }
+
+    const store = readAuthStore();
+    if (!store) {
+      throw new AuthError('Registro de usuários não encontrado.', 404);
+    }
+
+    const idx = store.users.findIndex((u) => u.id === authenticatedUser.id);
+    if (idx === -1) {
+      throw new AuthError('Usuário autenticado não encontrado.', 404);
+    }
+
+    const target = store.users[idx];
+    if (!target.twoFactorEnabled || !target.twoFactorSecret) {
+      throw new AuthError('A autenticação em dois fatores não está ativa nesta conta.', 409);
+    }
+
+    const currentPassword = typeof currentPasswordRaw === 'string' ? currentPasswordRaw : '';
+    if (!verifyScryptPassword(currentPassword, target.salt, target.passwordHash)) {
+      throw new AuthError('A senha atual está incorreta.', 401);
+    }
+
+    const totpCheck = verifyTotpCode(target.twoFactorSecret, codeRaw, {
+      window: 1,
+      lastUsedCounter: target.twoFactorLastCounter,
+    });
+    if (!totpCheck.valid) {
+      throw new AuthError(
+        'Informe um código de 6 dígitos válido do aplicativo autenticador para gerar novos códigos de recuperação.',
+        401
+      );
+    }
+
+    const { plaintext, hashed } = createHashedBackupCodes(8);
+    const nowIso = new Date().toISOString();
+    const updatedRecord: StoredUserRecord = {
+      ...target,
+      twoFactorBackupCodes: hashed,
+      twoFactorLastCounter: totpCheck.counter,
+      updatedAt: nowIso,
+    };
+    store.users[idx] = updatedRecord;
+    writeStoreAtomic(store, false);
+
+    return {
+      user: toAuthUser(updatedRecord),
+      backupCodes: plaintext,
+    };
+  },
+
+  disableTwoFactor(
+    authenticatedUser: AuthUser,
+    currentPasswordRaw: unknown,
+    codeRaw: unknown
+  ): AuthSessionResponse {
+    if (authenticatedUser.envManaged) {
+      throw new AuthError(
+        'Conta gerenciada por variável de ambiente não utiliza 2FA local.',
+        409
+      );
+    }
+
+    const store = readAuthStore();
+    if (!store) {
+      throw new AuthError('Registro de usuários não encontrado.', 404);
+    }
+
+    const idx = store.users.findIndex((u) => u.id === authenticatedUser.id);
+    if (idx === -1) {
+      throw new AuthError('Usuário autenticado não encontrado.', 404);
+    }
+
+    const target = store.users[idx];
+    if (!target.twoFactorEnabled || !target.twoFactorSecret) {
+      throw new AuthError('A autenticação em dois fatores já está desativada nesta conta.', 409);
+    }
+
+    const currentPassword = typeof currentPasswordRaw === 'string' ? currentPasswordRaw : '';
+    if (!verifyScryptPassword(currentPassword, target.salt, target.passwordHash)) {
+      throw new AuthError('A senha atual está incorreta.', 401);
+    }
+
+    const totpCheck = verifyTotpCode(target.twoFactorSecret, codeRaw, {
+      window: 1,
+      lastUsedCounter: target.twoFactorLastCounter,
+    });
+    const backupMatched = totpCheck.valid
+      ? null
+      : tryConsumeBackupCode(target, codeRaw);
+
+    if (!totpCheck.valid && backupMatched === null) {
+      throw new AuthError(
+        'Informe um código válido do aplicativo autenticador ou um código de recuperação para desativar o 2FA.',
+        401
+      );
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const updatedRecord: StoredUserRecord = {
+      ...target,
+      twoFactorEnabled: false,
+      twoFactorSecret: null,
+      twoFactorEnabledAt: null,
+      twoFactorBackupCodes: [],
+      twoFactorRemindAfter: null,
+      twoFactorLastCounter: null,
+      tokenInvalidBefore: nowMs,
+      updatedAt: nowIso,
+    };
+    store.users[idx] = updatedRecord;
+    writeStoreAtomic(store, false);
+    clearUserPendingTwoFactor(target.id);
+
+    const authUser = toAuthUser(updatedRecord);
+    const { token, expiresAt } = signToken(authUser);
+    return {
+      token,
+      user: authUser,
+      envManaged: false,
+      expiresAt,
+    };
+  },
+
+  snoozeTwoFactorReminder(authenticatedUser: AuthUser, daysRaw: unknown = 3): AuthUser {
+    if (authenticatedUser.envManaged) {
+      return authenticatedUser;
+    }
+
+    const store = readAuthStore();
+    if (!store) {
+      throw new AuthError('Registro de usuários não encontrado.', 404);
+    }
+
+    const idx = store.users.findIndex((u) => u.id === authenticatedUser.id);
+    if (idx === -1) {
+      throw new AuthError('Usuário autenticado não encontrado.', 404);
+    }
+
+    const parsedDays = Number(daysRaw);
+    const safeDays =
+      Number.isInteger(parsedDays) && parsedDays >= 1 && parsedDays <= 30 ? parsedDays : 3;
+    const remindAfterIso = new Date(
+      Date.now() + safeDays * 24 * 60 * 60 * 1000
+    ).toISOString();
+
+    const updatedRecord: StoredUserRecord = {
+      ...store.users[idx],
+      twoFactorRemindAfter: remindAfterIso,
+    };
+    store.users[idx] = updatedRecord;
+    writeStoreAtomic(store, false);
+    return toAuthUser(updatedRecord);
   },
 
   changePassword(
@@ -867,6 +1423,8 @@ export const authService = {
         passwordChangedAt: nowIso,
         passwordExpiresAt: null,
         passwordExpired: false,
+        twoFactorEnabled: false,
+        twoFactorEnabledAt: null,
         permissions: { ...FULL_ADMIN_PERMISSIONS },
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -920,7 +1478,7 @@ export const authService = {
       );
     }
 
-    const store: StoredAuthFileV4 = readAuthStore() ?? { schemaVersion: 4, users: [] };
+    const store: StoredAuthFileV5 = readAuthStore() ?? { schemaVersion: 5, users: [] };
     if (store.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
       throw new AuthError(`Já existe um usuário cadastrado com o login "${username}".`, 409);
     }
@@ -941,6 +1499,12 @@ export const authService = {
       mustChangePassword,
       passwordMaxAgeDays,
       passwordChangedAt: nowIso,
+      twoFactorEnabled: false,
+      twoFactorSecret: null,
+      twoFactorEnabledAt: null,
+      twoFactorBackupCodes: [],
+      twoFactorRemindAfter: null,
+      twoFactorLastCounter: null,
       permissions,
       tokenInvalidBefore: 0,
       createdAt: nowIso,
@@ -1071,6 +1635,50 @@ export const authService = {
 
     store.users[idx] = updated;
     writeStoreAtomic(store, false);
+    return toManagedUser(updated);
+  },
+
+  resetUserTwoFactor(userId: string): ManagedUser {
+    if (userId === ENV_ADMIN_ID) {
+      throw new AuthError(
+        'O administrador configurado via variável de ambiente não utiliza 2FA local.',
+        409
+      );
+    }
+
+    const store = readAuthStore();
+    if (!store) {
+      throw new AuthError('Base de usuários não encontrada.', 404);
+    }
+
+    const idx = store.users.findIndex((u) => u.id === userId);
+    if (idx === -1) {
+      throw new AuthError('Usuário não encontrado.', 404);
+    }
+
+    const current = store.users[idx];
+    if (!current.twoFactorEnabled) {
+      throw new AuthError('Este usuário não possui autenticação em dois fatores ativa.', 409);
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const updated: StoredUserRecord = {
+      ...current,
+      twoFactorEnabled: false,
+      twoFactorSecret: null,
+      twoFactorEnabledAt: null,
+      twoFactorBackupCodes: [],
+      twoFactorRemindAfter: null,
+      twoFactorLastCounter: null,
+      tokenInvalidBefore: nowMs,
+      updatedAt: nowIso,
+    };
+
+    store.users[idx] = updated;
+    writeStoreAtomic(store, false);
+    clearUserPendingTwoFactor(userId);
     return toManagedUser(updated);
   },
 

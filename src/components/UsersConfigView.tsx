@@ -8,6 +8,7 @@ import {
   Plus,
   Search,
   ShieldCheck,
+  ShieldOff,
   SlidersHorizontal,
   Trash2,
   UserCheck,
@@ -117,8 +118,9 @@ export function UsersConfigView({
   const [resetError, setResetError] = useState<string | null>(null);
   const [isResettingPassword, setIsResettingPassword] = useState(false);
 
-  // Inline delete confirmation & busy state
+  // Inline delete / 2FA reset confirmation & busy state
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmReset2faId, setConfirmReset2faId] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
 
   const loadUsers = useCallback(async () => {
@@ -359,6 +361,27 @@ export function UsersConfigView({
     }
   };
 
+  const handleResetUserTwoFactor = async (user: ManagedUser) => {
+    setBusyUserId(user.id);
+    setErrorMessage(null);
+    setFeedbackMessage(null);
+    try {
+      const updated = await lxcClient.resetUserTwoFactor(user.id);
+      setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
+      setConfirmReset2faId(null);
+      if (updated.id === currentUser.id) {
+        await onSelfUpdated();
+      }
+      setFeedbackMessage(
+        `Autenticação em dois fatores (2FA) de "${updated.username}" foi desativada e as sessões anteriores foram invalidadas.`
+      );
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Erro ao resetar 2FA do usuário.');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
   const handleResetPasswordSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!resetTarget) return;
@@ -417,7 +440,8 @@ export function UsersConfigView({
     const admins = users.filter(
       (u) => u.enabled && u.permissions.usersManage && u.allowedContainers === null
     ).length;
-    return { total, active, admins };
+    const withTwoFactor = users.filter((u) => u.twoFactorEnabled).length;
+    return { total, active, admins, withTwoFactor };
   }, [users]);
 
   const containerSelectOptions = useMemo(() => {
@@ -460,6 +484,12 @@ export function UsersConfigView({
               <span className="text-slate-500 dark:text-slate-400">Admins </span>
               <span className="font-mono tabular-nums font-semibold text-sky-700 dark:text-sky-400">
                 {stats.admins}
+              </span>
+            </div>
+            <div>
+              <span className="text-slate-500 dark:text-slate-400">Com 2FA </span>
+              <span className="font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
+                {stats.withTwoFactor}
               </span>
             </div>
           </div>
@@ -599,6 +629,7 @@ export function UsersConfigView({
                   );
                   const permCount = countEnabledPermissions(user.permissions);
                   const isConfirmingDelete = confirmDeleteId === user.id;
+                  const isConfirmingReset2fa = confirmReset2faId === user.id;
                   const isScoped = Boolean(user.allowedContainers && user.allowedContainers.length > 0);
 
                   return (
@@ -674,17 +705,31 @@ export function UsersConfigView({
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap">
-                        {user.enabled ? (
-                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                            <span>Ativo</span>
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
-                            <PauseCircle className="w-3.5 h-3.5 shrink-0" />
-                            <span>Desativado</span>
-                          </span>
-                        )}
+                        <div className="space-y-0.5">
+                          {user.enabled ? (
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>Ativo</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+                              <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+                              <span>Desativado</span>
+                            </span>
+                          )}
+                          {!user.envManaged && (
+                            <div
+                              className={`flex items-center gap-1 text-[11px] ${
+                                user.twoFactorEnabled
+                                  ? 'font-medium text-emerald-700 dark:text-emerald-400'
+                                  : 'text-slate-400 dark:text-slate-500'
+                              }`}
+                            >
+                              <ShieldCheck className="w-3 h-3 shrink-0" />
+                              <span>{user.twoFactorEnabled ? '2FA ativo' : 'Sem 2FA'}</span>
+                            </div>
+                          )}
+                        </div>
                       </td>
 
                       <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
@@ -706,6 +751,25 @@ export function UsersConfigView({
                               type="button"
                               disabled={isBusy}
                               onClick={() => setConfirmDeleteId(null)}
+                              className="px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md"
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        ) : isConfirmingReset2fa ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleResetUserTwoFactor(user)}
+                              className="px-2.5 py-1.5 text-xs font-medium text-white bg-amber-600 hover:bg-amber-500 rounded-md disabled:opacity-50"
+                            >
+                              {isBusy ? 'Resetando...' : 'Confirmar reset 2FA'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setConfirmReset2faId(null)}
                               className="px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md"
                             >
                               Cancelar
@@ -739,6 +803,22 @@ export function UsersConfigView({
                             >
                               <KeyRound className="w-3.5 h-3.5" />
                             </button>
+
+                            {user.twoFactorEnabled && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setConfirmDeleteId(null);
+                                  setConfirmReset2faId(user.id);
+                                }}
+                                title="Resetar autenticação em dois fatores (2FA)"
+                                aria-label={`Resetar 2FA de ${user.username}`}
+                                className="p-1.5 text-amber-700 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/50 border border-amber-200 dark:border-amber-900 rounded-md transition-colors disabled:opacity-45"
+                              >
+                                <ShieldOff className="w-3.5 h-3.5" />
+                              </button>
+                            )}
 
                             <button
                               type="button"
