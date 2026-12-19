@@ -1,5 +1,5 @@
 import { Menu, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 import { ContainerLogsDrawer } from './components/ContainerLogsDrawer.tsx';
@@ -25,6 +25,7 @@ import {
   lxcClient,
   setAccessToken,
   setUnauthorizedHandler,
+  type SessionTerminationNotice,
 } from './services/lxcClient.ts';
 import type {
   AuthSessionResponse,
@@ -124,9 +125,14 @@ export default function App() {
   const [needsSetup, setNeedsSetup] = useState(false);
   const [envManaged, setEnvManaged] = useState(false);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<SessionTerminationNotice | null>(null);
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
   const [isTwoFactorOpen, setIsTwoFactorOpen] = useState(false);
   const [isSnoozingTwoFactor, setIsSnoozingTwoFactor] = useState(false);
+
+  const lastInteractionAtRef = useRef<number>(Date.now());
+  const lastPingAtRef = useRef<number>(Date.now());
+  const effectiveIdleMinutesRef = useRef<number>(0);
 
   const [containers, setContainers] = useState<LxcContainer[]>([]);
   const [distros, setDistros] = useState<LxcDistroOption[]>([]);
@@ -219,27 +225,269 @@ export default function App() {
     void checkAuthStatus();
   }, [checkAuthStatus]);
 
+  const clearClientSession = useCallback((notice?: SessionTerminationNotice | null) => {
+    setAccessToken(null);
+    setAuthUser(null);
+    setLogsContainerName(null);
+    setTerminalContainerName(null);
+    setEditTargetName(null);
+    setIsCreateModalOpen(false);
+    setIsChangePasswordOpen(false);
+    setIsTwoFactorOpen(false);
+    setHostMetrics(null);
+    setContainers([]);
+    setLxcRefreshToken(0);
+    if (notice) {
+      setSessionNotice(notice);
+    }
+  }, []);
+
   useEffect(() => {
-    setUnauthorizedHandler(() => {
-      setAuthUser(null);
-      setLogsContainerName(null);
-      setTerminalContainerName(null);
-      setEditTargetName(null);
-      setIsCreateModalOpen(false);
-      setIsChangePasswordOpen(false);
-      setIsTwoFactorOpen(false);
-      setLxcRefreshToken(0);
+    effectiveIdleMinutesRef.current =
+      authUser?.effectiveSessionPolicy?.sessionIdleTimeoutMinutes ?? 0;
+  }, [authUser?.effectiveSessionPolicy?.sessionIdleTimeoutMinutes]);
+
+  useEffect(() => {
+    setUnauthorizedHandler((notice) => {
+      clearClientSession(notice ?? null);
       void checkAuthStatus();
     });
     return () => setUnauthorizedHandler(null);
-  }, [checkAuthStatus]);
+  }, [checkAuthStatus, clearClientSession]);
 
   const handleAuthenticated = (session: AuthSessionResponse) => {
+    const now = Date.now();
+    lastInteractionAtRef.current = now;
+    lastPingAtRef.current = now;
+    setSessionNotice(null);
     setAccessToken(session.token);
     setAuthUser(session.user);
     setEnvManaged(session.envManaged);
     setNeedsSetup(false);
   };
+
+  // Client-side inactivity monitor + periodic /api/auth/ping (only on recent local interaction)
+  useEffect(() => {
+    if (!authUser) return;
+
+    let lastMouseMoveAt = 0;
+    const markInteraction = () => {
+      lastInteractionAtRef.current = Date.now();
+    };
+    const handleMouseMove = () => {
+      const now = Date.now();
+      if (now - lastMouseMoveAt >= 1000) {
+        lastMouseMoveAt = now;
+        lastInteractionAtRef.current = now;
+      }
+    };
+
+    const directEvents: Array<keyof WindowEventMap> = [
+      'keydown',
+      'mousedown',
+      'pointerdown',
+      'touchstart',
+      'wheel',
+    ];
+    for (const evt of directEvents) {
+      window.addEventListener(evt, markInteraction, { passive: true });
+    }
+    window.addEventListener('scroll', markInteraction, { passive: true, capture: true });
+    window.addEventListener('mousemove', handleMouseMove, { passive: true });
+
+    let pingInFlight = false;
+    const pingTimer = window.setInterval(() => {
+      const now = Date.now();
+      const idleMinutes = effectiveIdleMinutesRef.current;
+      if (idleMinutes > 0 && now - lastInteractionAtRef.current >= idleMinutes * 60_000) {
+        return;
+      }
+      if (pingInFlight) return;
+      if (lastInteractionAtRef.current <= lastPingAtRef.current) {
+        return;
+      }
+      pingInFlight = true;
+      void lxcClient
+        .pingSession()
+        .then((res) => {
+          lastPingAtRef.current = Date.now();
+          if (res.user) {
+            setAuthUser(res.user);
+          }
+        })
+        .catch(() => {
+          // 401 is handled globally by unauthorizedHandler
+        })
+        .finally(() => {
+          pingInFlight = false;
+        });
+    }, 60_000);
+
+    const idleCheckTimer = window.setInterval(() => {
+      const idleMinutes = effectiveIdleMinutesRef.current;
+      if (idleMinutes <= 0) return;
+      if (Date.now() - lastInteractionAtRef.current >= idleMinutes * 60_000) {
+        const message = `Sua sessão foi encerrada automaticamente após ${idleMinutes} min de inatividade.`;
+        void lxcClient.logout().catch(() => {});
+        clearClientSession({ code: 'SESSION_IDLE_EXPIRED', message });
+      }
+    }, 5_000);
+
+    return () => {
+      for (const evt of directEvents) {
+        window.removeEventListener(evt, markInteraction);
+      }
+      window.removeEventListener('scroll', markInteraction, true);
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.clearInterval(pingTimer);
+      window.clearInterval(idleCheckTimer);
+    };
+  }, [authUser?.id, clearClientSession]);
+
+  // Real-time session WebSocket + 30s background sync (never resets idle clock or server lastActivityAt)
+  useEffect(() => {
+    if (!authUser || authUser.passwordChangeRequired) return;
+
+    let disposed = false;
+    let activeSocket: WebSocket | null = null;
+    let heartbeatTimer: number | null = null;
+    let reconnectTimer: number | null = null;
+    let reconnectDelay = 3000;
+
+    const cleanupSocket = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (activeSocket) {
+        try {
+          activeSocket.onclose = null;
+          activeSocket.onmessage = null;
+          activeSocket.close();
+        } catch {
+          // ignore
+        }
+        activeSocket = null;
+      }
+    };
+
+    const connectSessionWs = async () => {
+      if (disposed) return;
+      try {
+        const ticket = await lxcClient.getWsTicket(true);
+        if (disposed) return;
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(
+          `${proto}//${window.location.host}/api/auth/session-ws?ticket=${encodeURIComponent(ticket)}`
+        );
+        activeSocket = ws;
+
+        ws.onopen = () => {
+          reconnectDelay = 3000;
+          heartbeatTimer = window.setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'PING' }));
+            }
+          }, 25_000);
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const payload = JSON.parse(String(event.data)) as {
+              type?: string;
+              code?: SessionTerminationNotice['code'];
+              reason?: string;
+              user?: AuthUser;
+            };
+            if (payload.type === 'SESSION_TERMINATED') {
+              disposed = true;
+              cleanupSocket();
+              clearClientSession({
+                code: payload.code,
+                message:
+                  payload.reason ||
+                  'Sua sessão foi encerrada pelo servidor. Faça login novamente.',
+              });
+            } else if (payload.type === 'POLICY_UPDATED' && payload.user) {
+              // Update effective policy in-place WITHOUT touching lastInteractionAtRef
+              setAuthUser(payload.user);
+            }
+          } catch {
+            // ignore non-JSON frames
+          }
+        };
+
+        ws.onclose = (event) => {
+          if (heartbeatTimer !== null) {
+            window.clearInterval(heartbeatTimer);
+            heartbeatTimer = null;
+          }
+          if (disposed) return;
+          if (event.code === 4401 || event.code === 4402 || event.code === 4400) {
+            return;
+          }
+          reconnectTimer = window.setTimeout(() => {
+            reconnectDelay = Math.min(reconnectDelay * 2, 15_000);
+            void connectSessionWs();
+          }, reconnectDelay);
+        };
+      } catch {
+        if (!disposed) {
+          reconnectTimer = window.setTimeout(() => {
+            reconnectDelay = Math.min(reconnectDelay * 2, 15_000);
+            void connectSessionWs();
+          }, reconnectDelay);
+        }
+      }
+    };
+
+    void connectSessionWs();
+
+    const bgSyncTimer = window.setInterval(() => {
+      void lxcClient
+        .getAuthStatus(true)
+        .then((status) => {
+          if (disposed) return;
+          if (!status.authenticated || !status.user) {
+            clearClientSession({
+              code: status.terminationCode,
+              message:
+                status.terminationReason ||
+                'Sua sessão foi encerrada. Faça login novamente.',
+            });
+            return;
+          }
+          // Sync updated effective policy without touching lastInteractionAtRef
+          setAuthUser((prev) => {
+            if (!prev) return status.user;
+            const prevPolicy = prev.effectiveSessionPolicy;
+            const nextPolicy = status.user!.effectiveSessionPolicy;
+            if (
+              prevPolicy.sessionIdleTimeoutMinutes === nextPolicy.sessionIdleTimeoutMinutes &&
+              prevPolicy.maxConcurrentSessions === nextPolicy.maxConcurrentSessions &&
+              prevPolicy.idleTimeoutIsCustom === nextPolicy.idleTimeoutIsCustom &&
+              prevPolicy.maxConcurrentIsCustom === nextPolicy.maxConcurrentIsCustom &&
+              prev.activeSessionsCount === status.user!.activeSessionsCount
+            ) {
+              return prev;
+            }
+            return status.user;
+          });
+        })
+        .catch(() => {
+          // ignore transient network errors during background sync
+        });
+    }, 30_000);
+
+    return () => {
+      disposed = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      window.clearInterval(bgSyncTimer);
+      cleanupSocket();
+    };
+  }, [authUser?.id, authUser?.passwordChangeRequired, clearClientSession]);
 
   const handleSnoozeTwoFactor = async () => {
     setIsSnoozingTwoFactor(true);
@@ -255,13 +503,8 @@ export default function App() {
 
   const handleLogout = async () => {
     await lxcClient.logout();
-    setAuthUser(null);
-    setIsTwoFactorOpen(false);
-    setLogsContainerName(null);
-    setTerminalContainerName(null);
-    setHostMetrics(null);
-    setContainers([]);
-    setLxcRefreshToken(0);
+    setSessionNotice(null);
+    clearClientSession(null);
     await checkAuthStatus();
   };
 
@@ -318,7 +561,7 @@ export default function App() {
     }
     setHostError(null);
     try {
-      const data = await lxcClient.getHostMetrics();
+      const data = await lxcClient.getHostMetrics(silent);
       setHostMetrics(data);
     } catch (error) {
       setHostError(
@@ -541,6 +784,8 @@ export default function App() {
         needsSetup={needsSetup}
         envManaged={envManaged}
         isDark={isDark}
+        sessionNotice={sessionNotice}
+        onDismissSessionNotice={() => setSessionNotice(null)}
         onToggleTheme={handleToggleTheme}
         onAuthenticated={handleAuthenticated}
       />

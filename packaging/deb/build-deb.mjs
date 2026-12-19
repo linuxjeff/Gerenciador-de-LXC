@@ -141,6 +141,7 @@ LXC_HTTPS_PORT=443
 LXC_TLS_DIR=/etc/gerenciador-lxc/tls
 LXC_MDNS_HOSTNAME=gerenciado-lxc.local
 LXC_AUTH_FILE=/etc/gerenciador-lxc/auth.json
+LXC_SESSIONS_FILE=/etc/gerenciador-lxc/sessions.json
 LXC_FIREWALL_FILE=/etc/gerenciador-lxc/firewall.json
 LXC_DOCKER_STATE_FILE=/etc/gerenciador-lxc/docker.json
 LXC_DAEMON_CONFIG_FILE=/etc/gerenciador-lxc/lxc-daemon.json
@@ -250,6 +251,9 @@ if [ "$1" = "configure" ]; then
   fi
   if [ -f /etc/gerenciador-lxc/auth.json ]; then
     chmod 600 /etc/gerenciador-lxc/auth.json || true
+  fi
+  if [ -f /etc/gerenciador-lxc/sessions.json ]; then
+    chmod 600 /etc/gerenciador-lxc/sessions.json || true
   fi
   if [ -f /etc/gerenciador-lxc/firewall.json ]; then
     chmod 600 /etc/gerenciador-lxc/firewall.json || true

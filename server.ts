@@ -4,7 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { AuthError, authService, canAccessContainer } from './src/server/authService.ts';
 import { DockerValidationError, dockerService } from './src/server/dockerService.ts';
 import { FileTransferError, fileService } from './src/server/fileService.ts';
@@ -20,6 +20,7 @@ import {
   NetworkSetupValidationError,
   networkSetupService,
 } from './src/server/networkSetupService.ts';
+import { sessionStore } from './src/server/sessionStore.ts';
 import { systemLogService } from './src/server/systemLogService.ts';
 import {
   attachDockerTerminalSession,
@@ -68,6 +69,7 @@ function resolveLatestDebFile(): { filename: string; filePath: string; sizeBytes
 
 interface AuthenticatedRequest extends express.Request {
   authUser?: AuthUser;
+  authSessionJti?: string;
 }
 
 function extractBearerToken(req: express.Request): string | null {
@@ -75,6 +77,10 @@ function extractBearerToken(req: express.Request): string | null {
   if (!authHeader || typeof authHeader !== 'string') return null;
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
   return match?.[1]?.trim() || null;
+}
+
+function isBackgroundSyncRequest(req: express.Request): boolean {
+  return String(req.headers['x-background-sync'] ?? '').trim() === '1';
 }
 
 function getClientIpKey(req: express.Request): string {
@@ -85,18 +91,28 @@ function getClientIpKey(req: express.Request): string {
   return req.socket.remoteAddress || 'local';
 }
 
+function extractClientMeta(req: express.Request): { ip: string; userAgent: string } {
+  return {
+    ip: getClientIpKey(req),
+    userAgent: String(req.headers['user-agent'] ?? '').slice(0, 200),
+  };
+}
+
 function requireSession(
   req: AuthenticatedRequest,
   res: express.Response,
   next: express.NextFunction
 ): void {
   const token = extractBearerToken(req);
-  const user = authService.verifyBearerToken(token);
-  if (!user) {
-    res.status(401).json({ error: 'Sessão expirada ou não autenticada. Faça login novamente.' });
+  const verified = authService.verifyBearerTokenDetailed(token, {
+    touchActivity: !isBackgroundSyncRequest(req),
+  });
+  if (!verified.ok) {
+    res.status(401).json({ error: verified.message, code: verified.code });
     return;
   }
-  req.authUser = user;
+  req.authUser = verified.user;
+  req.authSessionJti = verified.jti;
   next();
 }
 
@@ -106,19 +122,22 @@ function requireAuth(
   next: express.NextFunction
 ): void {
   const token = extractBearerToken(req);
-  const user = authService.verifyBearerToken(token);
-  if (!user) {
-    res.status(401).json({ error: 'Sessão expirada ou não autenticada. Faça login novamente.' });
+  const verified = authService.verifyBearerTokenDetailed(token, {
+    touchActivity: !isBackgroundSyncRequest(req),
+  });
+  if (!verified.ok) {
+    res.status(401).json({ error: verified.message, code: verified.code });
     return;
   }
-  if (user.passwordChangeRequired) {
+  if (verified.user.passwordChangeRequired) {
     res.status(403).json({
       error: 'Troca de senha obrigatória antes de acessar o painel.',
       code: 'PASSWORD_CHANGE_REQUIRED',
     });
     return;
   }
-  req.authUser = user;
+  req.authUser = verified.user;
+  req.authSessionJti = verified.jti;
   next();
 }
 
@@ -202,7 +221,7 @@ function requireGlobalAdmin(
   }
   if (!user.permissions.usersManage || user.allowedContainers !== null) {
     res.status(403).json({
-      error: 'Apenas administradores globais podem gerenciar certificados HTTPS/TLS.',
+      error: 'Apenas administradores globais podem alterar esta configuração.',
     });
     return;
   }
@@ -322,6 +341,10 @@ async function startServer() {
         urlPath === '/api/lxc/overview' ||
         urlPath === '/api/docker/overview';
 
+      if (urlPath === '/api/auth/ping' && status < 400) {
+        return;
+      }
+
       if (status < 400 && !isMutation && !isKeyRead) {
         return;
       }
@@ -369,12 +392,30 @@ async function startServer() {
 
   app.get('/api/auth/status', (req, res) => {
     const token = extractBearerToken(req);
-    res.json(authService.getStatus(token));
+    res.json(authService.getStatus(token, isBackgroundSyncRequest(req)));
+  });
+
+  app.post('/api/auth/ping', (req, res) => {
+    try {
+      const result = authService.pingSession(extractBearerToken(req));
+      res.json(result);
+    } catch (error) {
+      if (error instanceof AuthError) {
+        const code = (error as AuthError & { code?: string }).code;
+        res.status(error.statusCode).json({ error: error.message, ...(code ? { code } : {}) });
+        return;
+      }
+      res.status(500).json({ error: 'Erro ao atualizar atividade da sessão.' });
+    }
   });
 
   app.post('/api/auth/setup', (req, res) => {
     try {
-      const session = authService.setupInitialAdmin(req.body?.username, req.body?.password);
+      const session = authService.setupInitialAdmin(
+        req.body?.username,
+        req.body?.password,
+        extractClientMeta(req)
+      );
       res.status(201).json(session);
     } catch (error) {
       if (error instanceof AuthError) {
@@ -390,7 +431,8 @@ async function startServer() {
       const result = authService.login(
         req.body?.username,
         req.body?.password,
-        getClientIpKey(req)
+        getClientIpKey(req),
+        extractClientMeta(req)
       );
       res.json(result);
     } catch (error) {
@@ -407,7 +449,8 @@ async function startServer() {
       const session = authService.verifyTwoFactorLogin(
         req.body?.challengeToken,
         req.body?.code,
-        getClientIpKey(req)
+        getClientIpKey(req),
+        extractClientMeta(req)
       );
       res.json(session);
     } catch (error) {
@@ -429,7 +472,8 @@ async function startServer() {
       const session = authService.changePassword(
         req.authUser!,
         req.body?.currentPassword,
-        req.body?.newPassword
+        req.body?.newPassword,
+        extractClientMeta(req)
       );
       res.json(session);
     } catch (error) {
@@ -489,7 +533,8 @@ async function startServer() {
       const session = authService.disableTwoFactor(
         req.authUser!,
         req.body?.currentPassword,
-        req.body?.code
+        req.body?.code,
+        extractClientMeta(req)
       );
       res.json(session);
     } catch (error) {
@@ -517,14 +562,67 @@ async function startServer() {
   app.post(
     '/api/auth/ws-ticket',
     requireAuth,
-    requireAnyPermission('containersTerminal', 'hostTerminal', 'dockerTerminal'),
     (req: AuthenticatedRequest, res) => {
-      const ticket = authService.issueWsTicket(req.authUser!.username);
+      const ticket = authService.issueWsTicket(req.authUser!.username, req.authSessionJti!);
       res.json({ ticket });
     }
   );
 
   // User Management & Customizable Permissions (RBAC)
+  app.get(
+    '/api/users/session-policy',
+    requireAuth,
+    requirePermission('usersManage'),
+    (_req, res) => {
+      res.json(authService.getSessionPolicyOverview());
+    }
+  );
+
+  app.put(
+    '/api/users/session-policy',
+    requireAuth,
+    requireGlobalAdmin,
+    (req: AuthenticatedRequest, res) => {
+      try {
+        const result = authService.updateGlobalSessionPolicy(
+          req.body ?? {},
+          req.authUser!,
+          req.authSessionJti
+        );
+        res.json(result);
+      } catch (error) {
+        if (error instanceof AuthError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({ error: 'Erro ao atualizar política global de sessão.' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/users/:id/session-policy',
+    requireAuth,
+    requireGlobalAdmin,
+    (req: AuthenticatedRequest, res) => {
+      try {
+        const result = authService.updateUserSessionPolicy(
+          req.params.id,
+          req.body ?? {},
+          req.authUser!,
+          req.authSessionJti
+        );
+        res.json(result);
+      } catch (error) {
+        if (error instanceof AuthError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({ error: 'Erro ao atualizar regra individual de sessão.' });
+      }
+    }
+  );
+
   app.get(
     '/api/users',
     requireAuth,
@@ -2327,17 +2425,109 @@ async function startServer() {
     maxPayload: 64 * 1024,
   });
 
+  interface TrackedSessionSocket {
+    ws: WebSocket;
+    kind: 'session' | 'terminal';
+    userId: string;
+  }
+
+  const trackedSessionSockets = new Map<string, Set<TrackedSessionSocket>>();
+
+  const trackSessionSocket = (sessionJti: string, entry: TrackedSessionSocket) => {
+    let bucket = trackedSessionSockets.get(sessionJti);
+    if (!bucket) {
+      bucket = new Set();
+      trackedSessionSockets.set(sessionJti, bucket);
+    }
+    bucket.add(entry);
+    const cleanup = () => {
+      const set = trackedSessionSockets.get(sessionJti);
+      if (!set) return;
+      set.delete(entry);
+      if (set.size === 0) {
+        trackedSessionSockets.delete(sessionJti);
+      }
+    };
+    entry.ws.once('close', cleanup);
+    entry.ws.once('error', cleanup);
+  };
+
+  const unsubscribeSessionTerminated = sessionStore.onSessionTerminated(
+    (jti, code, message) => {
+      const bucket = trackedSessionSockets.get(jti);
+      if (!bucket || bucket.size === 0) return;
+      const closeCode =
+        code === 'SESSION_IDLE_EXPIRED'
+          ? 4401
+          : code === 'SESSION_CONCURRENT_LIMIT'
+            ? 4402
+            : 4400;
+      for (const entry of Array.from(bucket)) {
+        try {
+          if (entry.ws.readyState === 1) {
+            if (entry.kind === 'session') {
+              entry.ws.send(
+                JSON.stringify({
+                  type: 'SESSION_TERMINATED',
+                  code,
+                  reason: message,
+                })
+              );
+            } else {
+              entry.ws.send(`\r\n\x1b[31m[Sessão encerrada] ${message}\x1b[0m\r\n`);
+            }
+          }
+          entry.ws.close(closeCode, code);
+        } catch {
+          try {
+            entry.ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      trackedSessionSockets.delete(jti);
+    }
+  );
+
+  const unsubscribePolicyUpdated = sessionStore.onPolicyUpdated((affectedUserId) => {
+    const userCache = new Map<string, AuthUser | null>();
+    for (const bucket of trackedSessionSockets.values()) {
+      for (const entry of bucket) {
+        if (entry.kind !== 'session') continue;
+        if (affectedUserId !== null && entry.userId !== affectedUserId) continue;
+        if (entry.ws.readyState !== 1) continue;
+        if (!userCache.has(entry.userId)) {
+          userCache.set(entry.userId, authService.resolveLiveUserById(entry.userId));
+        }
+        const liveUser = userCache.get(entry.userId);
+        if (!liveUser) continue;
+        try {
+          entry.ws.send(
+            JSON.stringify({
+              type: 'POLICY_UPDATED',
+              user: liveUser,
+            })
+          );
+        } catch {
+          // ignore broken socket
+        }
+      }
+    }
+  });
+
   const attachTerminalUpgrades = (targetServer: http.Server | https.Server) => {
     const existingUpgradeListeners = targetServer.listeners('upgrade').slice();
     targetServer.removeAllListeners('upgrade');
 
     targetServer.on('upgrade', (req, socket, head) => {
       const parsedUrl = new URL(req.url || '/', 'http://localhost');
+      const isSessionWs = parsedUrl.pathname === '/api/auth/session-ws';
       const containerMatch = parsedUrl.pathname.match(/^\/api\/containers\/([^/]+)\/terminal$/);
       const dockerMatch = parsedUrl.pathname.match(/^\/api\/docker\/containers\/([^/]+)\/terminal$/);
       const isHostTerminal = parsedUrl.pathname === '/api/host/terminal';
 
-      if (!containerMatch && !dockerMatch && !isHostTerminal) {
+      if (!isSessionWs && !containerMatch && !dockerMatch && !isHostTerminal) {
         for (const listener of existingUpgradeListeners) {
           (listener as (...args: unknown[]) => void).call(targetServer, req, socket, head);
         }
@@ -2371,11 +2561,24 @@ async function startServer() {
           ? authHeader.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || null
           : null;
 
-      const authedUser =
-        authService.consumeWsTicket(ticketParam) ||
-        authService.verifyBearerToken(headerBearer);
+      let authedUser: AuthUser | null = null;
+      let sessionJti: string | null = null;
 
-      if (!authedUser) {
+      const ticketAuth = authService.consumeWsTicketDetailed(ticketParam);
+      if (ticketAuth) {
+        authedUser = ticketAuth.user;
+        sessionJti = ticketAuth.sessionJti;
+      } else if (headerBearer) {
+        const bearerAuth = authService.verifyBearerTokenDetailed(headerBearer, {
+          touchActivity: false,
+        });
+        if (bearerAuth.ok) {
+          authedUser = bearerAuth.user;
+          sessionJti = bearerAuth.jti;
+        }
+      }
+
+      if (!authedUser || !sessionJti) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
         return;
@@ -2384,6 +2587,37 @@ async function startServer() {
       if (authedUser.passwordChangeRequired) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
+        return;
+      }
+
+      if (isSessionWs) {
+        const connectedUser = authedUser;
+        const connectedJti = sessionJti;
+        terminalWss.handleUpgrade(req, socket, head, (ws) => {
+          trackSessionSocket(connectedJti, {
+            ws,
+            kind: 'session',
+            userId: connectedUser.id,
+          });
+          try {
+            ws.send(JSON.stringify({ type: 'SESSION_READY', user: connectedUser }));
+          } catch {
+            // ignore
+          }
+          // Heartbeat messages do NOT renew lastActivityAt on the server
+          ws.on('message', (raw) => {
+            try {
+              const text = typeof raw === 'string' ? raw : raw.toString('utf-8');
+              if (text.length > 256) return;
+              const msg = JSON.parse(text) as { type?: string };
+              if (msg?.type === 'PING' && ws.readyState === 1) {
+                ws.send(JSON.stringify({ type: 'PONG' }));
+              }
+            } catch {
+              // ignore malformed keepalive messages
+            }
+          });
+        });
         return;
       }
 
@@ -2400,6 +2634,8 @@ async function startServer() {
 
       const cols = Number(parsedUrl.searchParams.get('cols')) || 80;
       const rows = Number(parsedUrl.searchParams.get('rows')) || 24;
+      const connectedUser = authedUser;
+      const connectedJti = sessionJti;
 
       if (isHostTerminal) {
         if (authedUser.allowedContainers !== null) {
@@ -2408,6 +2644,11 @@ async function startServer() {
           return;
         }
         terminalWss.handleUpgrade(req, socket, head, (ws) => {
+          trackSessionSocket(connectedJti, {
+            ws,
+            kind: 'terminal',
+            userId: connectedUser.id,
+          });
           void attachHostTerminalSession(ws, cols, rows, activePort);
         });
         return;
@@ -2416,6 +2657,11 @@ async function startServer() {
       if (dockerMatch) {
         const dockerName = decodeURIComponent(dockerMatch[1]);
         terminalWss.handleUpgrade(req, socket, head, (ws) => {
+          trackSessionSocket(connectedJti, {
+            ws,
+            kind: 'terminal',
+            userId: connectedUser.id,
+          });
           void attachDockerTerminalSession(ws, dockerName, cols, rows);
         });
         return;
@@ -2428,6 +2674,11 @@ async function startServer() {
         return;
       }
       terminalWss.handleUpgrade(req, socket, head, (ws) => {
+        trackSessionSocket(connectedJti, {
+          ws,
+          kind: 'terminal',
+          userId: connectedUser.id,
+        });
         void attachTerminalSession(ws, containerName, cols, rows);
       });
     });
@@ -2793,6 +3044,7 @@ async function startServer() {
   });
 
   await listenServer(activeServer, activePort);
+  authService.startSessionSweeper();
   mdnsService.start(activePort, initialProtocol);
   void lxcService.ensureHostLoopSupport();
   void firewallService.syncAll();
@@ -2821,6 +3073,9 @@ async function startServer() {
   });
 
   const handleShutdown = () => {
+    authService.stopSessionSweeper();
+    unsubscribeSessionTerminated();
+    unsubscribePolicyUpdated();
     lxcCatalogService.stopScheduler();
     mdnsService.stop();
     void closeServerGracefully(activeServer).then(() => {

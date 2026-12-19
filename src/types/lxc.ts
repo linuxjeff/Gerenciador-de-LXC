@@ -314,6 +314,41 @@ export type PermissionKey = keyof UserPermissions;
 
 export type PasswordChangeReason = 'first-login' | 'expired' | null;
 
+export type SessionTerminationCode =
+  | 'SESSION_IDLE_EXPIRED'
+  | 'SESSION_CONCURRENT_LIMIT'
+  | 'SESSION_EXPIRED'
+  | 'SESSION_REVOKED';
+
+export interface GlobalSessionPolicy {
+  sessionIdleTimeoutMinutes: number;
+  maxConcurrentSessions: number;
+  updatedAt: string;
+  updatedBy: string | null;
+}
+
+export interface EffectiveSessionPolicy {
+  sessionIdleTimeoutMinutes: number;
+  maxConcurrentSessions: number;
+  idleTimeoutIsCustom: boolean;
+  maxConcurrentIsCustom: boolean;
+}
+
+export interface SessionPolicyOverviewResponse {
+  globalPolicy: GlobalSessionPolicy;
+  customOverridesCount: number;
+}
+
+export interface UpdateGlobalSessionPolicyPayload {
+  sessionIdleTimeoutMinutes: number;
+  maxConcurrentSessions: number;
+}
+
+export interface UpdateUserSessionPolicyPayload {
+  sessionIdleTimeoutMinutes: number | null;
+  maxConcurrentSessions: number | null;
+}
+
 export interface AuthUser {
   id: string;
   username: string;
@@ -332,6 +367,10 @@ export interface AuthUser {
   twoFactorEnabledAt: string | null;
   twoFactorBackupCodesRemaining: number;
   twoFactorRemindAfter: string | null;
+  sessionIdleTimeoutMinutes: number | null;
+  maxConcurrentSessions: number | null;
+  effectiveSessionPolicy: EffectiveSessionPolicy;
+  activeSessionsCount: number;
   permissions: UserPermissions;
 }
 
@@ -350,6 +389,10 @@ export interface ManagedUser {
   passwordExpired: boolean;
   twoFactorEnabled: boolean;
   twoFactorEnabledAt: string | null;
+  sessionIdleTimeoutMinutes: number | null;
+  maxConcurrentSessions: number | null;
+  effectiveSessionPolicy: EffectiveSessionPolicy;
+  activeSessionsCount: number;
   permissions: UserPermissions;
   createdAt: string;
   updatedAt: string;
@@ -380,6 +423,8 @@ export interface AuthStatusResponse {
   needsSetup: boolean;
   envManaged: boolean;
   user: AuthUser | null;
+  terminationCode?: SessionTerminationCode;
+  terminationReason?: string;
 }
 
 export interface AuthSessionResponse {
@@ -387,6 +432,13 @@ export interface AuthSessionResponse {
   user: AuthUser;
   envManaged: boolean;
   expiresAt: string;
+}
+
+export interface AuthPingResponse {
+  ok: boolean;
+  lastActivityAt: string;
+  user: AuthUser;
+  globalSessionPolicy: GlobalSessionPolicy;
 }
 
 export interface TwoFactorChallengeResponse {

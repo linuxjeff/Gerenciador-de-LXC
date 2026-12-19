@@ -1,4 +1,5 @@
 import type {
+  AuthPingResponse,
   AuthSessionResponse,
   AuthStatusResponse,
   AuthUser,
@@ -39,6 +40,8 @@ import type {
   NetworkDriverSetupConfig,
   NetworkSetupOverviewResponse,
   PullLxcImagePayload,
+  SessionPolicyOverviewResponse,
+  SessionTerminationCode,
   SystemDiagnosticsResponse,
   SystemLogsResponse,
   TlsMutationResponse,
@@ -55,14 +58,21 @@ import type {
   UpdateDockerContainerPayload,
   UpdateDockerDaemonConfigPayload,
   UpdateFirewallRulePayload,
+  UpdateGlobalSessionPolicyPayload,
   UpdateLxcCatalogSettingsPayload,
   UpdateLxcDaemonConfigPayload,
   UpdateUserPayload,
+  UpdateUserSessionPolicyPayload,
   UpsertIpRangePoolPayload,
 } from '../types/lxc.ts';
 
+export interface SessionTerminationNotice {
+  code?: SessionTerminationCode;
+  message: string;
+}
+
 let memoryAccessToken: string | null = null;
-let unauthorizedHandler: (() => void) | null = null;
+let unauthorizedHandler: ((notice?: SessionTerminationNotice) => void) | null = null;
 
 export function setAccessToken(token: string | null): void {
   memoryAccessToken = token;
@@ -72,7 +82,9 @@ export function getAccessToken(): string | null {
   return memoryAccessToken;
 }
 
-export function setUnauthorizedHandler(handler: (() => void) | null): void {
+export function setUnauthorizedHandler(
+  handler: ((notice?: SessionTerminationNotice) => void) | null
+): void {
   unauthorizedHandler = handler;
 }
 
@@ -90,12 +102,14 @@ function buildAuthHeaders(extra?: HeadersInit): HeadersInit {
 async function requestJson<T>(
   url: string,
   options?: RequestInit,
-  skipUnauthorizedRedirect = false
+  skipUnauthorizedRedirect = false,
+  backgroundSync = false
 ): Promise<T> {
   const response = await fetch(url, {
     ...options,
     headers: buildAuthHeaders({
       'Content-Type': 'application/json',
+      ...(backgroundSync ? { 'X-Background-Sync': '1' } : {}),
       ...(options?.headers &&
       !Array.isArray(options.headers) &&
       !(options.headers instanceof Headers)
@@ -104,12 +118,19 @@ async function requestJson<T>(
     }),
   });
 
+  const data = (await response.json().catch(() => ({}))) as T & {
+    error?: string;
+    code?: SessionTerminationCode;
+  };
+
   if (response.status === 401 && !skipUnauthorizedRedirect) {
     memoryAccessToken = null;
-    unauthorizedHandler?.();
+    unauthorizedHandler?.({
+      code: data.code,
+      message: data.error ?? 'Sessão expirada ou não autenticada. Faça login novamente.',
+    });
   }
 
-  const data = (await response.json()) as T & { error?: string };
   if (!response.ok) {
     throw new Error(data.error ?? `Erro HTTP ${response.status}`);
   }
@@ -117,8 +138,19 @@ async function requestJson<T>(
 }
 
 export const lxcClient = {
-  getAuthStatus(): Promise<AuthStatusResponse> {
-    return requestJson<AuthStatusResponse>('/api/auth/status', undefined, true);
+  getAuthStatus(backgroundSync = false): Promise<AuthStatusResponse> {
+    return requestJson<AuthStatusResponse>(
+      '/api/auth/status',
+      undefined,
+      true,
+      backgroundSync
+    );
+  },
+
+  pingSession(): Promise<AuthPingResponse> {
+    return requestJson<AuthPingResponse>('/api/auth/ping', {
+      method: 'POST',
+    });
   },
 
   setupAdmin(username: string, password: string): Promise<AuthSessionResponse> {
@@ -207,11 +239,44 @@ export const lxcClient = {
     return data.user;
   },
 
-  async getWsTicket(): Promise<string> {
-    const data = await requestJson<{ ticket: string }>('/api/auth/ws-ticket', {
-      method: 'POST',
-    });
+  async getWsTicket(backgroundSync = false): Promise<string> {
+    const data = await requestJson<{ ticket: string }>(
+      '/api/auth/ws-ticket',
+      { method: 'POST' },
+      false,
+      backgroundSync
+    );
     return data.ticket;
+  },
+
+  getSessionPolicy(): Promise<SessionPolicyOverviewResponse> {
+    return requestJson<SessionPolicyOverviewResponse>('/api/users/session-policy');
+  },
+
+  updateGlobalSessionPolicy(
+    payload: UpdateGlobalSessionPolicyPayload
+  ): Promise<SessionPolicyOverviewResponse & { terminatedSessionsCount: number }> {
+    return requestJson<SessionPolicyOverviewResponse & { terminatedSessionsCount: number }>(
+      '/api/users/session-policy',
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  updateUserSessionPolicy(
+    id: string,
+    payload: UpdateUserSessionPolicyPayload
+  ): Promise<{ user: ManagedUser; customOverridesCount: number; terminatedSessionsCount: number }> {
+    return requestJson<{
+      user: ManagedUser;
+      customOverridesCount: number;
+      terminatedSessionsCount: number;
+    }>(`/api/users/${encodeURIComponent(id)}/session-policy`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
   },
 
   async listUsers(): Promise<ManagedUser[]> {
@@ -376,8 +441,13 @@ export const lxcClient = {
     });
   },
 
-  getHostMetrics(): Promise<HostMetricsResponse> {
-    return requestJson<HostMetricsResponse>('/api/host/metrics');
+  getHostMetrics(backgroundSync = false): Promise<HostMetricsResponse> {
+    return requestJson<HostMetricsResponse>(
+      '/api/host/metrics',
+      undefined,
+      false,
+      backgroundSync
+    );
   },
 
   getDebStatus(): Promise<{ available: boolean; filename: string; sizeBytes: number | null }> {

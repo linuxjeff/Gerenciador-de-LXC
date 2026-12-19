@@ -6,10 +6,13 @@ import {
   KeyRound,
   PauseCircle,
   Plus,
+  RotateCcw,
+  Save,
   Search,
   ShieldCheck,
   ShieldOff,
   SlidersHorizontal,
+  Timer,
   Trash2,
   UserCheck,
   UserX,
@@ -19,6 +22,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import { lxcClient } from '../services/lxcClient.ts';
 import type {
   AuthUser,
+  GlobalSessionPolicy,
   LxcContainer,
   ManagedUser,
   PermissionKey,
@@ -78,15 +82,77 @@ function formatShortDate(iso: string | null): string {
   return date.toLocaleDateString('pt-BR');
 }
 
+const IDLE_PRESETS = [
+  { label: '15 min', value: 15 },
+  { label: '30 min', value: 30 },
+  { label: '60 min', value: 60 },
+  { label: '120 min', value: 120 },
+  { label: '240 min', value: 240 },
+  { label: 'Desativado', value: 0 },
+] as const;
+
+const CONCURRENT_PRESETS = [
+  { label: '1', value: 1 },
+  { label: '2', value: 2 },
+  { label: '3', value: 3 },
+  { label: '5', value: 5 },
+  { label: '10', value: 10 },
+  { label: 'Ilimitado', value: 0 },
+] as const;
+
+function formatIdleSummary(minutes: number): string {
+  return minutes === 0 ? 'Desativado' : `${minutes} min`;
+}
+
+function formatConcurrentSummary(max: number): string {
+  return max === 0 ? 'Ilimitado' : `Máx. ${max}x`;
+}
+
+function parseIdleInput(raw: string): number | null {
+  if (raw.trim() === '') return null;
+  const num = Number(raw);
+  if (!Number.isInteger(num)) return null;
+  if (num === 0 || (num >= 5 && num <= 720)) return num;
+  return null;
+}
+
+function parseConcurrentInput(raw: string): number | null {
+  if (raw.trim() === '') return null;
+  const num = Number(raw);
+  if (!Number.isInteger(num)) return null;
+  if (num === 0 || (num >= 1 && num <= 20)) return num;
+  return null;
+}
+
 export function UsersConfigView({
   currentUser,
   containers,
   onSelfUpdated,
 }: UsersConfigViewProps) {
+  const isGlobalAdmin = currentUser.permissions.usersManage && currentUser.allowedContainers === null;
+
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
+
+  // Global Session Policy state
+  const [globalPolicy, setGlobalPolicy] = useState<GlobalSessionPolicy | null>(null);
+  const [customOverridesCount, setCustomOverridesCount] = useState(0);
+  const [globalIdleInput, setGlobalIdleInput] = useState('60');
+  const [globalConcurrentInput, setGlobalConcurrentInput] = useState('3');
+  const [isSavingGlobalPolicy, setIsSavingGlobalPolicy] = useState(false);
+  const [globalPolicyError, setGlobalPolicyError] = useState<string | null>(null);
+
+  // Individual User Session Policy Modal state
+  const [sessionModalUser, setSessionModalUser] = useState<ManagedUser | null>(null);
+  const [userIdleMode, setUserIdleMode] = useState<'global' | 'custom'>('global');
+  const [userIdleInput, setUserIdleInput] = useState('60');
+  const [userConcurrentMode, setUserConcurrentMode] = useState<'global' | 'custom'>('global');
+  const [userConcurrentInput, setUserConcurrentInput] = useState('3');
+  const [userSessionError, setUserSessionError] = useState<string | null>(null);
+  const [isSavingUserSession, setIsSavingUserSession] = useState(false);
+  const [confirmResetUserSession, setConfirmResetUserSession] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
@@ -127,8 +193,15 @@ export function UsersConfigView({
     setIsLoading(true);
     setErrorMessage(null);
     try {
-      const list = await lxcClient.listUsers();
+      const [list, policyOverview] = await Promise.all([
+        lxcClient.listUsers(),
+        lxcClient.getSessionPolicy(),
+      ]);
       setUsers(list);
+      setGlobalPolicy(policyOverview.globalPolicy);
+      setCustomOverridesCount(policyOverview.customOverridesCount);
+      setGlobalIdleInput(String(policyOverview.globalPolicy.sessionIdleTimeoutMinutes));
+      setGlobalConcurrentInput(String(policyOverview.globalPolicy.maxConcurrentSessions));
     } catch (error) {
       setErrorMessage(
         error instanceof Error ? error.message : 'Não foi possível carregar os usuários.'
@@ -141,6 +214,162 @@ export function UsersConfigView({
   useEffect(() => {
     void loadUsers();
   }, [loadUsers]);
+
+  const handleSaveGlobalSessionPolicy = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!isGlobalAdmin) return;
+    setGlobalPolicyError(null);
+    setFeedbackMessage(null);
+
+    const parsedIdle = parseIdleInput(globalIdleInput);
+    if (parsedIdle === null) {
+      setGlobalPolicyError(
+        'O tempo de inatividade deve ser 0 (desativado) ou um inteiro entre 5 e 720 minutos.'
+      );
+      return;
+    }
+
+    const parsedConcurrent = parseConcurrentInput(globalConcurrentInput);
+    if (parsedConcurrent === null) {
+      setGlobalPolicyError(
+        'O limite de sessões simultâneas deve ser 0 (ilimitado) ou um inteiro entre 1 e 20.'
+      );
+      return;
+    }
+
+    setIsSavingGlobalPolicy(true);
+    try {
+      const result = await lxcClient.updateGlobalSessionPolicy({
+        sessionIdleTimeoutMinutes: parsedIdle,
+        maxConcurrentSessions: parsedConcurrent,
+      });
+      setGlobalPolicy(result.globalPolicy);
+      setCustomOverridesCount(result.customOverridesCount);
+      setGlobalIdleInput(String(result.globalPolicy.sessionIdleTimeoutMinutes));
+      setGlobalConcurrentInput(String(result.globalPolicy.maxConcurrentSessions));
+
+      const refreshedUsers = await lxcClient.listUsers();
+      setUsers(refreshedUsers);
+      await onSelfUpdated();
+
+      const terminatedNote =
+        result.terminatedSessionsCount > 0
+          ? ` ${result.terminatedSessionsCount} ${
+              result.terminatedSessionsCount === 1
+                ? 'sessão excedente/inativa foi encerrada'
+                : 'sessões excedentes/inativas foram encerradas'
+            } imediatamente.`
+          : '';
+      setFeedbackMessage(`Política global de sessão atualizada com sucesso.${terminatedNote}`);
+    } catch (error) {
+      setGlobalPolicyError(
+        error instanceof Error ? error.message : 'Erro ao salvar política global de sessão.'
+      );
+    } finally {
+      setIsSavingGlobalPolicy(false);
+    }
+  };
+
+  const openSessionModal = (user: ManagedUser) => {
+    if (!isGlobalAdmin || user.envManaged) return;
+    const defaultIdle = globalPolicy?.sessionIdleTimeoutMinutes ?? 60;
+    const defaultConcurrent = globalPolicy?.maxConcurrentSessions ?? 3;
+    setSessionModalUser(user);
+    setUserIdleMode(user.sessionIdleTimeoutMinutes !== null ? 'custom' : 'global');
+    setUserIdleInput(
+      String(user.sessionIdleTimeoutMinutes !== null ? user.sessionIdleTimeoutMinutes : defaultIdle)
+    );
+    setUserConcurrentMode(user.maxConcurrentSessions !== null ? 'custom' : 'global');
+    setUserConcurrentInput(
+      String(
+        user.maxConcurrentSessions !== null ? user.maxConcurrentSessions : defaultConcurrent
+      )
+    );
+    setUserSessionError(null);
+    setConfirmResetUserSession(false);
+  };
+
+  const closeSessionModal = () => {
+    if (isSavingUserSession) return;
+    setSessionModalUser(null);
+    setUserSessionError(null);
+    setConfirmResetUserSession(false);
+  };
+
+  const persistUserSessionPolicy = async (
+    target: ManagedUser,
+    nextIdle: number | null,
+    nextConcurrent: number | null
+  ) => {
+    setIsSavingUserSession(true);
+    setUserSessionError(null);
+    setFeedbackMessage(null);
+    try {
+      const result = await lxcClient.updateUserSessionPolicy(target.id, {
+        sessionIdleTimeoutMinutes: nextIdle,
+        maxConcurrentSessions: nextConcurrent,
+      });
+      setUsers((prev) => prev.map((u) => (u.id === result.user.id ? result.user : u)));
+      setCustomOverridesCount(result.customOverridesCount);
+      if (result.user.id === currentUser.id) {
+        await onSelfUpdated();
+      }
+      const isBackToGlobal = nextIdle === null && nextConcurrent === null;
+      const terminatedNote =
+        result.terminatedSessionsCount > 0
+          ? ` ${result.terminatedSessionsCount} ${
+              result.terminatedSessionsCount === 1
+                ? 'sessão antiga foi encerrada'
+                : 'sessões antigas foram encerradas'
+            }.`
+          : '';
+      setFeedbackMessage(
+        isBackToGlobal
+          ? `"${target.username}" voltou a seguir o padrão global de sessão.${terminatedNote}`
+          : `Regra de sessão de "${target.username}" atualizada.${terminatedNote}`
+      );
+      setSessionModalUser(null);
+      setConfirmResetUserSession(false);
+    } catch (error) {
+      setUserSessionError(
+        error instanceof Error ? error.message : 'Erro ao atualizar regra individual de sessão.'
+      );
+    } finally {
+      setIsSavingUserSession(false);
+    }
+  };
+
+  const handleSaveUserSessionPolicy = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!sessionModalUser) return;
+    setUserSessionError(null);
+
+    let nextIdle: number | null = null;
+    if (userIdleMode === 'custom') {
+      const parsed = parseIdleInput(userIdleInput);
+      if (parsed === null) {
+        setUserSessionError(
+          'O tempo de inatividade deve ser 0 (desativado) ou um inteiro entre 5 e 720 minutos.'
+        );
+        return;
+      }
+      nextIdle = parsed;
+    }
+
+    let nextConcurrent: number | null = null;
+    if (userConcurrentMode === 'custom') {
+      const parsed = parseConcurrentInput(userConcurrentInput);
+      if (parsed === null) {
+        setUserSessionError(
+          'O limite de sessões simultâneas deve ser 0 (ilimitado) ou um inteiro entre 1 e 20.'
+        );
+        return;
+      }
+      nextConcurrent = parsed;
+    }
+
+    await persistUserSessionPolicy(sessionModalUser, nextIdle, nextConcurrent);
+  };
 
   const sanitizeForScope = (perms: UserPermissions, scopeMode: 'all' | 'single'): UserPermissions => {
     if (scopeMode !== 'single') return perms;
@@ -505,6 +734,190 @@ export function UsersConfigView({
         </div>
       </div>
 
+      {/* Global Session & Inactivity Policy Card */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-700 dark:text-slate-200 shrink-0 mt-0.5">
+              <Timer className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
+                Controle de Sessão e Inatividade (Padrão Global)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Regras aplicadas automaticamente a todas as contas sem personalização individual.
+              </p>
+            </div>
+          </div>
+
+          <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums whitespace-nowrap self-start sm:self-center">
+            {customOverridesCount === 0
+              ? 'Todos no padrão global'
+              : customOverridesCount === 1
+                ? '1 usuário com regra individual'
+                : `${customOverridesCount} usuários com regra individual`}
+          </div>
+        </div>
+
+        <form onSubmit={(e) => void handleSaveGlobalSessionPolicy(e)} className="pt-4 space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {/* Global Idle Timeout */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="global-idle-timeout"
+                  className="text-xs font-semibold text-slate-700 dark:text-slate-200"
+                >
+                  Tempo de inatividade para encerrar sessão
+                </label>
+                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  {parseIdleInput(globalIdleInput) !== null
+                    ? formatIdleSummary(parseIdleInput(globalIdleInput)!)
+                    : 'Valor inválido'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {IDLE_PRESETS.map((preset) => {
+                  const selected = Number(globalIdleInput) === preset.value && globalIdleInput.trim() !== '';
+                  return (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      disabled={!isGlobalAdmin || isSavingGlobalPolicy}
+                      onClick={() => {
+                        setGlobalIdleInput(String(preset.value));
+                        setGlobalPolicyError(null);
+                      }}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap disabled:opacity-50 ${
+                        selected
+                          ? 'bg-slate-900 text-white border-slate-900 dark:bg-sky-600 dark:border-sky-600'
+                          : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <input
+                  id="global-idle-timeout"
+                  type="number"
+                  min={0}
+                  max={720}
+                  step={1}
+                  disabled={!isGlobalAdmin || isSavingGlobalPolicy}
+                  value={globalIdleInput}
+                  onChange={(e) => {
+                    setGlobalIdleInput(e.target.value);
+                    setGlobalPolicyError(null);
+                  }}
+                  className="w-28 px-3 py-1.5 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-50"
+                />
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  0 = desativado (mantém validade máxima de 12h) · ou entre 5 e 720 min
+                </span>
+              </div>
+            </div>
+
+            {/* Global Concurrent Sessions */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="global-max-concurrent"
+                  className="text-xs font-semibold text-slate-700 dark:text-slate-200"
+                >
+                  Máximo de sessões simultâneas por usuário
+                </label>
+                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  {parseConcurrentInput(globalConcurrentInput) !== null
+                    ? formatConcurrentSummary(parseConcurrentInput(globalConcurrentInput)!)
+                    : 'Valor inválido'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {CONCURRENT_PRESETS.map((preset) => {
+                  const selected =
+                    Number(globalConcurrentInput) === preset.value &&
+                    globalConcurrentInput.trim() !== '';
+                  return (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      disabled={!isGlobalAdmin || isSavingGlobalPolicy}
+                      onClick={() => {
+                        setGlobalConcurrentInput(String(preset.value));
+                        setGlobalPolicyError(null);
+                      }}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap disabled:opacity-50 ${
+                        selected
+                          ? 'bg-slate-900 text-white border-slate-900 dark:bg-sky-600 dark:border-sky-600'
+                          : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <input
+                  id="global-max-concurrent"
+                  type="number"
+                  min={0}
+                  max={20}
+                  step={1}
+                  disabled={!isGlobalAdmin || isSavingGlobalPolicy}
+                  value={globalConcurrentInput}
+                  onChange={(e) => {
+                    setGlobalConcurrentInput(e.target.value);
+                    setGlobalPolicyError(null);
+                  }}
+                  className="w-28 px-3 py-1.5 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-50"
+                />
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  0 = ilimitado · ou entre 1 e 20 sessões simultâneas (encerra as mais antigas)
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {globalPolicyError && (
+            <div className="px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900 rounded-lg">
+              {globalPolicyError}
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {globalPolicy?.updatedBy
+                ? `Última alteração por ${globalPolicy.updatedBy} em ${formatDateTime(globalPolicy.updatedAt)}.`
+                : 'Alterações são aplicadas imediatamente em todas as sessões ativas.'}
+            </p>
+            {isGlobalAdmin && (
+              <button
+                type="submit"
+                disabled={
+                  isSavingGlobalPolicy ||
+                  (globalPolicy !== null &&
+                    String(globalPolicy.sessionIdleTimeoutMinutes) === globalIdleInput.trim() &&
+                    String(globalPolicy.maxConcurrentSessions) === globalConcurrentInput.trim())
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50 self-start sm:self-auto"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{isSavingGlobalPolicy ? 'Aplicando...' : 'Salvar padrão global'}</span>
+              </button>
+            )}
+          </div>
+        </form>
+      </section>
+
       {/* Filter Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="relative flex-1 max-w-sm">
@@ -612,6 +1025,9 @@ export function UsersConfigView({
                     Política de Senha
                   </th>
                   <th scope="col" className="py-3 px-3 whitespace-nowrap">
+                    Sessão
+                  </th>
+                  <th scope="col" className="py-3 px-3 whitespace-nowrap">
                     Estado
                   </th>
                   <th scope="col" className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
@@ -702,6 +1118,58 @@ export function UsersConfigView({
                             )}
                           </div>
                         )}
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        {(() => {
+                          const eff = user.effectiveSessionPolicy;
+                          const isCustom = eff.idleTimeoutIsCustom || eff.maxConcurrentIsCustom;
+                          const summaryText = `${formatIdleSummary(eff.sessionIdleTimeoutMinutes)} · ${formatConcurrentSummary(eff.maxConcurrentSessions)}`;
+                          const sessionsText =
+                            user.activeSessionsCount > 0
+                              ? `${user.activeSessionsCount} ${user.activeSessionsCount === 1 ? 'ativa' : 'ativas'}`
+                              : null;
+
+                          if (!isGlobalAdmin || user.envManaged) {
+                            return (
+                              <div className="space-y-0.5 text-xs">
+                                <div className="font-medium text-slate-700 dark:text-slate-300">
+                                  Padrão global
+                                </div>
+                                <div className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                                  {summaryText}
+                                  {sessionsText ? ` · ${sessionsText}` : ''}
+                                </div>
+                              </div>
+                            );
+                          }
+
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => openSessionModal(user)}
+                              title="Configurar regra individual de sessão e inatividade"
+                              className="group text-left px-2 py-1 -mx-2 -my-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors"
+                            >
+                              <div className="flex items-center gap-1.5 text-xs">
+                                <span
+                                  className={
+                                    isCustom
+                                      ? 'font-semibold text-sky-700 dark:text-sky-400'
+                                      : 'font-medium text-slate-700 dark:text-slate-300'
+                                  }
+                                >
+                                  {isCustom ? 'Personalizado' : 'Padrão global'}
+                                </span>
+                                <Timer className="w-3 h-3 text-slate-400 opacity-60 group-hover:opacity-100 group-hover:text-sky-600 dark:group-hover:text-sky-400 transition-opacity" />
+                              </div>
+                              <div className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                                {summaryText}
+                                {sessionsText ? ` · ${sessionsText}` : ''}
+                              </div>
+                            </button>
+                          );
+                        })()}
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap">
@@ -1375,6 +1843,294 @@ export function UsersConfigView({
                 >
                   {isResettingPassword ? 'Salvando...' : 'Redefinir senha'}
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Individual User Session & Inactivity Policy Modal */}
+      {sessionModalUser && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="user-session-policy-title"
+        >
+          <div className="w-full max-w-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+              <div>
+                <h2
+                  id="user-session-policy-title"
+                  className="font-display text-base font-bold text-slate-900 dark:text-slate-100"
+                >
+                  Sessão e Inatividade — <span className="font-mono">{sessionModalUser.username}</span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
+                  Padrão global atual:{' '}
+                  {formatIdleSummary(globalPolicy?.sessionIdleTimeoutMinutes ?? 60)} ·{' '}
+                  {formatConcurrentSummary(globalPolicy?.maxConcurrentSessions ?? 3)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeSessionModal}
+                aria-label="Fechar janela"
+                className="p-1.5 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 rounded-md"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSaveUserSessionPolicy(e)} className="p-6 space-y-5">
+              {/* Rule 1: Individual Idle Timeout */}
+              <div className="space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Tempo de inatividade
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Origem do tempo de inatividade"
+                    className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg self-start"
+                  >
+                    <button
+                      type="button"
+                      disabled={isSavingUserSession}
+                      onClick={() => {
+                        setUserIdleMode('global');
+                        setUserSessionError(null);
+                      }}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        userIdleMode === 'global'
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      Padrão global ({formatIdleSummary(globalPolicy?.sessionIdleTimeoutMinutes ?? 60)})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSavingUserSession}
+                      onClick={() => {
+                        setUserIdleMode('custom');
+                        setUserSessionError(null);
+                      }}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        userIdleMode === 'custom'
+                          ? 'bg-white dark:bg-slate-800 text-sky-700 dark:text-sky-400 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      Personalizar
+                    </button>
+                  </div>
+                </div>
+
+                {userIdleMode === 'custom' && (
+                  <div className="p-3.5 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg space-y-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {IDLE_PRESETS.map((preset) => {
+                        const selected =
+                          Number(userIdleInput) === preset.value && userIdleInput.trim() !== '';
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            disabled={isSavingUserSession}
+                            onClick={() => {
+                              setUserIdleInput(String(preset.value));
+                              setUserSessionError(null);
+                            }}
+                            className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                              selected
+                                ? 'bg-slate-900 text-white border-slate-900 dark:bg-sky-600 dark:border-sky-600'
+                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <input
+                        type="number"
+                        min={0}
+                        max={720}
+                        step={1}
+                        disabled={isSavingUserSession}
+                        value={userIdleInput}
+                        onChange={(e) => {
+                          setUserIdleInput(e.target.value);
+                          setUserSessionError(null);
+                        }}
+                        aria-label="Tempo de inatividade personalizado em minutos"
+                        className="w-28 px-3 py-1.5 text-sm font-mono tabular-nums bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                      />
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        0 = desativado apenas para esta conta · ou 5 a 720 min
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Rule 2: Individual Concurrent Sessions */}
+              <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Sessões simultâneas
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Origem do limite de sessões simultâneas"
+                    className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg self-start"
+                  >
+                    <button
+                      type="button"
+                      disabled={isSavingUserSession}
+                      onClick={() => {
+                        setUserConcurrentMode('global');
+                        setUserSessionError(null);
+                      }}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        userConcurrentMode === 'global'
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      Padrão global ({formatConcurrentSummary(globalPolicy?.maxConcurrentSessions ?? 3)})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSavingUserSession}
+                      onClick={() => {
+                        setUserConcurrentMode('custom');
+                        setUserSessionError(null);
+                      }}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        userConcurrentMode === 'custom'
+                          ? 'bg-white dark:bg-slate-800 text-sky-700 dark:text-sky-400 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      Personalizar
+                    </button>
+                  </div>
+                </div>
+
+                {userConcurrentMode === 'custom' && (
+                  <div className="p-3.5 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg space-y-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {CONCURRENT_PRESETS.map((preset) => {
+                        const selected =
+                          Number(userConcurrentInput) === preset.value &&
+                          userConcurrentInput.trim() !== '';
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            disabled={isSavingUserSession}
+                            onClick={() => {
+                              setUserConcurrentInput(String(preset.value));
+                              setUserSessionError(null);
+                            }}
+                            className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                              selected
+                                ? 'bg-slate-900 text-white border-slate-900 dark:bg-sky-600 dark:border-sky-600'
+                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <input
+                        type="number"
+                        min={0}
+                        max={20}
+                        step={1}
+                        disabled={isSavingUserSession}
+                        value={userConcurrentInput}
+                        onChange={(e) => {
+                          setUserConcurrentInput(e.target.value);
+                          setUserSessionError(null);
+                        }}
+                        aria-label="Limite de sessões simultâneas personalizado"
+                        className="w-28 px-3 py-1.5 text-sm font-mono tabular-nums bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                      />
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        0 = ilimitado apenas para esta conta · ou 1 a 20 sessões
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {userSessionError && (
+                <div className="px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900 rounded-lg">
+                  {userSessionError}
+                </div>
+              )}
+
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3 pt-4 border-t border-slate-200 dark:border-slate-800">
+                <div>
+                  {(sessionModalUser.sessionIdleTimeoutMinutes !== null ||
+                    sessionModalUser.maxConcurrentSessions !== null ||
+                    userIdleMode === 'custom' ||
+                    userConcurrentMode === 'custom') &&
+                    (confirmResetUserSession ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isSavingUserSession}
+                          onClick={() => void persistUserSessionPolicy(sessionModalUser, null, null)}
+                          className="px-3 py-1.5 text-xs font-medium text-white bg-amber-600 hover:bg-amber-500 rounded-lg disabled:opacity-50"
+                        >
+                          {isSavingUserSession ? 'Aplicando...' : 'Confirmar padrão global'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSavingUserSession}
+                          onClick={() => setConfirmResetUserSession(false)}
+                          className="px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isSavingUserSession}
+                        onClick={() => setConfirmResetUserSession(true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Voltar ao padrão global</span>
+                      </button>
+                    ))}
+                </div>
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={closeSessionModal}
+                    disabled={isSavingUserSession}
+                    className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingUserSession}
+                    className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg disabled:opacity-50"
+                  >
+                    {isSavingUserSession ? 'Salvando...' : 'Salvar regras'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

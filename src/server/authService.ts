@@ -3,16 +3,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  AuthPingResponse,
   AuthSessionResponse,
   AuthStatusResponse,
   AuthUser,
   CreateUserPayload,
+  EffectiveSessionPolicy,
+  GlobalSessionPolicy,
   LoginResponse,
   ManagedUser,
   PasswordChangeReason,
+  SessionPolicyOverviewResponse,
+  SessionTerminationCode,
   TwoFactorBackupCodesResponse,
   TwoFactorSetupInitResponse,
+  UpdateGlobalSessionPolicyPayload,
   UpdateUserPayload,
+  UpdateUserSessionPolicyPayload,
   UserPermissions,
 } from '../types/lxc.ts';
 import {
@@ -26,6 +33,8 @@ import {
   FULL_ADMIN_PERMISSIONS,
   normalizePermissions,
 } from '../utils/permissions.ts';
+import { sessionStore } from './sessionStore.ts';
+import { systemLogService } from './systemLogService.ts';
 import {
   buildOtpAuthUri,
   formatBase32Secret,
@@ -68,14 +77,17 @@ interface StoredUserRecord {
   twoFactorBackupCodes: StoredBackupCode[];
   twoFactorRemindAfter: string | null;
   twoFactorLastCounter: number | null;
+  sessionIdleTimeoutMinutes: number | null;
+  maxConcurrentSessions: number | null;
   permissions: UserPermissions;
   tokenInvalidBefore: number;
   createdAt: string;
   updatedAt: string;
 }
 
-interface StoredAuthFileV5 {
-  schemaVersion: 5;
+interface StoredAuthFileV6 {
+  schemaVersion: 6;
+  sessionPolicy: GlobalSessionPolicy;
   users: StoredUserRecord[];
 }
 
@@ -89,8 +101,27 @@ interface SessionTokenPayload {
 
 interface WsTicketEntry {
   username: string;
+  sessionJti: string;
   expiresAt: number;
 }
+
+export interface SessionClientMeta {
+  ip?: string;
+  userAgent?: string;
+}
+
+export type VerifyTokenResult =
+  | {
+      ok: true;
+      user: AuthUser;
+      jti: string;
+      lastActivityAt: number;
+    }
+  | {
+      ok: false;
+      code: SessionTerminationCode;
+      message: string;
+    };
 
 interface PendingTwoFactorLogin {
   userId: string;
@@ -109,6 +140,13 @@ interface PendingTwoFactorSetup {
 }
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const SESSION_SWEEPER_INTERVAL_MS = 30 * 1000;
+const DEFAULT_IDLE_TIMEOUT_MINUTES = 60;
+const MIN_IDLE_TIMEOUT_MINUTES = 5;
+const MAX_IDLE_TIMEOUT_MINUTES = 720;
+const DEFAULT_MAX_CONCURRENT_SESSIONS = 3;
+const MIN_CONCURRENT_SESSIONS = 1;
+const MAX_CONCURRENT_SESSIONS = 20;
 const WS_TICKET_TTL_MS = 30 * 1000;
 const TWO_FACTOR_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const TWO_FACTOR_SETUP_TTL_MS = 10 * 60 * 1000;
@@ -131,6 +169,7 @@ const wsTickets = new Map<string, WsTicketEntry>();
 const loginFailures = new Map<string, number[]>();
 const pendingTwoFactorLogins = new Map<string, PendingTwoFactorLogin>();
 const pendingTwoFactorSetups = new Map<string, PendingTwoFactorSetup>();
+let sweeperTimer: NodeJS.Timeout | null = null;
 
 export class AuthError extends Error {
   statusCode: number;
@@ -162,7 +201,105 @@ function getEnvCredentials(): { username: string; password: string } | null {
   return { username: envUser, password: envPassword };
 }
 
-function makeEnvAuthUser(username: string): AuthUser {
+function defaultGlobalSessionPolicy(): GlobalSessionPolicy {
+  return {
+    sessionIdleTimeoutMinutes: DEFAULT_IDLE_TIMEOUT_MINUTES,
+    maxConcurrentSessions: DEFAULT_MAX_CONCURRENT_SESSIONS,
+    updatedAt: new Date().toISOString(),
+    updatedBy: null,
+  };
+}
+
+function isValidIdleTimeoutValue(val: unknown): val is number {
+  return (
+    typeof val === 'number' &&
+    Number.isInteger(val) &&
+    (val === 0 || (val >= MIN_IDLE_TIMEOUT_MINUTES && val <= MAX_IDLE_TIMEOUT_MINUTES))
+  );
+}
+
+function isValidMaxConcurrentValue(val: unknown): val is number {
+  return (
+    typeof val === 'number' &&
+    Number.isInteger(val) &&
+    (val === 0 || (val >= MIN_CONCURRENT_SESSIONS && val <= MAX_CONCURRENT_SESSIONS))
+  );
+}
+
+function validateIdleTimeout(raw: unknown, allowNull: boolean): number | null {
+  if (allowNull && (raw === null || raw === undefined)) {
+    return null;
+  }
+  if (!isValidIdleTimeoutValue(raw)) {
+    throw new AuthError(
+      `O tempo de inatividade deve ser 0 (desativado) ou um número inteiro entre ${MIN_IDLE_TIMEOUT_MINUTES} e ${MAX_IDLE_TIMEOUT_MINUTES} minutos.`,
+      400
+    );
+  }
+  return raw;
+}
+
+function validateMaxConcurrentSessions(raw: unknown, allowNull: boolean): number | null {
+  if (allowNull && (raw === null || raw === undefined)) {
+    return null;
+  }
+  if (!isValidMaxConcurrentValue(raw)) {
+    throw new AuthError(
+      `O limite de sessões simultâneas deve ser 0 (ilimitado) ou um número inteiro entre ${MIN_CONCURRENT_SESSIONS} e ${MAX_CONCURRENT_SESSIONS}.`,
+      400
+    );
+  }
+  return raw;
+}
+
+function sanitizeStoredSessionPolicy(raw: unknown): GlobalSessionPolicy {
+  const defaults = defaultGlobalSessionPolicy();
+  if (!raw || typeof raw !== 'object') {
+    return defaults;
+  }
+  const candidate = raw as Partial<GlobalSessionPolicy>;
+  return {
+    sessionIdleTimeoutMinutes: isValidIdleTimeoutValue(candidate.sessionIdleTimeoutMinutes)
+      ? candidate.sessionIdleTimeoutMinutes
+      : defaults.sessionIdleTimeoutMinutes,
+    maxConcurrentSessions: isValidMaxConcurrentValue(candidate.maxConcurrentSessions)
+      ? candidate.maxConcurrentSessions
+      : defaults.maxConcurrentSessions,
+    updatedAt:
+      typeof candidate.updatedAt === 'string' && candidate.updatedAt
+        ? candidate.updatedAt
+        : defaults.updatedAt,
+    updatedBy: typeof candidate.updatedBy === 'string' && candidate.updatedBy ? candidate.updatedBy : null,
+  };
+}
+
+function computeEffectiveSessionPolicy(
+  userIdle: number | null,
+  userMax: number | null,
+  globalPolicy: GlobalSessionPolicy
+): EffectiveSessionPolicy {
+  const idleTimeoutIsCustom = userIdle !== null;
+  const maxConcurrentIsCustom = userMax !== null;
+  return {
+    sessionIdleTimeoutMinutes: idleTimeoutIsCustom
+      ? userIdle
+      : globalPolicy.sessionIdleTimeoutMinutes,
+    maxConcurrentSessions: maxConcurrentIsCustom
+      ? userMax
+      : globalPolicy.maxConcurrentSessions,
+    idleTimeoutIsCustom,
+    maxConcurrentIsCustom,
+  };
+}
+
+function getEffectiveGlobalPolicy(store?: StoredAuthFileV6 | null): GlobalSessionPolicy {
+  if (store?.sessionPolicy) {
+    return store.sessionPolicy;
+  }
+  return defaultGlobalSessionPolicy();
+}
+
+function makeEnvAuthUser(username: string, globalPolicy: GlobalSessionPolicy): AuthUser {
   const nowIso = new Date().toISOString();
   return {
     id: ENV_ADMIN_ID,
@@ -182,6 +319,10 @@ function makeEnvAuthUser(username: string): AuthUser {
     twoFactorEnabledAt: null,
     twoFactorBackupCodesRemaining: 0,
     twoFactorRemindAfter: null,
+    sessionIdleTimeoutMinutes: null,
+    maxConcurrentSessions: null,
+    effectiveSessionPolicy: computeEffectiveSessionPolicy(null, null, globalPolicy),
+    activeSessionsCount: sessionStore.countActiveSessionsForUser(ENV_ADMIN_ID),
     permissions: { ...FULL_ADMIN_PERMISSIONS },
   };
 }
@@ -207,7 +348,7 @@ function normalizeAllowedContainers(raw: unknown): string[] | null {
   return Array.from(unique);
 }
 
-function toAuthUser(record: StoredUserRecord): AuthUser {
+function toAuthUser(record: StoredUserRecord, globalPolicy: GlobalSessionPolicy): AuthUser {
   const expiry = computePasswordExpiry(record.passwordChangedAt, record.passwordMaxAgeDays);
   const passwordChangeRequired = Boolean(record.mustChangePassword || expiry.expired);
   const passwordChangeReason: PasswordChangeReason = record.mustChangePassword
@@ -236,6 +377,14 @@ function toAuthUser(record: StoredUserRecord): AuthUser {
       ? record.twoFactorBackupCodes.length
       : 0,
     twoFactorRemindAfter: record.twoFactorRemindAfter ?? null,
+    sessionIdleTimeoutMinutes: record.sessionIdleTimeoutMinutes,
+    maxConcurrentSessions: record.maxConcurrentSessions,
+    effectiveSessionPolicy: computeEffectiveSessionPolicy(
+      record.sessionIdleTimeoutMinutes,
+      record.maxConcurrentSessions,
+      globalPolicy
+    ),
+    activeSessionsCount: sessionStore.countActiveSessionsForUser(record.id),
     permissions: normalizePermissions(
       record.permissions,
       record.isPrimaryAdmin ? FULL_ADMIN_PERMISSIONS : EMPTY_PERMISSIONS
@@ -243,7 +392,7 @@ function toAuthUser(record: StoredUserRecord): AuthUser {
   };
 }
 
-function toManagedUser(record: StoredUserRecord): ManagedUser {
+function toManagedUser(record: StoredUserRecord, globalPolicy: GlobalSessionPolicy): ManagedUser {
   const expiry = computePasswordExpiry(record.passwordChangedAt, record.passwordMaxAgeDays);
   return {
     id: record.id,
@@ -260,6 +409,14 @@ function toManagedUser(record: StoredUserRecord): ManagedUser {
     passwordExpired: expiry.expired,
     twoFactorEnabled: Boolean(record.twoFactorEnabled && record.twoFactorSecret),
     twoFactorEnabledAt: record.twoFactorEnabled ? record.twoFactorEnabledAt : null,
+    sessionIdleTimeoutMinutes: record.sessionIdleTimeoutMinutes,
+    maxConcurrentSessions: record.maxConcurrentSessions,
+    effectiveSessionPolicy: computeEffectiveSessionPolicy(
+      record.sessionIdleTimeoutMinutes,
+      record.maxConcurrentSessions,
+      globalPolicy
+    ),
+    activeSessionsCount: sessionStore.countActiveSessionsForUser(record.id),
     permissions: normalizePermissions(
       record.permissions,
       record.isPrimaryAdmin ? FULL_ADMIN_PERMISSIONS : EMPTY_PERMISSIONS
@@ -269,7 +426,7 @@ function toManagedUser(record: StoredUserRecord): ManagedUser {
   };
 }
 
-function writeStoreAtomic(store: StoredAuthFileV5, exclusive = false): void {
+function writeStoreAtomic(store: StoredAuthFileV6, exclusive = false): void {
   const filePath = resolveAuthFilePath();
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) {
@@ -411,6 +568,12 @@ function sanitizeStoredUser(
       typeof raw.twoFactorLastCounter === 'number' && Number.isFinite(raw.twoFactorLastCounter)
         ? raw.twoFactorLastCounter
         : null,
+    sessionIdleTimeoutMinutes: isValidIdleTimeoutValue(raw.sessionIdleTimeoutMinutes)
+      ? raw.sessionIdleTimeoutMinutes
+      : null,
+    maxConcurrentSessions: isValidMaxConcurrentValue(raw.maxConcurrentSessions)
+      ? raw.maxConcurrentSessions
+      : null,
     permissions: normalizedPerms,
     tokenInvalidBefore:
       typeof raw.tokenInvalidBefore === 'number' && Number.isFinite(raw.tokenInvalidBefore)
@@ -422,9 +585,9 @@ function sanitizeStoredUser(
 }
 
 /**
- * Reads auth.json with automatic, zero-downtime migration from v1..v4 to v5 (TOTP 2FA).
+ * Reads auth.json with automatic, zero-downtime migration from v1..v5 to v6 (Session & Idle Control).
  */
-function readAuthStore(): StoredAuthFileV5 | null {
+function readAuthStore(): StoredAuthFileV6 | null {
   const filePath = resolveAuthFilePath();
   if (!fs.existsSync(filePath)) {
     return null;
@@ -432,12 +595,17 @@ function readAuthStore(): StoredAuthFileV5 | null {
   try {
     const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<
-      { schemaVersion?: number; users?: Partial<StoredUserRecord>[] } & LegacyStoredAuthRecordV1
+      {
+        schemaVersion?: number;
+        sessionPolicy?: GlobalSessionPolicy;
+        users?: Partial<StoredUserRecord>[];
+      } & LegacyStoredAuthRecordV1
     >;
 
-    // Schema v5 (current) or Schema v2/v3/v4 -> auto-migrate to v5
+    // Schema v6 (current) or Schema v2/v3/v4/v5 -> auto-migrate to v6
     if (
-      (parsed.schemaVersion === 5 ||
+      (parsed.schemaVersion === 6 ||
+        parsed.schemaVersion === 5 ||
         parsed.schemaVersion === 4 ||
         parsed.schemaVersion === 3 ||
         parsed.schemaVersion === 2) &&
@@ -447,11 +615,12 @@ function readAuthStore(): StoredAuthFileV5 | null {
       const users = parsed.users
         .map((entry) => sanitizeStoredUser(entry, sourceVersion))
         .filter((u): u is StoredUserRecord => u !== null);
-      if (users.length === 0) {
+      const sessionPolicy = sanitizeStoredSessionPolicy(parsed.sessionPolicy);
+      if (users.length === 0 && !getEnvCredentials()) {
         return null;
       }
-      const store: StoredAuthFileV5 = { schemaVersion: 5, users };
-      if (sourceVersion < 5) {
+      const store: StoredAuthFileV6 = { schemaVersion: 6, sessionPolicy, users };
+      if (sourceVersion < 6) {
         try {
           writeStoreAtomic(store, false);
         } catch {
@@ -473,8 +642,9 @@ function readAuthStore(): StoredAuthFileV5 | null {
       const nowIso = new Date().toISOString();
       const createdAt = parsed.createdAt || nowIso;
       const updatedAt = parsed.updatedAt || nowIso;
-      const migratedStore: StoredAuthFileV5 = {
-        schemaVersion: 5,
+      const migratedStore: StoredAuthFileV6 = {
+        schemaVersion: 6,
+        sessionPolicy: defaultGlobalSessionPolicy(),
         users: [
           {
             id: `usr_${crypto.randomBytes(8).toString('hex')}`,
@@ -494,6 +664,8 @@ function readAuthStore(): StoredAuthFileV5 | null {
             twoFactorBackupCodes: [],
             twoFactorRemindAfter: null,
             twoFactorLastCounter: null,
+            sessionIdleTimeoutMinutes: null,
+            maxConcurrentSessions: null,
             permissions: { ...FULL_ADMIN_PERMISSIONS },
             tokenInvalidBefore: 0,
             createdAt,
@@ -576,13 +748,17 @@ function validatePasswordMaxAge(raw: unknown, fallback = DEFAULT_PASSWORD_MAX_AG
   return num;
 }
 
-function signToken(user: AuthUser): { token: string; expiresAt: string } {
+function signToken(
+  user: AuthUser,
+  meta?: SessionClientMeta
+): { token: string; expiresAt: string; jti: string } {
   const now = Date.now();
   const exp = now + SESSION_TTL_MS;
+  const jti = crypto.randomBytes(16).toString('hex');
   const payload: SessionTokenPayload = {
     sub: user.username,
     uid: user.id,
-    jti: crypto.randomBytes(16).toString('hex'),
+    jti,
     iat: now,
     exp,
   };
@@ -591,13 +767,33 @@ function signToken(user: AuthUser): { token: string; expiresAt: string } {
     .createHmac('sha256', SESSION_SECRET)
     .update(encodedPayload)
     .digest('base64url');
+
+  sessionStore.registerSession({
+    jti,
+    userId: user.id,
+    username: user.username,
+    createdAt: now,
+    lastActivityAt: now,
+    expiresAt: exp,
+    ip: meta?.ip || 'local',
+    userAgent: meta?.userAgent || '',
+  });
+
+  // Immediately enforce concurrent session limit, preserving this freshly created session
+  sessionStore.enforceConcurrentLimit(
+    user.id,
+    user.effectiveSessionPolicy.maxConcurrentSessions,
+    jti
+  );
+
   return {
     token: `${encodedPayload}.${sig}`,
     expiresAt: new Date(exp).toISOString(),
+    jti,
   };
 }
 
-function verifyTokenSignature(token: string): SessionTokenPayload | null {
+function parseSignedToken(token: string): SessionTokenPayload | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [encodedPayload, providedSig] = parts;
@@ -626,11 +822,6 @@ function verifyTokenSignature(token: string): SessionTokenPayload | null {
     ) {
       return null;
     }
-
-    const now = Date.now();
-    if (parsed.exp <= now) return null;
-    if (revokedJtis.has(parsed.jti)) return null;
-
     return {
       sub: parsed.sub,
       uid: typeof parsed.uid === 'string' ? parsed.uid : '',
@@ -644,12 +835,13 @@ function verifyTokenSignature(token: string): SessionTokenPayload | null {
 }
 
 function resolveLiveUserByUsername(username: string, tokenIssuedAt?: number): AuthUser | null {
+  const store = readAuthStore();
+  const globalPolicy = getEffectiveGlobalPolicy(store);
   const envCreds = getEnvCredentials();
   if (envCreds && safeEqualText(username, envCreds.username)) {
-    return makeEnvAuthUser(envCreds.username);
+    return makeEnvAuthUser(envCreds.username, globalPolicy);
   }
 
-  const store = readAuthStore();
   if (!store) return null;
 
   const matched = store.users.find(
@@ -661,7 +853,48 @@ function resolveLiveUserByUsername(username: string, tokenIssuedAt?: number): Au
   if (typeof tokenIssuedAt === 'number' && tokenIssuedAt < matched.tokenInvalidBefore) {
     return null;
   }
-  return toAuthUser(matched);
+  return toAuthUser(matched, globalPolicy);
+}
+
+function resolveEffectiveIdleMinutesForSession(userId: string, username: string): number {
+  const store = readAuthStore();
+  const globalPolicy = getEffectiveGlobalPolicy(store);
+  if (userId === ENV_ADMIN_ID) {
+    return globalPolicy.sessionIdleTimeoutMinutes;
+  }
+  const matched = store?.users.find(
+    (u) => u.id === userId || u.username.toLowerCase() === username.toLowerCase()
+  );
+  if (!matched) {
+    return globalPolicy.sessionIdleTimeoutMinutes;
+  }
+  return matched.sessionIdleTimeoutMinutes !== null
+    ? matched.sessionIdleTimeoutMinutes
+    : globalPolicy.sessionIdleTimeoutMinutes;
+}
+
+function resolveEffectiveMaxConcurrentForUserId(
+  userId: string,
+  store: StoredAuthFileV6 | null
+): number {
+  const globalPolicy = getEffectiveGlobalPolicy(store);
+  if (userId === ENV_ADMIN_ID) {
+    return globalPolicy.maxConcurrentSessions;
+  }
+  const matched = store?.users.find((u) => u.id === userId);
+  if (!matched) {
+    return globalPolicy.maxConcurrentSessions;
+  }
+  return matched.maxConcurrentSessions !== null
+    ? matched.maxConcurrentSessions
+    : globalPolicy.maxConcurrentSessions;
+}
+
+function countCustomSessionOverrides(store: StoredAuthFileV6 | null): number {
+  if (!store) return 0;
+  return store.users.filter(
+    (u) => u.sessionIdleTimeoutMinutes !== null || u.maxConcurrentSessions !== null
+  ).length;
 }
 
 function countActiveAdminManagers(users: StoredUserRecord[], excludeUserId?: string): number {
@@ -772,12 +1005,144 @@ export function canAccessContainer(user: AuthUser, containerName: string): boole
 }
 
 export const authService = {
-  getStatus(bearerToken: string | null): AuthStatusResponse {
+  startSessionSweeper(): void {
+    if (sweeperTimer) return;
+    const runSweep = () => {
+      try {
+        pruneTransientMaps();
+        sessionStore.sweepExpiredSessions((userId, username) =>
+          resolveEffectiveIdleMinutesForSession(userId, username)
+        );
+      } catch {
+        // Never allow background sweep failures to crash the server
+      }
+    };
+    runSweep();
+    sweeperTimer = setInterval(runSweep, SESSION_SWEEPER_INTERVAL_MS);
+    sweeperTimer.unref();
+  },
+
+  stopSessionSweeper(): void {
+    if (sweeperTimer) {
+      clearInterval(sweeperTimer);
+      sweeperTimer = null;
+    }
+  },
+
+  resolveLiveUserById(userId: string): AuthUser | null {
+    const store = readAuthStore();
+    const globalPolicy = getEffectiveGlobalPolicy(store);
+    const envCreds = getEnvCredentials();
+    if (userId === ENV_ADMIN_ID && envCreds) {
+      return makeEnvAuthUser(envCreds.username, globalPolicy);
+    }
+    const matched = store?.users.find((u) => u.id === userId);
+    if (!matched || !matched.enabled) return null;
+    return toAuthUser(matched, globalPolicy);
+  },
+
+  verifyBearerTokenDetailed(
+    bearerToken: string | null,
+    options?: { touchActivity?: boolean; forceTouch?: boolean }
+  ): VerifyTokenResult {
+    if (!bearerToken) {
+      return {
+        ok: false,
+        code: 'SESSION_REVOKED',
+        message: 'Autenticação necessária.',
+      };
+    }
+
+    const parsed = parseSignedToken(bearerToken);
+    if (!parsed) {
+      return {
+        ok: false,
+        code: 'SESSION_REVOKED',
+        message: 'Sessão inválida. Faça login novamente.',
+      };
+    }
+
+    const now = Date.now();
+    const recordedReason = sessionStore.getTerminationReason(parsed.jti);
+    if (recordedReason) {
+      return {
+        ok: false,
+        code: recordedReason.code,
+        message: recordedReason.message,
+      };
+    }
+
+    if (revokedJtis.has(parsed.jti)) {
+      return {
+        ok: false,
+        code: 'SESSION_REVOKED',
+        message: 'Sua sessão foi encerrada. Faça login novamente.',
+      };
+    }
+
+    if (parsed.exp <= now) {
+      const msg = 'Sua sessão atingiu o tempo máximo de validade. Faça login novamente.';
+      sessionStore.terminateSession(parsed.jti, 'SESSION_EXPIRED', msg, true);
+      return {
+        ok: false,
+        code: 'SESSION_EXPIRED',
+        message: msg,
+      };
+    }
+
+    const liveUser = resolveLiveUserByUsername(parsed.sub, parsed.iat);
+    if (!liveUser) {
+      const msg = 'Sua sessão não é mais válida. Faça login novamente.';
+      sessionStore.terminateSession(parsed.jti, 'SESSION_REVOKED', msg, true);
+      return {
+        ok: false,
+        code: 'SESSION_REVOKED',
+        message: msg,
+      };
+    }
+
+    const sessionRecord = sessionStore.getSession(parsed.jti);
+    if (!sessionRecord) {
+      return {
+        ok: false,
+        code: 'SESSION_REVOKED',
+        message: 'Sua sessão foi encerrada ou expirou. Faça login novamente.',
+      };
+    }
+
+    const idleMinutes = liveUser.effectiveSessionPolicy.sessionIdleTimeoutMinutes;
+    if (idleMinutes > 0 && now - sessionRecord.lastActivityAt >= idleMinutes * 60_000) {
+      const msg = `Sua sessão foi encerrada automaticamente por inatividade (${idleMinutes} min sem interação).`;
+      sessionStore.terminateSession(parsed.jti, 'SESSION_IDLE_EXPIRED', msg, true);
+      return {
+        ok: false,
+        code: 'SESSION_IDLE_EXPIRED',
+        message: msg,
+      };
+    }
+
+    if (options?.touchActivity !== false) {
+      sessionStore.touchActivity(parsed.jti, now, Boolean(options?.forceTouch));
+    }
+
+    const latestRecord = sessionStore.getSession(parsed.jti) ?? sessionRecord;
+    return {
+      ok: true,
+      user: {
+        ...liveUser,
+        activeSessionsCount: sessionStore.countActiveSessionsForUser(liveUser.id),
+      },
+      jti: parsed.jti,
+      lastActivityAt: latestRecord.lastActivityAt,
+    };
+  },
+
+  getStatus(bearerToken: string | null, backgroundSync = false): AuthStatusResponse {
     pruneTransientMaps();
     const envCreds = getEnvCredentials();
     const store = readAuthStore();
     const envManaged = Boolean(envCreds);
-    const needsSetup = !envCreds && !store;
+    const needsSetup = !envCreds && (!store || store.users.length === 0);
 
     if (!bearerToken || needsSetup) {
       return {
@@ -788,49 +1153,67 @@ export const authService = {
       };
     }
 
-    const verified = verifyTokenSignature(bearerToken);
-    if (!verified) {
+    const verified = this.verifyBearerTokenDetailed(bearerToken, {
+      touchActivity: !backgroundSync,
+    });
+    if (!verified.ok) {
       return {
         authenticated: false,
         needsSetup,
         envManaged,
         user: null,
-      };
-    }
-
-    const liveUser = resolveLiveUserByUsername(verified.sub, verified.iat);
-    if (!liveUser) {
-      return {
-        authenticated: false,
-        needsSetup,
-        envManaged,
-        user: null,
+        terminationCode: verified.code,
+        terminationReason: verified.message,
       };
     }
 
     return {
       authenticated: true,
       needsSetup: false,
-      envManaged: liveUser.envManaged,
-      user: liveUser,
+      envManaged: verified.user.envManaged,
+      user: verified.user,
     };
   },
 
-  verifyBearerToken(bearerToken: string | null): AuthUser | null {
-    if (!bearerToken) return null;
-    const verified = verifyTokenSignature(bearerToken);
-    if (!verified) return null;
-    return resolveLiveUserByUsername(verified.sub, verified.iat);
+  verifyBearerToken(
+    bearerToken: string | null,
+    options?: { touchActivity?: boolean; forceTouch?: boolean }
+  ): AuthUser | null {
+    const res = this.verifyBearerTokenDetailed(bearerToken, options);
+    return res.ok ? res.user : null;
   },
 
-  setupInitialAdmin(usernameRaw: unknown, passwordRaw: unknown): AuthSessionResponse {
+  pingSession(bearerToken: string | null): AuthPingResponse {
+    const res = this.verifyBearerTokenDetailed(bearerToken, {
+      touchActivity: true,
+      forceTouch: true,
+    });
+    if (!res.ok) {
+      const err = new AuthError(res.message, 401);
+      (err as AuthError & { code?: SessionTerminationCode }).code = res.code;
+      throw err;
+    }
+    return {
+      ok: true,
+      lastActivityAt: new Date(res.lastActivityAt).toISOString(),
+      user: res.user,
+      globalSessionPolicy: getEffectiveGlobalPolicy(readAuthStore()),
+    };
+  },
+
+  setupInitialAdmin(
+    usernameRaw: unknown,
+    passwordRaw: unknown,
+    meta?: SessionClientMeta
+  ): AuthSessionResponse {
     if (getEnvCredentials()) {
       throw new AuthError(
         'As credenciais do administrador inicial já estão definidas via variáveis de ambiente do servidor.',
         409
       );
     }
-    if (readAuthStore()) {
+    const existingStore = readAuthStore();
+    if (existingStore && existingStore.users.length > 0) {
       throw new AuthError(
         'O usuário administrador já foi configurado. Faça login com suas credenciais.',
         409
@@ -842,6 +1225,7 @@ export const authService = {
     const salt = crypto.randomBytes(16).toString('hex');
     const passwordHash = hashPassword(password, salt);
     const nowIso = new Date().toISOString();
+    const globalPolicy = existingStore?.sessionPolicy ?? defaultGlobalSessionPolicy();
 
     const adminRecord: StoredUserRecord = {
       id: `usr_${crypto.randomBytes(8).toString('hex')}`,
@@ -861,6 +1245,8 @@ export const authService = {
       twoFactorBackupCodes: [],
       twoFactorRemindAfter: null,
       twoFactorLastCounter: null,
+      sessionIdleTimeoutMinutes: null,
+      maxConcurrentSessions: null,
       permissions: { ...FULL_ADMIN_PERMISSIONS },
       tokenInvalidBefore: 0,
       createdAt: nowIso,
@@ -868,22 +1254,33 @@ export const authService = {
     };
 
     try {
-      writeStoreAtomic({ schemaVersion: 5, users: [adminRecord] }, true);
+      writeStoreAtomic(
+        { schemaVersion: 6, sessionPolicy: globalPolicy, users: [adminRecord] },
+        !existingStore
+      );
     } catch {
       throw new AuthError('O administrador já foi configurado por outra requisição.', 409);
     }
 
-    const authUser = toAuthUser(adminRecord);
-    const { token, expiresAt } = signToken(authUser);
+    const authUser = toAuthUser(adminRecord, globalPolicy);
+    const { token, expiresAt } = signToken(authUser, meta);
     return {
       token,
-      user: authUser,
+      user: {
+        ...authUser,
+        activeSessionsCount: sessionStore.countActiveSessionsForUser(authUser.id),
+      },
       envManaged: false,
       expiresAt,
     };
   },
 
-  login(usernameRaw: unknown, passwordRaw: unknown, clientKey: string): LoginResponse {
+  login(
+    usernameRaw: unknown,
+    passwordRaw: unknown,
+    clientKey: string,
+    meta?: SessionClientMeta
+  ): LoginResponse {
     pruneTransientMaps();
     checkRateLimit(clientKey);
 
@@ -897,8 +1294,9 @@ export const authService = {
 
     const envCreds = getEnvCredentials();
     const store = readAuthStore();
+    const globalPolicy = getEffectiveGlobalPolicy(store);
 
-    if (!envCreds && !store) {
+    if (!envCreds && (!store || store.users.length === 0)) {
       throw new AuthError(
         'Nenhum administrador cadastrado. Conclua a configuração inicial primeiro.',
         409
@@ -911,11 +1309,14 @@ export const authService = {
         throw new AuthError('Usuário ou senha inválidos.', 401);
       }
       clearFailures(clientKey);
-      const authUser = makeEnvAuthUser(envCreds.username);
-      const { token, expiresAt } = signToken(authUser);
+      const authUser = makeEnvAuthUser(envCreds.username, globalPolicy);
+      const { token, expiresAt } = signToken(authUser, meta);
       return {
         token,
-        user: authUser,
+        user: {
+          ...authUser,
+          activeSessionsCount: sessionStore.countActiveSessionsForUser(authUser.id),
+        },
         envManaged: true,
         expiresAt,
       };
@@ -961,11 +1362,14 @@ export const authService = {
     }
 
     clearFailures(clientKey);
-    const authUser = toAuthUser(matched);
-    const { token, expiresAt } = signToken(authUser);
+    const authUser = toAuthUser(matched, globalPolicy);
+    const { token, expiresAt } = signToken(authUser, meta);
     return {
       token,
-      user: authUser,
+      user: {
+        ...authUser,
+        activeSessionsCount: sessionStore.countActiveSessionsForUser(authUser.id),
+      },
       envManaged: false,
       expiresAt,
     };
@@ -974,7 +1378,8 @@ export const authService = {
   verifyTwoFactorLogin(
     challengeTokenRaw: unknown,
     codeRaw: unknown,
-    clientKey: string
+    clientKey: string,
+    meta?: SessionClientMeta
   ): AuthSessionResponse {
     pruneTransientMaps();
     checkRateLimit(clientKey);
@@ -1057,11 +1462,14 @@ export const authService = {
 
     pendingTwoFactorLogins.delete(challengeToken);
     clearFailures(clientKey);
-    const authUser = toAuthUser(store.users[idx]);
-    const { token, expiresAt } = signToken(authUser);
+    const authUser = toAuthUser(store.users[idx], store.sessionPolicy);
+    const { token, expiresAt } = signToken(authUser, meta);
     return {
       token,
-      user: authUser,
+      user: {
+        ...authUser,
+        activeSessionsCount: sessionStore.countActiveSessionsForUser(authUser.id),
+      },
       envManaged: false,
       expiresAt,
     };
@@ -1175,7 +1583,7 @@ export const authService = {
     pendingTwoFactorSetups.delete(authenticatedUser.id);
 
     return {
-      user: toAuthUser(updatedRecord),
+      user: toAuthUser(updatedRecord, store.sessionPolicy),
       backupCodes: plaintext,
     };
   },
@@ -1235,7 +1643,7 @@ export const authService = {
     writeStoreAtomic(store, false);
 
     return {
-      user: toAuthUser(updatedRecord),
+      user: toAuthUser(updatedRecord, store.sessionPolicy),
       backupCodes: plaintext,
     };
   },
@@ -1243,7 +1651,8 @@ export const authService = {
   disableTwoFactor(
     authenticatedUser: AuthUser,
     currentPasswordRaw: unknown,
-    codeRaw: unknown
+    codeRaw: unknown,
+    meta?: SessionClientMeta
   ): AuthSessionResponse {
     if (authenticatedUser.envManaged) {
       throw new AuthError(
@@ -1304,11 +1713,20 @@ export const authService = {
     writeStoreAtomic(store, false);
     clearUserPendingTwoFactor(target.id);
 
-    const authUser = toAuthUser(updatedRecord);
-    const { token, expiresAt } = signToken(authUser);
+    const authUser = toAuthUser(updatedRecord, store.sessionPolicy);
+    const { token, expiresAt, jti } = signToken(authUser, meta);
+    sessionStore.terminateUserSessions(
+      target.id,
+      'SESSION_REVOKED',
+      'Suas outras sessões foram encerradas após a desativação do 2FA.',
+      jti
+    );
     return {
       token,
-      user: authUser,
+      user: {
+        ...authUser,
+        activeSessionsCount: sessionStore.countActiveSessionsForUser(authUser.id),
+      },
       envManaged: false,
       expiresAt,
     };
@@ -1342,13 +1760,14 @@ export const authService = {
     };
     store.users[idx] = updatedRecord;
     writeStoreAtomic(store, false);
-    return toAuthUser(updatedRecord);
+    return toAuthUser(updatedRecord, store.sessionPolicy);
   },
 
   changePassword(
     authenticatedUser: AuthUser,
     currentPasswordRaw: unknown,
-    newPasswordRaw: unknown
+    newPasswordRaw: unknown,
+    meta?: SessionClientMeta
   ): AuthSessionResponse {
     if (authenticatedUser.envManaged) {
       throw new AuthError(
@@ -1395,11 +1814,20 @@ export const authService = {
     store.users[idx] = updatedRecord;
     writeStoreAtomic(store, false);
 
-    const authUser = toAuthUser(updatedRecord);
-    const { token, expiresAt } = signToken(authUser);
+    const authUser = toAuthUser(updatedRecord, store.sessionPolicy);
+    const { token, expiresAt, jti } = signToken(authUser, meta);
+    sessionStore.terminateUserSessions(
+      target.id,
+      'SESSION_REVOKED',
+      'Suas outras sessões foram encerradas após a alteração de senha.',
+      jti
+    );
     return {
       token,
-      user: authUser,
+      user: {
+        ...authUser,
+        activeSessionsCount: sessionStore.countActiveSessionsForUser(authUser.id),
+      },
       envManaged: false,
       expiresAt,
     };
@@ -1408,6 +1836,9 @@ export const authService = {
   listUsers(): ManagedUser[] {
     const result: ManagedUser[] = [];
     const envCreds = getEnvCredentials();
+    const store = readAuthStore();
+    const globalPolicy = getEffectiveGlobalPolicy(store);
+
     if (envCreds) {
       const nowIso = new Date().toISOString();
       result.push({
@@ -1425,19 +1856,22 @@ export const authService = {
         passwordExpired: false,
         twoFactorEnabled: false,
         twoFactorEnabledAt: null,
+        sessionIdleTimeoutMinutes: null,
+        maxConcurrentSessions: null,
+        effectiveSessionPolicy: computeEffectiveSessionPolicy(null, null, globalPolicy),
+        activeSessionsCount: sessionStore.countActiveSessionsForUser(ENV_ADMIN_ID),
         permissions: { ...FULL_ADMIN_PERMISSIONS },
         createdAt: nowIso,
         updatedAt: nowIso,
       });
     }
 
-    const store = readAuthStore();
     if (store) {
       for (const user of store.users) {
         if (envCreds && user.username.toLowerCase() === envCreds.username.toLowerCase()) {
           continue;
         }
-        result.push(toManagedUser(user));
+        result.push(toManagedUser(user, globalPolicy));
       }
     }
 
@@ -1478,7 +1912,11 @@ export const authService = {
       );
     }
 
-    const store: StoredAuthFileV5 = readAuthStore() ?? { schemaVersion: 5, users: [] };
+    const store: StoredAuthFileV6 = readAuthStore() ?? {
+      schemaVersion: 6,
+      sessionPolicy: defaultGlobalSessionPolicy(),
+      users: [],
+    };
     if (store.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
       throw new AuthError(`Já existe um usuário cadastrado com o login "${username}".`, 409);
     }
@@ -1505,6 +1943,8 @@ export const authService = {
       twoFactorBackupCodes: [],
       twoFactorRemindAfter: null,
       twoFactorLastCounter: null,
+      sessionIdleTimeoutMinutes: null,
+      maxConcurrentSessions: null,
       permissions,
       tokenInvalidBefore: 0,
       createdAt: nowIso,
@@ -1513,7 +1953,7 @@ export const authService = {
 
     store.users.push(record);
     writeStoreAtomic(store, false);
-    return toManagedUser(record);
+    return toManagedUser(record, store.sessionPolicy);
   },
 
   updateUser(userId: string, payload: UpdateUserPayload): ManagedUser {
@@ -1592,7 +2032,14 @@ export const authService = {
 
     store.users[idx] = updated;
     writeStoreAtomic(store, false);
-    return toManagedUser(updated);
+    if (!nextEnabled) {
+      sessionStore.terminateUserSessions(
+        current.id,
+        'SESSION_REVOKED',
+        'Sua conta foi desativada por um administrador.'
+      );
+    }
+    return toManagedUser(updated, store.sessionPolicy);
   },
 
   resetUserPassword(
@@ -1635,7 +2082,12 @@ export const authService = {
 
     store.users[idx] = updated;
     writeStoreAtomic(store, false);
-    return toManagedUser(updated);
+    sessionStore.terminateUserSessions(
+      updated.id,
+      'SESSION_REVOKED',
+      'Sua senha foi redefinida por um administrador. Faça login novamente.'
+    );
+    return toManagedUser(updated, store.sessionPolicy);
   },
 
   resetUserTwoFactor(userId: string): ManagedUser {
@@ -1679,7 +2131,12 @@ export const authService = {
     store.users[idx] = updated;
     writeStoreAtomic(store, false);
     clearUserPendingTwoFactor(userId);
-    return toManagedUser(updated);
+    sessionStore.terminateUserSessions(
+      userId,
+      'SESSION_REVOKED',
+      'A verificação em dois fatores desta conta foi redefinida por um administrador.'
+    );
+    return toManagedUser(updated, store.sessionPolicy);
   },
 
   deleteUser(userId: string, actorUserId: string): void {
@@ -1712,6 +2169,185 @@ export const authService = {
 
     store.users = store.users.filter((u) => u.id !== userId);
     writeStoreAtomic(store, false);
+    sessionStore.terminateUserSessions(
+      userId,
+      'SESSION_REVOKED',
+      'Esta conta foi removida por um administrador.'
+    );
+  },
+
+  getSessionPolicyOverview(): SessionPolicyOverviewResponse {
+    const store = readAuthStore();
+    return {
+      globalPolicy: getEffectiveGlobalPolicy(store),
+      customOverridesCount: countCustomSessionOverrides(store),
+    };
+  },
+
+  updateGlobalSessionPolicy(
+    payload: UpdateGlobalSessionPolicyPayload,
+    actor: AuthUser,
+    preserveJti?: string | null
+  ): SessionPolicyOverviewResponse & { terminatedSessionsCount: number } {
+    const nextIdle = validateIdleTimeout(payload?.sessionIdleTimeoutMinutes, false) as number;
+    const nextMaxConcurrent = validateMaxConcurrentSessions(
+      payload?.maxConcurrentSessions,
+      false
+    ) as number;
+
+    const existing = readAuthStore();
+    const store: StoredAuthFileV6 = existing ?? {
+      schemaVersion: 6,
+      sessionPolicy: defaultGlobalSessionPolicy(),
+      users: [],
+    };
+
+    const before = { ...store.sessionPolicy };
+    const nowIso = new Date().toISOString();
+    const after: GlobalSessionPolicy = {
+      sessionIdleTimeoutMinutes: nextIdle,
+      maxConcurrentSessions: nextMaxConcurrent,
+      updatedAt: nowIso,
+      updatedBy: actor.username,
+    };
+
+    store.sessionPolicy = after;
+    writeStoreAtomic(store, false);
+
+    let terminatedSessionsCount = 0;
+    for (const userId of sessionStore.listActiveUserIds()) {
+      const effectiveMax = resolveEffectiveMaxConcurrentForUserId(userId, store);
+      terminatedSessionsCount += sessionStore.enforceConcurrentLimit(
+        userId,
+        effectiveMax,
+        userId === actor.id ? preserveJti : null
+      );
+    }
+
+    terminatedSessionsCount += sessionStore.sweepExpiredSessions((userId, username) =>
+      resolveEffectiveIdleMinutesForSession(userId, username)
+    );
+
+    systemLogService.record({
+      level: 'info',
+      category: 'auth',
+      source: 'session-policy',
+      message: `Política global de sessão atualizada por ${actor.username} (inatividade: ${nextIdle === 0 ? 'desativado' : `${nextIdle} min`}, simultâneas: ${nextMaxConcurrent === 0 ? 'ilimitado' : nextMaxConcurrent}).`,
+      details: {
+        scope: 'global',
+        actorId: actor.id,
+        actorUsername: actor.username,
+        before: {
+          sessionIdleTimeoutMinutes: before.sessionIdleTimeoutMinutes,
+          maxConcurrentSessions: before.maxConcurrentSessions,
+        },
+        after: {
+          sessionIdleTimeoutMinutes: after.sessionIdleTimeoutMinutes,
+          maxConcurrentSessions: after.maxConcurrentSessions,
+        },
+        terminatedSessionsCount,
+      },
+    });
+
+    sessionStore.emitPolicyUpdated(null);
+
+    return {
+      globalPolicy: after,
+      customOverridesCount: countCustomSessionOverrides(store),
+      terminatedSessionsCount,
+    };
+  },
+
+  updateUserSessionPolicy(
+    userId: string,
+    payload: UpdateUserSessionPolicyPayload,
+    actor: AuthUser,
+    preserveJti?: string | null
+  ): { user: ManagedUser; customOverridesCount: number; terminatedSessionsCount: number } {
+    if (userId === ENV_ADMIN_ID) {
+      throw new AuthError(
+        'O administrador configurado via variável de ambiente segue sempre a política global de sessão.',
+        409
+      );
+    }
+
+    const store = readAuthStore();
+    if (!store) {
+      throw new AuthError('Base de usuários não encontrada.', 404);
+    }
+
+    const idx = store.users.findIndex((u) => u.id === userId);
+    if (idx === -1) {
+      throw new AuthError('Usuário não encontrado.', 404);
+    }
+
+    const nextIdle = validateIdleTimeout(payload?.sessionIdleTimeoutMinutes, true);
+    const nextMaxConcurrent = validateMaxConcurrentSessions(
+      payload?.maxConcurrentSessions,
+      true
+    );
+
+    const current = store.users[idx];
+    const before = {
+      sessionIdleTimeoutMinutes: current.sessionIdleTimeoutMinutes,
+      maxConcurrentSessions: current.maxConcurrentSessions,
+    };
+    const nowIso = new Date().toISOString();
+
+    const updated: StoredUserRecord = {
+      ...current,
+      sessionIdleTimeoutMinutes: nextIdle,
+      maxConcurrentSessions: nextMaxConcurrent,
+      updatedAt: nowIso,
+    };
+
+    store.users[idx] = updated;
+    writeStoreAtomic(store, false);
+
+    const effective = computeEffectiveSessionPolicy(
+      nextIdle,
+      nextMaxConcurrent,
+      store.sessionPolicy
+    );
+
+    let terminatedSessionsCount = sessionStore.enforceConcurrentLimit(
+      userId,
+      effective.maxConcurrentSessions,
+      userId === actor.id ? preserveJti : null
+    );
+
+    terminatedSessionsCount += sessionStore.sweepExpiredSessions((uid, username) =>
+      resolveEffectiveIdleMinutesForSession(uid, username)
+    );
+
+    systemLogService.record({
+      level: 'info',
+      category: 'auth',
+      source: 'session-policy',
+      message: `Regra individual de sessão de "${updated.username}" atualizada por ${actor.username}.`,
+      details: {
+        scope: 'user',
+        targetUserId: updated.id,
+        targetUsername: updated.username,
+        actorId: actor.id,
+        actorUsername: actor.username,
+        before,
+        after: {
+          sessionIdleTimeoutMinutes: nextIdle,
+          maxConcurrentSessions: nextMaxConcurrent,
+        },
+        effective,
+        terminatedSessionsCount,
+      },
+    });
+
+    sessionStore.emitPolicyUpdated(userId);
+
+    return {
+      user: toManagedUser(updated, store.sessionPolicy),
+      customOverridesCount: countCustomSessionOverrides(store),
+      terminatedSessionsCount,
+    };
   },
 
   renameAllowedContainer(oldName: string, newName: string): void {
@@ -1735,31 +2371,68 @@ export const authService = {
 
   logout(bearerToken: string | null): void {
     if (!bearerToken) return;
-    const verified = verifyTokenSignature(bearerToken);
+    const verified = parseSignedToken(bearerToken);
     if (verified) {
       revokedJtis.set(verified.jti, verified.exp);
+      sessionStore.terminateSession(
+        verified.jti,
+        'SESSION_REVOKED',
+        'Sessão encerrada pelo usuário.',
+        false
+      );
     }
   },
 
-  issueWsTicket(username: string): string {
+  issueWsTicket(username: string, sessionJti: string): string {
     pruneTransientMaps();
     const ticket = crypto.randomBytes(24).toString('hex');
     wsTickets.set(ticket, {
       username,
+      sessionJti,
       expiresAt: Date.now() + WS_TICKET_TTL_MS,
     });
     return ticket;
   },
 
-  consumeWsTicket(ticket: string | null): AuthUser | null {
+  consumeWsTicketDetailed(
+    ticket: string | null
+  ): { user: AuthUser; sessionJti: string } | null {
     if (!ticket) return null;
     pruneTransientMaps();
     const entry = wsTickets.get(ticket);
     if (!entry) return null;
     wsTickets.delete(ticket);
-    if (entry.expiresAt <= Date.now()) {
+    const now = Date.now();
+    if (entry.expiresAt <= now) {
       return null;
     }
-    return resolveLiveUserByUsername(entry.username);
+
+    const sessionRecord = sessionStore.getSession(entry.sessionJti);
+    if (!sessionRecord || sessionRecord.expiresAt <= now) {
+      return null;
+    }
+
+    const liveUser = resolveLiveUserByUsername(entry.username);
+    if (!liveUser) return null;
+
+    const idleMinutes = liveUser.effectiveSessionPolicy.sessionIdleTimeoutMinutes;
+    if (idleMinutes > 0 && now - sessionRecord.lastActivityAt >= idleMinutes * 60_000) {
+      sessionStore.terminateSession(
+        entry.sessionJti,
+        'SESSION_IDLE_EXPIRED',
+        `Sua sessão foi encerrada automaticamente por inatividade (${idleMinutes} min sem interação).`,
+        true
+      );
+      return null;
+    }
+
+    return {
+      user: liveUser,
+      sessionJti: entry.sessionJti,
+    };
+  },
+
+  consumeWsTicket(ticket: string | null): AuthUser | null {
+    return this.consumeWsTicketDetailed(ticket)?.user ?? null;
   },
 };

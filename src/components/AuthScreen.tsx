@@ -1,6 +1,18 @@
-import { ArrowLeft, Eye, EyeOff, KeyRound, Lock, Moon, ShieldCheck, Sun } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Clock,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  Moon,
+  ShieldCheck,
+  Sun,
+  X,
+} from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { lxcClient } from '../services/lxcClient.ts';
+import { lxcClient, type SessionTerminationNotice } from '../services/lxcClient.ts';
 import type { AuthSessionResponse, TwoFactorChallengeResponse } from '../types/lxc.ts';
 import { evaluateStrongPassword } from '../utils/passwordPolicy.ts';
 import { PasswordStrengthIndicator } from './PasswordStrengthIndicator.tsx';
@@ -9,6 +21,8 @@ interface AuthScreenProps {
   needsSetup: boolean;
   envManaged: boolean;
   isDark: boolean;
+  sessionNotice?: SessionTerminationNotice | null;
+  onDismissSessionNotice?: () => void;
   onToggleTheme: () => void;
   onAuthenticated: (session: AuthSessionResponse) => void;
 }
@@ -17,6 +31,8 @@ export function AuthScreen({
   needsSetup,
   envManaged,
   isDark,
+  sessionNotice,
+  onDismissSessionNotice,
   onToggleTheme,
   onAuthenticated,
 }: AuthScreenProps) {
@@ -252,6 +268,41 @@ export function AuthScreen({
                   </p>
                 </div>
               </div>
+
+              {sessionNotice && !needsSetup && (
+                <div
+                  role="status"
+                  className="mb-5 px-3.5 py-3 text-xs text-amber-900 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900/80 rounded-lg flex items-start gap-2.5"
+                >
+                  {sessionNotice.code === 'SESSION_IDLE_EXPIRED' ? (
+                    <Clock className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                  )}
+                  <div className="flex-1 min-w-0">
+                    <p className="font-semibold text-amber-950 dark:text-amber-100">
+                      {sessionNotice.code === 'SESSION_IDLE_EXPIRED'
+                        ? 'Sessão encerrada por inatividade'
+                        : sessionNotice.code === 'SESSION_CONCURRENT_LIMIT'
+                          ? 'Limite de sessões simultâneas atingido'
+                          : 'Sessão encerrada'}
+                    </p>
+                    <p className="mt-0.5 leading-relaxed text-amber-900/90 dark:text-amber-200/90">
+                      {sessionNotice.message}
+                    </p>
+                  </div>
+                  {onDismissSessionNotice && (
+                    <button
+                      type="button"
+                      onClick={onDismissSessionNotice}
+                      aria-label="Dispensar aviso"
+                      className="p-0.5 text-amber-700 dark:text-amber-400 hover:text-amber-950 dark:hover:text-amber-100 rounded transition-colors shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
 
               {needsSetup && (
                 <div className="mb-5 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg">
