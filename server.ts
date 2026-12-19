@@ -2794,6 +2794,7 @@ async function startServer() {
 
   await listenServer(activeServer, activePort);
   mdnsService.start(activePort, initialProtocol);
+  void lxcService.ensureHostLoopSupport();
   void firewallService.syncAll();
   lxcCatalogService.startScheduler();
   const mdns = mdnsService.getStatus();

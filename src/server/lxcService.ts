@@ -1648,15 +1648,250 @@ function inspectHostNetInterfacesForStart(): { bridges: string[]; others: string
   return { bridges: bridges.sort(), others: others.sort() };
 }
 
+const SAFE_LOOP_FS_MODULES = ['ext4', 'xfs', 'btrfs'] as const;
+const ALLOWED_FS_TYPE_REGEX = /^(ext2|ext3|ext4|xfs|btrfs|f2fs)$/;
+const LOOP_MOUNT_FAILURE_REGEX =
+  /lxc_mount_rootfs|Failed to mount rootfs|Failed to determine FSType|loop_mount/i;
+
+function resolveLoopRootfsImagePath(ctDir: string, rootfsPathRaw: string): string | null {
+  const trimmed = rootfsPathRaw.trim();
+  if (trimmed.toLowerCase().startsWith('loop:')) {
+    const candidate = trimmed.slice(5).trim();
+    if (candidate) {
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // ignore stat errors
+      }
+    }
+  }
+  const defaultRootdev = path.join(ctDir, 'rootdev');
+  try {
+    if (fs.existsSync(defaultRootdev) && fs.statSync(defaultRootdev).isFile()) {
+      return defaultRootdev;
+    }
+  } catch {
+    // ignore stat errors
+  }
+  return null;
+}
+
+async function detectBlockDeviceFsType(imagePath: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync('blkid', ['-o', 'value', '-s', 'TYPE', imagePath], {
+      timeout: 5000,
+      env: getSystemExecEnv(),
+    });
+    const fsType = stdout.trim().toLowerCase();
+    return ALLOWED_FS_TYPE_REGEX.test(fsType) ? fsType : null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadKernelModuleQuiet(moduleName: string): Promise<boolean> {
+  try {
+    await execFileAsync('modprobe', [moduleName], {
+      timeout: 5000,
+      env: getSystemExecEnv(),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getMountedBlockDevices(): Set<string> {
+  const mounted = new Set<string>();
+  try {
+    const raw = fs.readFileSync('/proc/mounts', 'utf-8');
+    for (const line of raw.split('\n')) {
+      const dev = line.trim().split(/\s+/)[0];
+      if (dev) mounted.add(dev);
+    }
+  } catch {
+    // ignore /proc/mounts read errors
+  }
+  return mounted;
+}
+
+async function detachUnmountedStaleLoopDevices(imagePath: string): Promise<string[]> {
+  const detached: string[] = [];
+  try {
+    const { stdout } = await execFileAsync('losetup', ['-j', imagePath], {
+      timeout: 5000,
+      env: getSystemExecEnv(),
+    });
+    const mountedDevs = getMountedBlockDevices();
+    for (const rawLine of stdout.split('\n')) {
+      const dev = rawLine.split(':')[0]?.trim();
+      if (!dev || !/^\/dev\/loop\d+$/.test(dev)) continue;
+      if (mountedDevs.has(dev)) continue;
+      await execFileAsync('losetup', ['-d', dev], {
+        timeout: 5000,
+        env: getSystemExecEnv(),
+      })
+        .then(() => {
+          detached.push(dev);
+        })
+        .catch(() => {});
+    }
+  } catch {
+    // losetup -j failed or no loop devices attached
+  }
+  return detached;
+}
+
+async function prepareLoopRootfsForStart(
+  name: string,
+  imagePath: string
+): Promise<{ detectedFsType: string | null }> {
+  await loadKernelModuleQuiet('loop');
+
+  const detectedFsType = await detectBlockDeviceFsType(imagePath);
+  if (detectedFsType) {
+    await loadKernelModuleQuiet(detectedFsType);
+  } else {
+    for (const fsMod of SAFE_LOOP_FS_MODULES) {
+      await loadKernelModuleQuiet(fsMod);
+    }
+  }
+
+  await execFileAsync('udevadm', ['settle', '--timeout=3'], {
+    timeout: 4000,
+    env: getSystemExecEnv(),
+  }).catch(() => {});
+
+  // Touch /dev/loop-control so loop device nodes are instantiated before lxc-start runs
+  await execFileAsync('losetup', ['-f'], {
+    timeout: 5000,
+    env: getSystemExecEnv(),
+  }).catch(() => {});
+
+  const detached = await detachUnmountedStaleLoopDevices(imagePath);
+  if (detached.length > 0) {
+    systemLogService.record({
+      level: 'info',
+      category: 'lxc',
+      source: 'lxcService.prepareLoopRootfsForStart',
+      message: `Dispositivos loop órfãos liberados antes de iniciar "${name}": ${detached.join(', ')}.`,
+      details: { name, imagePath, detached, detectedFsType },
+    });
+  }
+
+  return { detectedFsType };
+}
+
+async function warmupLoopImageMount(
+  name: string,
+  imagePath: string,
+  detectedFsType: string | null
+): Promise<boolean> {
+  const mountTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lxc-loop-warmup-'));
+  try {
+    const mountArgs = detectedFsType
+      ? ['-t', detectedFsType, '-o', 'loop', imagePath, mountTmp]
+      : ['-o', 'loop', imagePath, mountTmp];
+    await runLxcCommand('mount-loop-warmup', 'mount', mountArgs, 15000, 'debug');
+    await execFileAsync('sync', [], { timeout: 10000, env: getSystemExecEnv() }).catch(() => {});
+    await runLxcCommand('umount-loop-warmup', 'umount', [mountTmp], 15000, 'debug');
+    await detachUnmountedStaleLoopDevices(imagePath);
+    systemLogService.record({
+      level: 'info',
+      category: 'lxc',
+      source: 'lxcService.warmupLoopImageMount',
+      message: `Montagem temporária de recuperação executada para "${name}" (${detectedFsType ?? 'auto'}). Tentando iniciar novamente.`,
+      details: { name, imagePath, detectedFsType },
+    });
+    return true;
+  } catch (err) {
+    await execFileAsync('umount', [mountTmp], {
+      timeout: 8000,
+      env: getSystemExecEnv(),
+    }).catch(() => {});
+    systemLogService.record({
+      level: 'warn',
+      category: 'lxc',
+      source: 'lxcService.warmupLoopImageMount',
+      message: `Falha na montagem de recuperação do rootdev de "${name}": ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      details: { name, imagePath, detectedFsType },
+    });
+    return false;
+  } finally {
+    try {
+      if (fs.existsSync(mountTmp)) {
+        fs.rmSync(mountTmp, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore temp dir cleanup error
+    }
+  }
+}
+
+async function executeLxcStartAttempt(
+  lxcBaseDir: string,
+  name: string
+): Promise<{ ok: true } | { ok: false; err: unknown; detailedReasons: string[]; fullStartLog: string }> {
+  const startLogFile = path.join(
+    os.tmpdir(),
+    `lxc-start-${name}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.log`
+  );
+
+  try {
+    await runLxcCommand(
+      'lxc-start',
+      'lxc-start',
+      ['-P', lxcBaseDir, '-n', name, '-d', '-o', startLogFile, '-l', 'WARN'],
+      15000,
+      'info'
+    );
+    return { ok: true };
+  } catch (err) {
+    let detailedReasons: string[] = [];
+    let fullStartLog = '';
+    try {
+      if (fs.existsSync(startLogFile)) {
+        fullStartLog = fs.readFileSync(startLogFile, 'utf-8').trim();
+        detailedReasons = fullStartLog
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(
+            (l) =>
+              /\b(ERROR|FATAL|CRIT)\b/.test(l) &&
+              !l.includes('wait_on_daemonized_start') &&
+              !l.includes('lxc_start_main')
+          )
+          .slice(-6);
+      }
+    } catch {
+      // ignore temp log read error
+    }
+    return { ok: false, err, detailedReasons, fullStartLog };
+  } finally {
+    try {
+      if (fs.existsSync(startLogFile)) fs.unlinkSync(startLogFile);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
 async function startLxcLegacyContainer(lxcBaseDir: string, name: string): Promise<void> {
   const ctDir = path.join(lxcBaseDir, name);
   const configPath = path.join(ctDir, 'config');
+  let loopImagePath: string | null = null;
+  let detectedLoopFsType: string | null = null;
 
   if (isRunningAsRoot() && fs.existsSync(configPath)) {
     ensureContainerLogDirectory();
     const raw = fs.readFileSync(configPath, 'utf-8');
     let netType = '';
     let netLink = '';
+    let rootfsPath = '';
     for (const rawLine of raw.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line || line.startsWith('#')) continue;
@@ -1666,16 +1901,16 @@ async function startLxcLegacyContainer(lxcBaseDir: string, name: string): Promis
       const val = line.slice(eq + 1).trim();
       if (key === 'lxc.net.0.type') netType = val.toLowerCase();
       if (key === 'lxc.net.0.link') netLink = val;
+      if (key === 'lxc.rootfs.path') rootfsPath = val;
       if ((key === 'lxc.console.logfile' || key === 'lxc.log.file') && val) {
         ensureContainerLogDirectory(val);
       }
     }
 
-    if (fs.existsSync(path.join(ctDir, 'rootdev'))) {
-      await execFileAsync('modprobe', ['loop'], {
-        timeout: 5000,
-        env: getSystemExecEnv(),
-      }).catch(() => {});
+    loopImagePath = resolveLoopRootfsImagePath(ctDir, rootfsPath);
+    if (loopImagePath) {
+      const prep = await prepareLoopRootfsForStart(name, loopImagePath);
+      detectedLoopFsType = prep.detectedFsType;
     }
 
     if ((netType === 'veth' || netType === 'macvlan') && netLink && BRIDGE_NAME_REGEX.test(netLink)) {
@@ -1722,40 +1957,27 @@ async function startLxcLegacyContainer(lxcBaseDir: string, name: string): Promis
     }
   }
 
-  const startLogFile = path.join(
-    os.tmpdir(),
-    `lxc-start-${name}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.log`
-  );
+  let attempt = await executeLxcStartAttempt(lxcBaseDir, name);
 
-  try {
-    await runLxcCommand(
-      'lxc-start',
-      'lxc-start',
-      ['-P', lxcBaseDir, '-n', name, '-d', '-o', startLogFile, '-l', 'WARN'],
-      15000,
-      'info'
-    );
-  } catch (err) {
-    let detailedReasons: string[] = [];
-    let fullStartLog = '';
-    try {
-      if (fs.existsSync(startLogFile)) {
-        fullStartLog = fs.readFileSync(startLogFile, 'utf-8').trim();
-        detailedReasons = fullStartLog
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(
-            (l) =>
-              /\b(ERROR|FATAL|CRIT)\b/.test(l) &&
-              !l.includes('wait_on_daemonized_start') &&
-              !l.includes('lxc_start_main')
-          )
-          .slice(-6);
+  // If lxc_mount_rootfs fails on a loop rootdev (e.g. after reboot before FS/loop warm-up or dirty journal),
+  // perform a clean mount+umount warm-up (which loads FS module into /proc/filesystems & replays journal) and retry once.
+  if (!attempt.ok && isRunningAsRoot() && loopImagePath) {
+    const combinedFailure = `${attempt.fullStartLog} ${attempt.detailedReasons.join(' ')}`;
+    if (LOOP_MOUNT_FAILURE_REGEX.test(combinedFailure)) {
+      logService.recordLifecycleEvent(
+        name,
+        'system',
+        `[lxc-start] Falha ao montar rootdev loop. Executando preparação automática do módulo/sistema de arquivos (${detectedLoopFsType ?? 'auto'}) e tentando novamente...`
+      );
+      const warmed = await warmupLoopImageMount(name, loopImagePath, detectedLoopFsType);
+      if (warmed) {
+        attempt = await executeLxcStartAttempt(lxcBaseDir, name);
       }
-    } catch {
-      // ignore temp log read error
     }
+  }
 
+  if (!attempt.ok) {
+    const { err, detailedReasons, fullStartLog } = attempt;
     if (fullStartLog) {
       systemLogService.record({
         level: 'error',
@@ -1780,16 +2002,46 @@ async function startLxcLegacyContainer(lxcBaseDir: string, name: string): Promis
       );
     }
     throw err;
-  } finally {
-    try {
-      if (fs.existsSync(startLogFile)) fs.unlinkSync(startLogFile);
-    } catch {
-      // ignore cleanup error
-    }
   }
 }
 
 export const lxcService = {
+  async ensureHostLoopSupport(): Promise<void> {
+    if (!isRunningAsRoot() || detectDriver() !== 'lxc-legacy-cli') {
+      return;
+    }
+
+    const loadedModules: string[] = [];
+    for (const mod of ['loop', ...SAFE_LOOP_FS_MODULES]) {
+      const ok = await loadKernelModuleQuiet(mod);
+      if (ok) {
+        loadedModules.push(mod);
+      }
+    }
+
+    await execFileAsync('losetup', ['-f'], {
+      timeout: 5000,
+      env: getSystemExecEnv(),
+    }).catch(() => {});
+
+    // Persist available loop & filesystem modules so Debian loads them early on every reboot
+    const modulesLoadDir = '/etc/modules-load.d';
+    if (loadedModules.length > 0 && fs.existsSync(modulesLoadDir)) {
+      const confPath = path.join(modulesLoadDir, 'gerenciador-lxc-storage.conf');
+      const desired =
+        '# Modulos de disco virtual (loop) e sistemas de arquivos para conteineres LXC\n' +
+        loadedModules.join('\n') +
+        '\n';
+      try {
+        const current = fs.existsSync(confPath) ? fs.readFileSync(confPath, 'utf-8') : '';
+        if (current !== desired) {
+          fs.writeFileSync(confPath, desired, { encoding: 'utf-8', mode: 0o644 });
+        }
+      } catch {
+        // Ignore read-only /etc environments
+      }
+    }
+  },
   async listDistros(): Promise<LxcDistroOption[]> {
     const templateBin = '/usr/share/lxc/templates/lxc-download';
     const hostArch = getHostLxcArch();
@@ -2760,7 +3012,7 @@ export const lxcService = {
         }
 
         if (wasRunning) {
-          await execFileAsync('lxc-start', ['-n', name, '-d'], { timeout: 15000 });
+          await startLxcLegacyContainer(getConfiguredLxcBaseDir(), name);
         }
 
         const list = await this.listContainers();

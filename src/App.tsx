@@ -102,9 +102,22 @@ function resolveFallbackSection(user: AuthUser): NavSection {
   return 'manual';
 }
 
+const THEME_STORAGE_KEY = 'lxc_panel_theme';
+
+function getInitialIsDark(): boolean {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'dark') return true;
+    if (saved === 'light') return false;
+  } catch {
+    // Ignore storage restrictions
+  }
+  return Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+}
+
 export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [isDark, setIsDark] = useState(false);
+  const [isDark, setIsDark] = useState<boolean>(getInitialIsDark);
   const [activeSection, setActiveSection] = useState<NavSection>('containers');
 
   const [authChecking, setAuthChecking] = useState(true);
@@ -160,6 +173,33 @@ export default function App() {
       root.classList.remove('dark');
     }
   }, [isDark]);
+
+  useEffect(() => {
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    if (!media) return;
+    const handleChange = (event: MediaQueryListEvent) => {
+      try {
+        if (window.localStorage.getItem(THEME_STORAGE_KEY)) return;
+      } catch {
+        // Ignore storage restrictions
+      }
+      setIsDark(event.matches);
+    };
+    media.addEventListener('change', handleChange);
+    return () => media.removeEventListener('change', handleChange);
+  }, []);
+
+  const handleToggleTheme = useCallback(() => {
+    setIsDark((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, next ? 'dark' : 'light');
+      } catch {
+        // Ignore storage restrictions
+      }
+      return next;
+    });
+  }, []);
 
   const checkAuthStatus = useCallback(async () => {
     setAuthChecking(true);
@@ -501,7 +541,7 @@ export default function App() {
         needsSetup={needsSetup}
         envManaged={envManaged}
         isDark={isDark}
-        onToggleTheme={() => setIsDark((prev) => !prev)}
+        onToggleTheme={handleToggleTheme}
         onAuthenticated={handleAuthenticated}
       />
     );
@@ -512,7 +552,7 @@ export default function App() {
       <ForcePasswordChangeScreen
         user={authUser}
         isDark={isDark}
-        onToggleTheme={() => setIsDark((prev) => !prev)}
+        onToggleTheme={handleToggleTheme}
         onPasswordChanged={(session) => {
           setAccessToken(session.token);
           setAuthUser(session.user);
@@ -543,7 +583,7 @@ export default function App() {
         onOpenChangePassword={() => setIsChangePasswordOpen(true)}
         onLogout={() => void handleLogout()}
         isDark={isDark}
-        onToggleTheme={() => setIsDark((prev) => !prev)}
+        onToggleTheme={handleToggleTheme}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />

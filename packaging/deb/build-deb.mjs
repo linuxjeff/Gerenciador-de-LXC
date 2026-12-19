@@ -15,6 +15,7 @@ const releaseDir = path.resolve(rootDir, 'release');
 const appInstallDir = path.join(stagingDir, 'opt', 'gerenciador-lxc');
 const debianDir = path.join(stagingDir, 'DEBIAN');
 const systemdDir = path.join(stagingDir, 'lib', 'systemd', 'system');
+const lxcServiceDropinDir = path.join(systemdDir, 'lxc.service.d');
 const defaultsDir = path.join(stagingDir, 'etc', 'default');
 const avahiServicesDir = path.join(stagingDir, 'etc', 'avahi', 'services');
 const scriptsInstallDir = path.join(appInstallDir, 'scripts');
@@ -68,6 +69,7 @@ fs.rmSync(stagingDir, { recursive: true, force: true });
 fs.mkdirSync(appInstallDir, { recursive: true });
 fs.mkdirSync(debianDir, { recursive: true });
 fs.mkdirSync(systemdDir, { recursive: true });
+fs.mkdirSync(lxcServiceDropinDir, { recursive: true });
 fs.mkdirSync(defaultsDir, { recursive: true });
 fs.mkdirSync(avahiServicesDir, { recursive: true });
 fs.mkdirSync(scriptsInstallDir, { recursive: true });
@@ -194,6 +196,19 @@ WantedBy=multi-user.target
   'utf-8'
 );
 
+fs.writeFileSync(
+  path.join(lxcServiceDropinDir, '10-gerenciador-lxc-loop.conf'),
+  `[Service]
+# Garante modulos loop e sistemas de arquivos em /proc/filesystems antes do lxc-autostart no Debian 13
+ExecStartPre=-/usr/sbin/modprobe -q loop
+ExecStartPre=-/usr/sbin/modprobe -q ext4
+ExecStartPre=-/usr/sbin/modprobe -q xfs
+ExecStartPre=-/usr/sbin/modprobe -q btrfs
+ExecStartPre=-/usr/sbin/losetup -f
+`,
+  'utf-8'
+);
+
 const controlContent = `Package: ${PKG_NAME}
 Version: ${PKG_VERSION}
 Section: admin
@@ -256,6 +271,17 @@ if [ "$1" = "configure" ]; then
   fi
   if [ -f /etc/gerenciador-lxc/network-validation.json ]; then
     chmod 600 /etc/gerenciador-lxc/network-validation.json || true
+  fi
+  if [ -d /etc/modules-load.d ] && command -v modprobe >/dev/null 2>&1; then
+    MOD_CONF=/etc/modules-load.d/gerenciador-lxc-storage.conf
+    printf '# Modulos de disco virtual (loop) e sistemas de arquivos para conteineres LXC\n' > "$MOD_CONF"
+    for mod in loop ext4 xfs btrfs; do
+      if modprobe -q "$mod" >/dev/null 2>&1; then
+        printf '%s\n' "$mod" >> "$MOD_CONF"
+      fi
+    done
+    chmod 644 "$MOD_CONF" || true
+    losetup -f >/dev/null 2>&1 || true
   fi
   if command -v python3 >/dev/null 2>&1 && [ -x /opt/gerenciador-lxc/scripts/setup-network.py ]; then
     echo "Configurando e validando drivers de rede Bridge e Macvlan..."
