@@ -823,6 +823,14 @@ export const lxcClient = {
     );
   },
 
+  async repairDockerLanNetwork(name: string): Promise<DockerNetworkInfo> {
+    const data = await requestJson<{ network: DockerNetworkInfo }>(
+      `/api/docker/networks/${encodeURIComponent(name)}/repair`,
+      { method: 'POST' }
+    );
+    return data.network;
+  },
+
   updateLxcImage(id: string): Promise<LxcImageUpdateResult> {
     return requestJson<LxcImageUpdateResult>(
       `/api/lxc/images/${encodeURIComponent(id)}/update`,

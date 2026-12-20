@@ -748,6 +748,7 @@ export interface DockerNetworkInfo {
   gateway: string | null;
   ipRange: string | null;
   parentInterface: string | null;
+  parentMasterBridge?: string | null;
   isBuiltin: boolean;
   isLan: boolean;
   supportsStaticIp: boolean;
@@ -760,6 +761,7 @@ export interface DockerHostInterfaceOption {
   isBridge: boolean;
   isDefaultRoute: boolean;
   isUp: boolean;
+  masterBridge?: string | null;
 }
 
 export interface DockerLanNetworkSuggestion {
@@ -770,6 +772,8 @@ export interface DockerLanNetworkSuggestion {
   gateway: string;
   suggestedNetworkName: string;
   existingLanNetworkName: string | null;
+  brokenLanNetworkName?: string | null;
+  brokenLanParentInterface?: string | null;
   suggestedContainerIp: string | null;
   availableInterfaces: DockerHostInterfaceOption[];
 }

@@ -1827,10 +1827,27 @@ interface DockerNetworkInspectRaw {
       Subnet?: string;
       Gateway?: string;
       IPRange?: string;
+      AuxiliaryAddresses?: Record<string, string>;
     }>;
   };
   Options?: Record<string, string> | null;
-  Containers?: Record<string, unknown> | null;
+  Containers?: Record<string, { Name?: string; IPv4Address?: string }> | null;
+}
+
+function getInterfaceMasterBridge(ifaceName: string): string | null {
+  const clean = ifaceName.trim();
+  if (!clean || !IFACE_NAME_REGEX.test(clean)) return null;
+  const masterPath = `/sys/class/net/${clean}/master`;
+  try {
+    const target = fs.readlinkSync(masterPath);
+    const masterName = path.basename(target);
+    if (masterName && IFACE_NAME_REGEX.test(masterName) && masterName !== clean) {
+      return masterName;
+    }
+  } catch {
+    // not enslaved to a bridge/bond
+  }
+  return null;
 }
 
 async function listRealDockerNetworksDetailed(): Promise<{
@@ -1884,6 +1901,7 @@ async function listRealDockerNetworksDetailed(): Promise<{
         gateway: null,
         ipRange: null,
         parentInterface: null,
+        parentMasterBridge: null,
         isBuiltin: BUILTIN_DOCKER_NETWORKS.has(name),
         isLan: false,
         supportsStaticIp: !BUILTIN_DOCKER_NETWORKS.has(name),
@@ -1911,6 +1929,8 @@ async function listRealDockerNetworksDetailed(): Promise<{
     const parentInterface = item.Options?.parent?.trim() || null;
     const isBuiltin = BUILTIN_DOCKER_NETWORKS.has(name);
     const isLan = driver === 'macvlan' || driver === 'ipvlan';
+    const parentMasterBridge =
+      isLan && parentInterface ? getInterfaceMasterBridge(parentInterface) : null;
     const supportsStaticIp = !isBuiltin && Boolean(subnet);
     const containersCount = item.Containers ? Object.keys(item.Containers).length : 0;
 
@@ -1923,6 +1943,7 @@ async function listRealDockerNetworksDetailed(): Promise<{
       gateway,
       ipRange,
       parentInterface,
+      parentMasterBridge,
       isBuiltin,
       isLan,
       supportsStaticIp,
@@ -1938,6 +1959,165 @@ async function listRealDockerNetworksDetailed(): Promise<{
 
   const networks = Array.from(new Set(['bridge', 'host', 'none', ...details.map((d) => d.name)]));
   return { networks, networkDetails: details };
+}
+
+async function repairBridgeSlaveLanNetworkReal(
+  networkName: string
+): Promise<{ network: DockerNetworkInfo; repaired: boolean; oldParent: string | null; newParent: string | null }> {
+  const inspectRes = await execCmd('docker', ['network', 'inspect', networkName], 8000);
+  if (!inspectRes.ok || !inspectRes.stdout.trim()) {
+    throw new DockerValidationError(`Rede Docker "${networkName}" não encontrada.`, 404);
+  }
+  const parsed = JSON.parse(inspectRes.stdout) as DockerNetworkInspectRaw[];
+  const net = parsed[0];
+  if (!net) {
+    throw new DockerValidationError(`Rede Docker "${networkName}" não encontrada.`, 404);
+  }
+
+  const driver = (net.Driver || '').trim().toLowerCase();
+  const oldParent = net.Options?.parent?.trim() || null;
+  if ((driver !== 'macvlan' && driver !== 'ipvlan') || !oldParent) {
+    const list = await listRealDockerNetworksDetailed();
+    const current = list.networkDetails.find((n) => n.name === networkName);
+    if (!current) {
+      throw new DockerValidationError(`Rede Docker "${networkName}" não encontrada.`, 404);
+    }
+    return { network: current, repaired: false, oldParent, newParent: oldParent };
+  }
+
+  const masterBridge = getInterfaceMasterBridge(oldParent);
+  if (!masterBridge) {
+    const list = await listRealDockerNetworksDetailed();
+    const current = list.networkDetails.find((n) => n.name === networkName);
+    if (!current) {
+      throw new DockerValidationError(`Rede Docker "${networkName}" não encontrada.`, 404);
+    }
+    return { network: current, repaired: false, oldParent, newParent: oldParent };
+  }
+
+  const cfg = net.IPAM?.Config?.[0];
+  const subnet = cfg?.Subnet?.trim() || '';
+  const gateway = cfg?.Gateway?.trim() || '';
+  const ipRange = cfg?.IPRange?.trim() || '';
+  const auxAddresses = cfg?.AuxiliaryAddresses || {};
+  const ipvlanMode = net.Options?.ipvlan_mode?.trim() || '';
+
+  // Find all containers (running or stopped) attached to this network
+  const attached: Array<{ name: string; staticIp: string | null; wasRunning: boolean }> = [];
+  const psRes = await execCmd(
+    'docker',
+    ['ps', '-a', '--filter', `network=${networkName}`, '--format', '{{.Names}}'],
+    8000
+  );
+  const candidateNames = new Set<string>();
+  if (psRes.ok && psRes.stdout.trim()) {
+    for (const n of psRes.stdout.trim().split('\n')) {
+      if (n.trim()) candidateNames.add(n.trim());
+    }
+  }
+  if (net.Containers) {
+    for (const c of Object.values(net.Containers)) {
+      if (c?.Name?.trim()) candidateNames.add(c.Name.trim());
+    }
+  }
+
+  for (const ctName of candidateNames) {
+    const ctInsp = await execCmd('docker', ['inspect', ctName], 5000);
+    let staticIp: string | null = null;
+    let wasRunning = false;
+    if (ctInsp.ok && ctInsp.stdout.trim()) {
+      try {
+        const ctArr = JSON.parse(ctInsp.stdout) as Array<{
+          State?: { Running?: boolean };
+          NetworkSettings?: {
+            Networks?: Record<
+              string,
+              { IPAMConfig?: { IPv4Address?: string }; IPAddress?: string }
+            >;
+          };
+        }>;
+        const ctObj = ctArr[0];
+        wasRunning = Boolean(ctObj?.State?.Running);
+        const netEp = ctObj?.NetworkSettings?.Networks?.[networkName];
+        const candidateIp =
+          netEp?.IPAMConfig?.IPv4Address?.trim() || netEp?.IPAddress?.trim() || '';
+        if (candidateIp && IPV4_REGEX.test(candidateIp)) {
+          staticIp = candidateIp;
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+    attached.push({ name: ctName, staticIp, wasRunning });
+    if (wasRunning) {
+      await execCmd('docker', ['stop', ctName], 15000);
+    }
+    await execCmd('docker', ['network', 'disconnect', '-f', networkName, ctName], 10000);
+  }
+
+  // Also force-disconnect any remaining container IDs listed in network inspect
+  if (net.Containers) {
+    for (const cid of Object.keys(net.Containers)) {
+      await execCmd('docker', ['network', 'disconnect', '-f', networkName, cid], 8000);
+    }
+  }
+
+  const rmRes = await execCmd('docker', ['network', 'rm', networkName], 15000);
+  if (!rmRes.ok) {
+    throw new DockerValidationError(
+      `Não foi possível recriar a rede "${networkName}" para trocar a interface pai "${oldParent}" por "${masterBridge}": ${rmRes.stderr.trim()}`,
+      400
+    );
+  }
+
+  await execCmd('modprobe', [driver], 4000);
+
+  const createArgs = ['network', 'create', '--driver', driver];
+  if (subnet) createArgs.push(`--subnet=${subnet}`);
+  if (gateway) createArgs.push(`--gateway=${gateway}`);
+  if (ipRange) createArgs.push(`--ip-range=${ipRange}`);
+  for (const [k, v] of Object.entries(auxAddresses)) {
+    if (k && v && IPV4_REGEX.test(v)) {
+      createArgs.push(`--aux-address=${k}=${v}`);
+    }
+  }
+  createArgs.push('-o', `parent=${masterBridge}`);
+  if (driver === 'ipvlan') {
+    createArgs.push('-o', `ipvlan_mode=${ipvlanMode || 'l2'}`);
+  }
+  createArgs.push(networkName);
+
+  const createRes = await execCmd('docker', createArgs, 15000);
+  if (!createRes.ok) {
+    throw new DockerValidationError(
+      `Falha ao recriar rede LAN "${networkName}" sobre "${masterBridge}": ${createRes.stderr.trim()}`,
+      400
+    );
+  }
+
+  // Reconnect previously attached containers
+  for (const item of attached) {
+    const connArgs = ['network', 'connect'];
+    if (item.staticIp) {
+      connArgs.push('--ip', item.staticIp);
+    }
+    connArgs.push(networkName, item.name);
+    await execCmd('docker', connArgs, 10000);
+  }
+
+  systemLogService.record({
+    level: 'info',
+    category: 'docker',
+    source: 'dockerService.repairLanNetwork',
+    message: `Rede Docker LAN "${networkName}" (${driver}) corrigida automaticamente: interface pai alterada de "${oldParent}" (porta da bridge ${masterBridge}) para "${masterBridge}".`,
+  });
+
+  const refreshed = await listRealDockerNetworksDetailed();
+  const updated = refreshed.networkDetails.find((n) => n.name === networkName);
+  if (!updated) {
+    throw new DockerValidationError(`Rede "${networkName}" recriada, mas não encontrada ao inspecionar.`, 500);
+  }
+  return { network: updated, repaired: true, oldParent, newParent: masterBridge };
 }
 
 function pickNextFreeIpInSubnet(
@@ -2017,6 +2197,9 @@ async function detectHostLanNetworkSuggestion(
         const isBridge =
           item.linkinfo?.info_kind === 'bridge' ||
           fs.existsSync(`/sys/class/net/${name}/bridge`);
+        const masterBridge =
+          (typeof item.master === 'string' && item.master.trim() ? item.master.trim() : null) ||
+          getInterfaceMasterBridge(name);
         const v4 = (item.addr_info || []).find(
           (a) => a.family === 'inet' && a.local && IPV4_REGEX.test(a.local) && a.prefixlen
         );
@@ -2032,6 +2215,7 @@ async function detectHostLanNetworkSuggestion(
           isBridge,
           isDefaultRoute: isDefault,
           isUp,
+          masterBridge,
         });
 
         if (isDefault && v4?.local && v4.prefixlen) {
@@ -2105,31 +2289,48 @@ async function detectHostLanNetworkSuggestion(
     // best-effort collision avoidance
   }
 
-  const existingLan = networkDetails.find(
+  const defaultMaster = getInterfaceMasterBridge(defaultIface);
+  const resolvedParentIface = defaultMaster || defaultIface;
+
+  const existingHealthyLan = networkDetails.find(
     (n) =>
       n.isLan &&
-      (n.parentInterface === defaultIface ||
+      !n.parentMasterBridge &&
+      (n.parentInterface === resolvedParentIface ||
         (n.subnet && n.subnet === networkCidr))
   );
 
-  const safeIfaceSlug = defaultIface.replace(/[^a-zA-Z0-9_.-]/g, '-');
-  const suggestedNetworkName = existingLan?.name || `lan-${safeIfaceSlug}`;
+  const brokenLan = networkDetails.find(
+    (n) =>
+      n.isLan &&
+      Boolean(n.parentMasterBridge) &&
+      (n.parentMasterBridge === resolvedParentIface ||
+        (n.subnet && n.subnet === networkCidr))
+  );
+
+  const safeIfaceSlug = resolvedParentIface.replace(/[^a-zA-Z0-9_.-]/g, '-');
+  const suggestedNetworkName = existingHealthyLan?.name || `lan-${safeIfaceSlug}`;
   const suggestedContainerIp = pickNextFreeIpInSubnet(networkCidr, hostIp, usedIps);
 
   availableInterfaces.sort((a, b) => {
+    const aSlave = Boolean(a.masterBridge);
+    const bSlave = Boolean(b.masterBridge);
+    if (aSlave !== bSlave) return aSlave ? 1 : -1;
     if (a.isDefaultRoute !== b.isDefaultRoute) return a.isDefaultRoute ? -1 : 1;
     if (a.isBridge !== b.isBridge) return a.isBridge ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
 
   return {
-    parentInterface: defaultIface,
+    parentInterface: resolvedParentIface,
     hostIp,
     subnet: networkCidr,
     prefixLength: hostPrefix,
     gateway,
     suggestedNetworkName,
-    existingLanNetworkName: existingLan?.name ?? null,
+    existingLanNetworkName: existingHealthyLan?.name ?? null,
+    brokenLanNetworkName: brokenLan?.name ?? null,
+    brokenLanParentInterface: brokenLan?.parentInterface ?? null,
     suggestedContainerIp,
     availableInterfaces,
   };
@@ -2169,6 +2370,7 @@ function buildSandboxLanSuggestion(
         isBridge: false,
         isDefaultRoute: false,
         isUp: true,
+        masterBridge: 'br0',
       },
     ],
   };
@@ -2413,13 +2615,33 @@ export const dockerService = {
       if (existingNet.ok) {
         const netData = await listRealDockerNetworksDetailed();
         const found = netData.networkDetails.find((n) => n.name === name);
-        if (found) return found;
+        if (found) {
+          if (found.isLan && found.parentMasterBridge) {
+            const repaired = await repairBridgeSlaveLanNetworkReal(name);
+            return repaired.network;
+          }
+          return found;
+        }
       }
 
-      const ifaceCheck = await execCmd('ip', ['link', 'show', 'dev', parentInterface], 4000);
+      // If requested parentInterface is a bridge slave (e.g. enp3s0f0 enslaved to br0),
+      // Linux kernel refuses macvlan/ipvlan on it with EBUSY — redirect to its master bridge!
+      let effectiveParent = parentInterface;
+      const slaveMaster = getInterfaceMasterBridge(parentInterface);
+      if (slaveMaster) {
+        systemLogService.record({
+          level: 'info',
+          category: 'docker',
+          source: 'dockerService.createLanNetwork',
+          message: `Interface "${parentInterface}" é porta da bridge "${slaveMaster}"; usando "${slaveMaster}" como interface pai da rede "${name}" para evitar erro "device or resource busy".`,
+        });
+        effectiveParent = slaveMaster;
+      }
+
+      const ifaceCheck = await execCmd('ip', ['link', 'show', 'dev', effectiveParent], 4000);
       if (!ifaceCheck.ok) {
         throw new DockerValidationError(
-          `A interface de rede "${parentInterface}" não existe neste servidor.`,
+          `A interface de rede "${effectiveParent}" não existe neste servidor.`,
           400
         );
       }
@@ -2434,7 +2656,7 @@ export const dockerService = {
         `--subnet=${subnetInfo.networkCidr}`,
         `--gateway=${gateway}`,
         '-o',
-        `parent=${parentInterface}`,
+        `parent=${effectiveParent}`,
       ];
       if (driverRaw === 'ipvlan') {
         args.push('-o', 'ipvlan_mode=l2');
@@ -2451,8 +2673,18 @@ export const dockerService = {
       if (!createRes.ok) {
         const rawErr = createRes.stderr.trim();
         if (rawErr.toLowerCase().includes('pool overlaps with other one')) {
+          // If an existing LAN network on the same subnet is broken (attached to a bridge slave),
+          // repair it automatically and return it so the user isn't blocked!
+          const existingList = await listRealDockerNetworksDetailed();
+          const overlappingBroken = existingList.networkDetails.find(
+            (n) => n.isLan && n.subnet === subnetInfo.networkCidr && Boolean(n.parentMasterBridge)
+          );
+          if (overlappingBroken) {
+            const repaired = await repairBridgeSlaveLanNetworkReal(overlappingBroken.name);
+            return repaired.network;
+          }
           throw new DockerValidationError(
-            `Já existe outra rede Docker usando a sub-rede ${subnetInfo.networkCidr}. Selecione essa rede existente na lista ou remova-a antes de recriar.`,
+            `Já existe outra rede Docker usando a sub-rede ${subnetInfo.networkCidr}. Selecione essa rede existente na lista ou remova-a na aba Redes antes de criar outra.`,
             409
           );
         }
@@ -2466,7 +2698,7 @@ export const dockerService = {
         level: 'info',
         category: 'docker',
         source: 'dockerService.createLanNetwork',
-        message: `Rede Docker LAN "${name}" (${driverRaw}) criada sobre ${parentInterface} (${subnetInfo.networkCidr}, gw ${gateway}).`,
+        message: `Rede Docker LAN "${name}" (${driverRaw}) criada sobre ${effectiveParent} (${subnetInfo.networkCidr}, gw ${gateway}).`,
       });
 
       const netData = await listRealDockerNetworksDetailed();
@@ -2550,6 +2782,35 @@ export const dockerService = {
     writeStateFileAtomic(state);
   },
 
+  async repairLanNetwork(rawName: string): Promise<DockerNetworkInfo> {
+    const env = await detectDockerEnvironment();
+    if (env.driver === 'docker-unavailable') {
+      throw new DockerValidationError(
+        env.daemonMessage || 'Docker não está ativo neste servidor.',
+        503
+      );
+    }
+    const name = validateDockerName(rawName);
+    if (BUILTIN_DOCKER_NETWORKS.has(name)) {
+      throw new DockerValidationError(`A rede padrão "${name}" não requer reparo.`, 400);
+    }
+    if (env.driver === 'docker-cli') {
+      const result = await repairBridgeSlaveLanNetworkReal(name);
+      return result.network;
+    }
+    const state = readStateFile();
+    const found = state.sandboxNetworks.find((n) => n.name === name);
+    if (!found) {
+      throw new DockerValidationError(`Rede Docker "${name}" não encontrada.`, 404);
+    }
+    if (found.parentMasterBridge) {
+      found.parentInterface = found.parentMasterBridge;
+      found.parentMasterBridge = null;
+      writeStateFileAtomic(state);
+    }
+    return found;
+  },
+
   async createContainer(payload: CreateDockerContainerPayload): Promise<DockerContainer> {
     const env = await detectDockerEnvironment();
     if (env.driver === 'docker-unavailable') {
@@ -2600,6 +2861,9 @@ export const dockerService = {
     const networkInfo = validateNetworkAndStaticIp(network, staticIpv4, currentNetworks);
 
     if (env.driver === 'docker-cli') {
+      if (networkInfo?.isLan && networkInfo.parentMasterBridge) {
+        await repairBridgeSlaveLanNetworkReal(network);
+      }
       let loopImagePath: string | undefined;
       if (diskQuotaMode === 'loop-volume' && disk.gb !== null) {
         loopImagePath = await prepareLoopDiskVolume(name, dataPath, disk.gb);
@@ -2797,11 +3061,80 @@ export const dockerService = {
 
     if (env.driver === 'docker-cli') {
       const state = readStateFile();
+      let repairedNetworkName: string | null = null;
       if (action === 'start' || action === 'restart') {
         await ensureContainerLoopVolumeMounted(name, state);
+
+        // Proactive auto-repair: if this container is attached to a macvlan/ipvlan
+        // network whose parentInterface is enslaved to a Linux bridge (e.g. enp3s0f0 -> br0),
+        // repair the network BEFORE starting so Linux kernel won't reject with EBUSY.
+        const netModeRes = await execCmd(
+          'docker',
+          ['inspect', '--format', '{{.HostConfig.NetworkMode}}', name],
+          5000
+        );
+        const containerNetName = netModeRes.ok ? netModeRes.stdout.trim() : '';
+        if (containerNetName && !BUILTIN_DOCKER_NETWORKS.has(containerNetName)) {
+          const netList = await listRealDockerNetworksDetailed();
+          const netObj = netList.networkDetails.find((n) => n.name === containerNetName);
+          if (netObj?.isLan && netObj.parentMasterBridge) {
+            await repairBridgeSlaveLanNetworkReal(containerNetName);
+            repairedNetworkName = containerNetName;
+          }
+        }
       }
 
-      const res = await execCmd('docker', [action, name], 30000);
+      let res = await execCmd('docker', [action, name], 30000);
+
+      // If the network was just recreated in-place and Docker still references the old network ID
+      // inside a stopped container's HostConfig, seamlessly recreate the container keeping its data.
+      if (
+        !res.ok &&
+        (action === 'start' || action === 'restart') &&
+        (repairedNetworkName || /network\s+[a-f0-9]+\s+not found/i.test(res.stderr))
+      ) {
+        const preList = await listRealDockerContainers(state);
+        const targetCt = preList.find((c) => c.name === name);
+        if (targetCt) {
+          const refreshedNets = (await listRealDockerNetworksDetailed()).networkDetails;
+          const targetNetInfo = refreshedNets.find((n) => n.name === targetCt.network) ?? null;
+          const cpu = parseCpuLimit(targetCt.cpuLimit);
+          const memory = parseMemoryBytes(targetCt.memoryLimit, false, 'RAM');
+          const swap = parseMemoryBytes(targetCt.swapLimit, true, 'Swap');
+          const disk = parseDiskQuota(targetCt.diskQuota);
+
+          await execCmd('docker', ['rm', '-f', name], 15000);
+          const runArgs = buildRunArgs(
+            name,
+            {
+              image: targetCt.image,
+              restartPolicy: targetCt.restartPolicy,
+              command: targetCt.command,
+              keepInteractiveTty: Boolean(targetCt.keepInteractiveTty),
+              cpuNumeric: cpu.numeric,
+              cpuWeight: targetCt.cpuWeight,
+              cpusetCpus: targetCt.cpusetCpus,
+              memoryBytes: memory.bytes,
+              swapBytes: swap.bytes,
+              pidsLimit: targetCt.pidsLimit,
+              ioWeight: targetCt.ioWeight,
+              dataPath: targetCt.dataPath,
+              dataMountTarget: targetCt.dataMountTarget,
+              diskQuotaGb: disk.gb,
+              diskQuotaMode: targetCt.diskQuotaMode,
+              mounts: targetCt.mounts,
+              network: targetCt.network,
+              networkInfo: targetNetInfo,
+              staticIpv4: targetCt.staticIpv4 ?? null,
+              ports: targetCt.ports,
+              environmentVars: targetCt.environmentVars,
+            },
+            'run'
+          );
+          res = await execDockerWithCgroupFallback(runArgs, 60000);
+        }
+      }
+
       if (!res.ok) {
         const stderrClean = res.stderr.trim();
         systemLogService.record({
@@ -2810,6 +3143,12 @@ export const dockerService = {
           source: `dockerService.powerAction.${action}`,
           message: `Falha ao executar "${action}" no contêiner "${name}": ${stderrClean}`,
         });
+        if (/failed to create the (macvlan|ipvlan) port.*device or resource busy/i.test(stderrClean)) {
+          throw new DockerValidationError(
+            `Conflito na rede LAN do contêiner "${name}" (${stderrClean}). A interface pai da rede macvlan/ipvlan está ocupada por uma bridge Linux ou por outro driver incompatível (macvlan vs ipvlan). Abra a aba Redes do Docker e clique em "Corrigir" ou recrie a rede apontando para a bridge principal (ex.: br0).`,
+            400
+          );
+        }
         throw new DockerValidationError(
           `Erro ao executar "${action}" no contêiner "${name}": ${stderrClean}`,
           400
@@ -2818,7 +3157,7 @@ export const dockerService = {
       logService.recordDockerLifecycleEvent(
         name,
         'system',
-        `[docker] Ação "${action}" executada em "${name}".`
+        `[docker] Ação "${action}" executada em "${name}"${repairedNetworkName ? ` (rede "${repairedNetworkName}" reparada automaticamente)` : ''}.`
       );
 
       if (action === 'start' || action === 'restart') {
@@ -3004,6 +3343,9 @@ export const dockerService = {
           );
         }
       } else {
+        if (networkInfo?.isLan && networkInfo.parentMasterBridge) {
+          await repairBridgeSlaveLanNetworkReal(network);
+        }
         const wasRunning = existing.state === 'RUNNING';
         let loopImagePath = state.containerMeta[name]?.loopImagePath;
         if (diskQuotaMode === 'loop-volume' && disk.gb !== null) {

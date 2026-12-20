@@ -1,0 +1,528 @@
+=== RELATÓRIO DE DIAGNÓSTICO · GERENCIADOR DE LXC ===
+Gerado em: 2026-12-20T12:32:58.104Z
+Host: Amethyst (linux 6.12.122+deb13-amd64 · x64)
+Node.js: v20.19.2 · UID/GID: 0/0 (root=true)
+CWD: /opt/gerenciador-lxc
+Driver LXC detectado: lxc-legacy-cli (Host LXC Clássico (Debian 13))
+lxc.lxcpath configurado: /var/lib/lxc
+
+--- Diretório /var/lib/lxc ---
+  - samba-server [dir, config OK]
+
+--- /etc/lxc/lxc.conf ---
+(não encontrado)
+
+--- /etc/lxc/default.conf ---
+lxc.net.0.type = veth
+lxc.net.0.link = br0
+lxc.net.0.flags = up
+
+
+
+
+
+
+
+
+
+
+lxc.apparmor.profile = generated
+lxc.apparmor.allow_nesting = 1
+
+
+--- COMANDOS DE DIAGNÓSTICO ---
+
+[OK] Versão do LXC (151ms · exit=0)
+$ lxc-ls --version
+STDOUT:
+6.0.4
+
+[OK] Lista LXC completa (lxc-ls -f) (142ms · exit=0)
+$ lxc-ls -f -F NAME,STATE,IPV4,AUTOSTART
+STDOUT:
+NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+
+[OK] Lista LXC simples (lxc-ls -1) (129ms · exit=0)
+$ lxc-ls -1
+STDOUT:
+samba-server
+
+[OK] Lista LXC com caminho explícito (-P) (114ms · exit=0)
+$ lxc-ls -P /var/lib/lxc -f
+STDOUT:
+NAME         STATE   AUTOSTART GROUPS IPV4     IPV6 UNPRIVILEGED 
+samba-server RUNNING 1         -      10.0.5.1 -    false
+
+[OK] Interfaces de rede (ip -brief addr) (97ms · exit=0)
+$ ip -brief addr
+STDOUT:
+lo               UNKNOWN        127.0.0.1/8 ::1/128 
+enp3s0f0         UP             
+wlp6s0           DOWN           
+br0              UP             10.0.5.0/16 fe80::c056:5aff:fefa:1a99/64 
+lxcbr0           DOWN           10.0.3.1/24 fc42:5009:ba4b:5ab0::1/64 
+vethk5VVpk@if2   UP             
+docker0          DOWN           172.17.0.1/16 fe80::f04d:99ff:fe9d:2adf/64 
+dck-lxc-bridge   DOWN           172.26.0.1/24
+
+[OK] Rota padrão (ip route) (82ms · exit=0)
+$ ip route show default
+STDOUT:
+default via 10.0.0.1 dev br0 onlink
+
+[OK] Logs do serviço systemd (journalctl) (98ms · exit=0)
+$ journalctl -u gerenciador-lxc -n 80 --no-pager
+STDOUT:
+dez 18 22:53:29 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 18 22:53:29 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 18 22:53:29 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 1min 9.729s CPU time, 1.1G memory peak.
+-- Boot cc06bc5ef3e64bacb4ff52463de19fa6 --
+dez 18 22:54:54 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 18 22:54:58 Amethyst node[861]: Gerenciador de LXC em execução em HTTPS na porta 443 (mDNS: https://gerenciado-lxc.local) · HTTP comum desativado
+dez 19 09:44:19 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 19 09:44:22 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 19 09:44:22 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 19 09:44:22 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 3min 57.579s CPU time, 1G memory peak.
+dez 19 09:44:22 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 19 09:44:30 Amethyst node[9039]: Gerenciador de LXC em execução em HTTPS na porta 443 (mDNS: https://gerenciado-lxc.local) · HTTP comum desativado
+dez 19 09:45:24 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 19 09:45:26 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 19 09:45:26 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 19 09:45:26 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 6.660s CPU time, 54.6M memory peak.
+-- Boot 3fe399253a47428b8634762c0baf9221 --
+dez 19 09:46:52 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 19 09:46:57 Amethyst node[893]: Gerenciador de LXC em execução em HTTPS na porta 443 (mDNS: https://gerenciado-lxc.local) · HTTP comum desativado
+dez 19 14:22:54 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 19 14:22:55 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 19 14:22:55 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 19 14:22:55 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 1min 49.083s CPU time, 1.9G memory peak.
+-- Boot e3b81db2d5e34ba485400a67c454a1b8 --
+dez 19 14:24:35 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 19 14:24:43 Amethyst node[1341]: Gerenciador de LXC em execução em HTTPS na porta 443 (mDNS: https://gerenciado-lxc.local) · HTTP comum desativado
+dez 19 19:57:53 Amethyst sudo[4047]:     root : TTY=pts/0 ; PWD=/opt/gerenciador-lxc ; USER=root ; COMMAND=/usr/bin/apt remove
+dez 19 19:57:53 Amethyst sudo[4047]: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0)
+dez 19 19:57:53 Amethyst sudo[4047]: pam_unix(sudo:session): session closed for user root
+dez 19 19:58:42 Amethyst sudo[4206]:     root : TTY=pts/0 ; PWD=/opt/gerenciador-lxc ; USER=root ; COMMAND=/usr/bin/apt update
+dez 19 19:58:42 Amethyst sudo[4206]: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0)
+dez 19 19:58:48 Amethyst sudo[4206]: pam_unix(sudo:session): session closed for user root
+dez 19 19:58:48 Amethyst sudo[4233]:     root : TTY=pts/0 ; PWD=/opt/gerenciador-lxc ; USER=root ; COMMAND=/usr/bin/apt install ca-certificates curl
+dez 19 19:58:48 Amethyst sudo[4233]: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0)
+dez 19 19:58:48 Amethyst sudo[4233]: pam_unix(sudo:session): session closed for user root
+dez 19 19:58:48 Amethyst sudo[4238]:     root : TTY=pts/0 ; PWD=/opt/gerenciador-lxc ; USER=root ; COMMAND=/usr/bin/install -m 0755 -d /etc/apt/keyrings
+dez 19 19:58:48 Amethyst sudo[4238]: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0)
+dez 19 19:58:48 Amethyst sudo[4238]: pam_unix(sudo:session): session closed for user root
+dez 19 19:58:49 Amethyst sudo[4244]:     root : TTY=pts/0 ; PWD=/opt/gerenciador-lxc ; USER=root ; COMMAND=/usr/bin/chmod a+r /etc/apt/keyrings/docker.asc
+dez 19 19:58:49 Amethyst sudo[4244]: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0)
+dez 19 19:58:49 Amethyst sudo[4244]: pam_unix(sudo:session): session closed for user root
+dez 19 19:58:49 Amethyst sudo[4248]:     root : TTY=pts/0 ; PWD=/opt/gerenciador-lxc ; USER=root ; COMMAND=/usr/bin/tee /etc/apt/sources.list.d/docker.sources
+dez 19 19:58:49 Amethyst sudo[4248]: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0)
+dez 19 19:58:49 Amethyst sudo[4248]: pam_unix(sudo:session): session closed for user root
+dez 19 19:58:49 Amethyst sudo[4254]:     root : TTY=pts/0 ; PWD=/opt/gerenciador-lxc ; USER=root ; COMMAND=/usr/bin/apt update
+dez 19 19:58:49 Amethyst sudo[4254]: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0)
+dez 19 19:58:55 Amethyst sudo[4254]: pam_unix(sudo:session): session closed for user root
+dez 19 19:59:07 Amethyst sudo[4323]:     root : TTY=pts/0 ; PWD=/opt/gerenciador-lxc ; USER=root ; COMMAND=/usr/bin/apt update
+dez 19 19:59:07 Amethyst sudo[4323]: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0)
+dez 19 19:59:13 Amethyst sudo[4323]: pam_unix(sudo:session): session closed for user root
+dez 19 19:59:22 Amethyst sudo[4379]:     root : TTY=pts/0 ; PWD=/opt/gerenciador-lxc ; USER=root ; COMMAND=/usr/bin/apt install ca-certificates curl
+dez 19 19:59:22 Amethyst sudo[4379]: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0)
+dez 19 19:59:22 Amethyst sudo[4379]: pam_unix(sudo:session): session closed for user root
+dez 19 19:59:34 Amethyst sudo[4408]:     root : TTY=pts/0 ; PWD=/opt/gerenciador-lxc ; USER=root ; COMMAND=/usr/bin/dpkg --configure -a
+dez 19 19:59:34 Amethyst sudo[4408]: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0)
+dez 19 19:59:49 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 19 19:59:49 Amethyst sudo[4408]: pam_unix(sudo:session): session closed for user root
+dez 19 19:59:51 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 19 19:59:51 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 19 19:59:51 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 1min 7.471s CPU time, 456.6M memory peak.
+dez 19 19:59:51 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 19 19:59:54 Amethyst node[4709]: Gerenciador de LXC em execução em HTTPS na porta 443 (mDNS: https://gerenciado-lxc.local) · HTTP comum desativado
+dez 19 20:00:53 Amethyst sudo[4823]:     root : TTY=pts/0 ; PWD=/opt/gerenciador-lxc ; USER=root ; COMMAND=/usr/bin/apt install ca-certificates curl
+dez 19 20:00:53 Amethyst sudo[4823]: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0)
+dez 19 20:00:54 Amethyst sudo[4823]: pam_unix(sudo:session): session closed for user root
+dez 19 20:01:54 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 19 20:01:57 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 19 20:01:57 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 19 20:01:57 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 12.038s CPU time, 44.6M memory peak.
+dez 19 20:01:57 Amethyst systemd[1]: Started gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 19 20:01:59 Amethyst node[5298]: Gerenciador de LXC em execução em HTTPS na porta 443 (mDNS: https://gerenciado-lxc.local) · HTTP comum desativado
+dez 19 20:05:23 Amethyst systemd[1]: Stopping gerenciador-lxc.service - Gerenciador de LXC (Painel Web)...
+dez 19 20:05:25 Amethyst systemd[1]: gerenciador-lxc.service: Deactivated successfully.
+dez 19 20:05:25 Amethyst systemd[1]: Stopped gerenciador-lxc.service - Gerenciador de LXC (Painel Web).
+dez 19 20:05:25 Amethyst systemd[1]: gerenciador-lxc.service: Consumed 4.717s CPU time, 41.3M memory peak.
+-- Boot 465c3ecf296448d5896c343b3f2801b0 -
+... [truncado: 9116 caracteres no total]
+
+[OK] Versão/Data-Root do Docker (382ms · exit=0)
+$ docker info --format {{.ServerVersion}} | {{.DockerRootDir}}
+STDOUT:
+29.10.2 | /var/lib/docker
+
+--- ARQUIVOS EM /var/log/lxc ---
+
+## samba-server.log (111962 bytes · 2026-12-19T23:07:10.336Z)
+Starting systemd-tmpfiles-setup.service - Create System Files and Directories...
+[  OK  ] Started systemd-resolved.service - Network Name Resolution.
+[  OK  ] Reached target nss-lookup.target - Host and Network Name Lookups.
+[  OK  ] Started systemd-networkd.service - Network Configuration.
+[  OK  ] Reached target network.target - Network.
+         Starting systemd-networkd-persistent-storage.service - Enable Persistent Storage in systemd-networkd...
+         Starting systemd-networkd-wait-online.service - Wait for Network to be Configured...
+[  OK  ] Finished systemd-networkd-persistent-storage.service - Enable Persistent Storage in systemd-networkd.
+[  OK  ] Finished systemd-networkd-wait-online.service - Wait for Network to be Configured.
+[  OK  ] Reached target network-online.target - Network is Online.
+[  OK  ] Finished systemd-tmpfiles-setup.service - Create System Files and Directories.
+[  OK  ] Reached target sysinit.target - System Initialization.
+[  OK  ] Started apt-daily.timer - Daily apt download activities.
+[  OK  ] Started apt-daily-upgrade.timer - Daily apt upgrade and clean activities.
+[  OK  ] Started dpkg-db-backup.timer - Daily dpkg database backup timer.
+[  OK  ] Started systemd-tmpfiles-clean.timer - Daily Cleanup of Temporary Directories.
+[  OK  ] Reached target timers.target - Timer Units.
+[  OK  ] Listening on avahi-daemon.socket - Avahi mDNS/DNS-SD Stack Activation Socket.
+[  OK  ] Listening on dbus.socket - D-Bus System Message Bus Socket.
+[  OK  ] Listening on systemd-hostnamed.socket - Hostname Service Socket.
+[  OK  ] Reached target sockets.target - Socket Units.
+[  OK  ] Reached target basic.target - Basic System.
+         Starting avahi-daemon.service - Avahi mDNS/DNS-SD Stack...
+         Starting dbus.service - D-Bus System Message Bus...
+         Starting nmbd.service - Samba NMB Daemon...
+         Starting samba-ad-dc.service - Samba AD Daemon...
+         Starting systemd-logind.service - User Login Management...
+         Starting systemd-user-sessions.service - Permit User Sessions...
+[  OK  ] Finished systemd-user-sessions.service - Permit User Sessions.
+[  OK  ] Started dbus.service - D-Bus System Message Bus.
+[  OK  ] Started console-getty.service - Console Getty.
+[  OK  ] Reached target getty.target - Login Prompts.
+[  OK  ] Started avahi-daemon.service - Avahi mDNS/DNS-SD Stack.
+[  OK  ] Started systemd-logind.service - User Login Management.
+[  OK  ] Started nmbd.service - Samba NMB Daemon.
+         Starting winbind.service - Samba Winbind Daemon...
+[  OK  ] Started winbind.service - Samba Winbind Daemon.
+         Starting smbd.service - Samba SMB Daemon...
+[  OK  ] Started smbd.service - Samba SMB Daemon.
+[  OK  ] Started sambaguard-web.service - SambaGuard Web Administration Daemon.
+[  OK  ] Reached target multi-user.target - Multi-User System.
+
+Debian GNU/Linux 13 samba-server console
+
+samba-server login:
+
+## LXC-TEST.log (21938 bytes · 2026-12-09T22:01:21.730Z)
+[  OK  ] Stopped systemd-logind.service - User Login Management.
+         Stopping systemd-user-sessions.service - Permit User Sessions...
+[  OK  ] Stopped systemd-networkd-persistent-storage.service - Enable Persistent Storage in systemd-networkd.
+[  OK  ] Stopped systemd-user-sessions.service - Permit User Sessions.
+[  OK  ] Stopped target basic.target - Basic System.
+[  OK  ] Stopped target network.target - Network.
+[  OK  ] Stopped target paths.target - Path Units.
+[  OK  ] Stopped systemd-ask-password-console.path - Dispatch Password Requests to Console Directory Watch.
+[  OK  ] Stopped systemd-ask-password-wall.path - Forward Password Requests to Wall Directory Watch.
+[  OK  ] Stopped target remote-fs.target - Remote File Systems.
+[  OK  ] Stopped target slices.target - Slice Units.
+[  OK  ] Removed slice user.slice - User and Session Slice.
+[  OK  ] Stopped target sockets.target - Socket Units.
+[  OK  ] Closed dbus.socket - D-Bus System Message Bus Socket.
+[  OK  ] Closed systemd-hostnamed.socket - Hostname Service Socket.
+[  OK  ] Stopped target sysinit.target - System Initialization.
+         Stopping systemd-networkd.service - Network Configuration...
+         Stopping systemd-resolved.service - Network Name Resolution...
+[  OK  ] Stopped systemd-tmpfiles-setup.service - Create System Files and Directories.
+[  OK  ] Stopped target local-fs.target - Local File Systems.
+[  OK  ] Stopped target local-fs-pre.target - Preparation for Local File Systems.
+         Unmounting run-lock.mount - Legacy Locks Directory /run/lock...
+         Unmounting tmp.mount - Temporary Directory /tmp...
+[  OK  ] Stopped systemd-remount-fs.service - Remount Root and Kernel File Systems.
+[  OK  ] Stopped systemd-tmpfiles-setup-dev.service - Create Static Device Nodes in /dev.
+[  OK  ] Stopped systemd-tmpfiles-setup-dev-early.service - Create Static Device Nodes in /dev gracefully.
+[  OK  ] Stopped systemd-networkd.service - Network Configuration.
+[  OK  ] Stopped systemd-resolved.service - Network Name Resolution.
+[  OK  ] Stopped target network-pre.target - Preparation for Network.
+[  OK  ] Closed systemd-networkd.socket - Network Service Netlink Socket.
+[  OK  ] Stopped systemd-network-generator.service - Generate Network Units from Kernel Command Line.
+[  OK  ] Stopped systemd-sysctl.service - Apply Kernel Variables.
+[  OK  ] Unmounted run-lock.mount - Legacy Locks Directory /run/lock.
+[  OK  ] Unmounted tmp.mount - Temporary Directory /tmp.
+[  OK  ] Stopped target swap.target - Swaps.
+[  OK  ] Reached target shutdown.target - System Shutdown.
+[  OK  ] Reached target umount.target - Unmount All Filesystems.
+[  OK  ] Reached target final.target - Late Shutdown Services.
+[  OK  ] Finished systemd-halt.service - System Halt.
+[  OK  ] Reached target halt.target - System Halt.
+Sending SIGTERM to remaining processes...
+Sending SIGKILL to remaining processes...
+All filesystems, swaps, loop devices, MD devices and DM devices detached.
+Halting system.
+
+--- ÚLTIMOS 80 EVENTOS DO PAINEL ---
+[2026-12-20T12:29:00.624Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (57ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 57ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:00.744Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (34ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 34ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:00.790Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (94ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:29:00.853Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (35ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 35ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:14.509Z] [INFO] [auth] (POST /api/auth/ws-ticket) POST /api/auth/ws-ticket -> HTTP 200 (8ms)
+  DETAILS: {"method":"POST","path":"/api/auth/ws-ticket","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:29:14.749Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (86ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 86ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:14.796Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (61ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 61ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:19.679Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (51ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 51ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:24.722Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (52ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 52ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:29.729Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (72ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 72ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:34.718Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (62ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 62ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:36.953Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (37ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 37ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:43.638Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (43ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 43ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:43.839Z] [INFO] [files] (POST /api/files/upload) POST /api/files/upload -> HTTP 201 (273ms)
+  DETAILS: {"method":"POST","path":"/api/files/upload","statusCode":201,"user":"admin","scoped":false}
+[2026-12-20T12:29:43.907Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (36ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 36ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:46.548Z] [INFO] [auth] (POST /api/auth/ws-ticket) POST /api/auth/ws-ticket -> HTTP 200 (8ms)
+  DETAILS: {"method":"POST","path":"/api/auth/ws-ticket","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:29:46.849Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (83ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 83ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:46.887Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (64ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 64ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:51.770Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (70ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 70ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:29:56.745Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (58ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 58ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:00.767Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (263ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 263ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:00.867Z] [DEBUG] [lxc] (GET /api/containers) GET /api/containers -> HTTP 200 (384ms)
+  DETAILS: {"method":"GET","path":"/api/containers","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:30:00.874Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (137ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 137ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:00.916Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (90ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 90ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:01.063Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (54ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 54ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:01.117Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (126ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:30:01.181Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (37ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 37ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:05.766Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (70ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 70ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:10.827Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (54ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 54ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:15.855Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (61ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 61ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:20.864Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (74ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 74ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:25.822Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (61ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 61ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:31.820Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (333ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 333ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:36.208Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (59ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 59ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:40.967Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (125ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 125ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:45.854Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (49ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 49ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:50.874Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (84ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 84ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:30:55.862Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (58ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 58ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:00.866Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (369ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 369ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:00.947Z] [DEBUG] [lxc] (GET /api/containers) GET /api/containers -> HTTP 200 (468ms)
+  DETAILS: {"method":"GET","path":"/api/containers","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:31:00.948Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (131ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 131ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:00.991Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (414ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 414ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:01.193Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (53ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 53ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:01.284Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (165ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:31:01.413Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (90ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 90ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:05.729Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (63ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 63ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:12.629Z] [INFO] [system] (server.start) Gerenciador de LXC iniciado em HTTPS na porta 443 (mDNS: https://gerenciado-lxc.local) · HTTP comum desativado.
+  DETAILS: {"protocol":"https","port":443,"httpDisabled":true,"node":"v20.19.2","uid":0,"mdnsUrl":"https://gerenciado-lxc.local"}
+[2026-12-20T12:31:12.688Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (256ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 256ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:13.040Z] [WARN] [auth] (POST /api/auth/ws-ticket) POST /api/auth/ws-ticket -> HTTP 401: Sessão inválida. Faça login novamente.
+  DETAILS: {"method":"POST","path":"/api/auth/ws-ticket","statusCode":401,"user":null,"scoped":null}
+[2026-12-20T12:31:26.415Z] [INFO] [auth] (POST /api/auth/login) POST /api/auth/login -> HTTP 200 (324ms)
+  DETAILS: {"method":"POST","path":"/api/auth/login","statusCode":200,"user":null,"scoped":null}
+[2026-12-20T12:31:42.170Z] [INFO] [auth] (POST /api/auth/login/verify-2fa) POST /api/auth/login/verify-2fa -> HTTP 200 (36ms)
+  DETAILS: {"method":"POST","path":"/api/auth/login/verify-2fa","statusCode":200,"user":null,"scoped":null}
+[2026-12-20T12:31:42.462Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (98ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 98ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:42.549Z] [INFO] [auth] (POST /api/auth/ws-ticket) POST /api/auth/ws-ticket -> HTTP 200 (29ms)
+  DETAILS: {"method":"POST","path":"/api/auth/ws-ticket","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:31:42.552Z] [INFO] [auth] (POST /api/auth/ws-ticket) POST /api/auth/ws-ticket -> HTTP 200 (15ms)
+  DETAILS: {"method":"POST","path":"/api/auth/ws-ticket","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:31:42.722Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (101ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 101ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:42.751Z] [DEBUG] [lxc] (GET /api/containers) GET /api/containers -> HTTP 200 (148ms)
+  DETAILS: {"method":"GET","path":"/api/containers","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:31:42.753Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (90ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 90ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:42.881Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (57ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 57ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:42.984Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (52ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 52ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:43.063Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (150ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:31:43.133Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (40ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 40ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:47.449Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (61ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 61ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:50.155Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (66ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 66ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:31:50.528Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 200 (1793ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:32:26.246Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (43ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 43ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:32:29.066Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (42ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 42ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:32:29.483Z] [INFO] [docker] (PUT /api/docker/containers/teste-docker) PUT /api/docker/containers/teste-docker -> HTTP 200 (5062ms)
+  DETAILS: {"method":"PUT","path":"/api/docker/containers/teste-docker","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:32:30.709Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (44ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 44ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:32:31.138Z] [DEBUG] [docker] (GET /api/docker/overview) GET /api/docker/overview -> HTTP 200 (1651ms)
+  DETAILS: {"method":"GET","path":"/api/docker/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:32:36.150Z] [ERROR] [docker] (dockerService.powerAction.start) Falha ao executar "start" no contêiner "teste-docker": Error response from daemon: failed to set up container networking: failed to create the macvlan port: device or resource busy
+failed to start containers: teste-docker
+[2026-12-20T12:32:36.157Z] [WARN] [docker] (POST /api/docker/containers/teste-docker/start) POST /api/docker/containers/teste-docker/start -> HTTP 400: Erro ao executar "start" no contêiner "teste-docker": Error response from daemon: failed to set up container networking: failed to create the macvlan port: device or resource busy
+failed to start containers: teste-docker
+  DETAILS: {"method":"POST","path":"/api/docker/containers/teste-docker/start","statusCode":400,"user":"admin","scoped":false}
+[2026-12-20T12:32:42.379Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (69ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 69ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:32:42.413Z] [DEBUG] [lxc] (GET /api/containers) GET /api/containers -> HTTP 200 (121ms)
+  DETAILS: {"method":"GET","path":"/api/containers","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:32:42.415Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (50ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 50ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:32:42.545Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (37ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 37ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:32:42.604Z] [DEBUG] [lxc] (GET /api/lxc/overview) GET /api/lxc/overview -> HTTP 200 (111ms)
+  DETAILS: {"method":"GET","path":"/api/lxc/overview","statusCode":200,"user":"admin","scoped":false}
+[2026-12-20T12:32:42.704Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (36ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 36ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:32:50.621Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (45ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 45ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1
+[2026-12-20T12:32:51.149Z] [INFO] [system] (diagnostics) Diagnóstico LXC/Sistema coletado (driver: lxc-legacy-cli, lxc.lxcpath: /var/lib/lxc, entradas em disco: 1).
+  DETAILS: {"lxcDriver":"lxc-legacy-cli","lxcPath":"/var/lib/lxc","isRoot":true,"lxcPathEntriesCount":1}
+[2026-12-20T12:32:57.585Z] [DEBUG] [lxc] (lxcService.listContainers) Comando concluído: lxc-ls (44ms)
+  CMD: lxc-ls -P /var/lib/lxc -f -F NAME,STATE,IPV4,AUTOSTART (exit=0, 44ms)
+  STDOUT: NAME         STATE   IPV4     AUTOSTART 
+samba-server RUNNING 10.0.5.1 1

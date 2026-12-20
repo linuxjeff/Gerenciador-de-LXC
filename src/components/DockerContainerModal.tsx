@@ -40,6 +40,7 @@ interface DockerContainerModalProps {
   errorMessage: string | null;
   onManageImages?: () => void;
   onCreateLanNetwork?: (payload: CreateDockerLanNetworkPayload) => Promise<DockerNetworkInfo>;
+  onRepairLanNetwork?: (name: string) => Promise<DockerNetworkInfo>;
   onClose: () => void;
   onCreate: (payload: CreateDockerContainerPayload) => Promise<void>;
   onUpdate: (name: string, payload: UpdateDockerContainerPayload) => Promise<void>;
@@ -99,6 +100,7 @@ export function DockerContainerModal({
   errorMessage,
   onManageImages,
   onCreateLanNetwork,
+  onRepairLanNetwork,
   onClose,
   onCreate,
   onUpdate,
@@ -231,10 +233,22 @@ export function DockerContainerModal({
   if (!isOpen) return null;
 
   const selectedNetworkInfo = networkDetails.find((n) => n.name === network) ?? null;
-  const existingLanNetworks = networkDetails.filter((n) => n.isLan);
+  const healthyLanNetworks = networkDetails.filter((n) => n.isLan && !n.parentMasterBridge);
+  const brokenLanNetwork =
+    networkDetails.find(
+      (n) => n.isLan && Boolean(n.parentMasterBridge) && n.name === network
+    ) ??
+    networkDetails.find(
+      (n) =>
+        n.isLan &&
+        Boolean(n.parentMasterBridge) &&
+        n.name === lanSuggestion?.brokenLanNetworkName
+    ) ??
+    networkDetails.find((n) => n.isLan && Boolean(n.parentMasterBridge)) ??
+    null;
   const primaryLanNetwork =
-    existingLanNetworks.find((n) => n.name === lanSuggestion?.existingLanNetworkName) ??
-    existingLanNetworks[0] ??
+    healthyLanNetworks.find((n) => n.name === lanSuggestion?.existingLanNetworkName) ??
+    healthyLanNetworks[0] ??
     null;
   const isLanNetworkSelected = Boolean(selectedNetworkInfo?.isLan);
   const staticIpDisabled =
@@ -287,6 +301,25 @@ export function DockerContainerModal({
       setNetwork(primaryLanNetwork.name);
       if (!staticIpv4.trim() && lanSuggestion?.suggestedContainerIp) {
         setStaticIpv4(lanSuggestion.suggestedContainerIp);
+      }
+      return;
+    }
+    if (brokenLanNetwork && onRepairLanNetwork) {
+      setIsCreatingLanNet(true);
+      try {
+        const repaired = await onRepairLanNetwork(brokenLanNetwork.name);
+        setNetwork(repaired.name);
+        if (!staticIpv4.trim() && lanSuggestion?.suggestedContainerIp) {
+          setStaticIpv4(lanSuggestion.suggestedContainerIp);
+        }
+      } catch (error) {
+        setLocalError(
+          error instanceof Error
+            ? error.message
+            : 'Não foi possível corrigir a rede LAN do servidor.'
+        );
+      } finally {
+        setIsCreatingLanNet(false);
       }
       return;
     }
@@ -1082,20 +1115,29 @@ export function DockerContainerModal({
             {activeTab === 'network' && (
               <div className="space-y-5">
                 {lanSuggestion && (
-                  <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div
+                    className={`p-3.5 rounded-lg border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                      brokenLanNetwork && !primaryLanNetwork
+                        ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900'
+                        : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
                     <div className="space-y-0.5 min-w-0">
                       <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                         IP na rede do servidor ({lanSuggestion.parentInterface} ·{' '}
                         <span className="font-mono">{lanSuggestion.subnet}</span>)
                       </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {primaryLanNetwork
-                          ? `Use a rede LAN "${primaryLanNetwork.name}" (${primaryLanNetwork.driver}) para dar um IP próprio da rede local a este contêiner.`
-                          : `A rede "bridge" padrão do Docker não aceita IP da sua LAN. Crie a rede "${lanSuggestion.suggestedNetworkName}" (macvlan em ${lanSuggestion.parentInterface}) para atribuir IPs da faixa ${lanSuggestion.subnet}.`}
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                        {brokenLanNetwork && !primaryLanNetwork
+                          ? `A rede "${brokenLanNetwork.name}" aponta para "${brokenLanNetwork.parentInterface}", que é porta da bridge "${brokenLanNetwork.parentMasterBridge}" (causa erro "device or resource busy" no kernel). Corrija para apontar para "${brokenLanNetwork.parentMasterBridge}".`
+                          : primaryLanNetwork
+                            ? `Use a rede LAN "${primaryLanNetwork.name}" (${primaryLanNetwork.driver} em ${primaryLanNetwork.parentInterface ?? lanSuggestion.parentInterface}) para dar um IP próprio da rede local a este contêiner.`
+                            : `A rede "bridge" padrão do Docker não aceita IP da sua LAN. Crie a rede "${lanSuggestion.suggestedNetworkName}" (macvlan em ${lanSuggestion.parentInterface}) para atribuir IPs da faixa ${lanSuggestion.subnet}.`}
                       </p>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      {!isLanNetworkSelected && (primaryLanNetwork || onCreateLanNetwork) && (
+                      {(brokenLanNetwork && !primaryLanNetwork && onRepairLanNetwork) ||
+                      (!isLanNetworkSelected && (primaryLanNetwork || onCreateLanNetwork)) ? (
                         <button
                           type="button"
                           disabled={isCreatingLanNet || isSubmitting}
@@ -1103,13 +1145,18 @@ export function DockerContainerModal({
                           className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-md transition-colors whitespace-nowrap disabled:opacity-50"
                         >
                           {isCreatingLanNet
-                            ? 'Criando rede LAN...'
-                            : primaryLanNetwork
-                              ? `Usar ${primaryLanNetwork.name}`
-                              : `Criar ${lanSuggestion.suggestedNetworkName} e usar`}
+                            ? brokenLanNetwork && !primaryLanNetwork
+                              ? 'Corrigindo rede LAN...'
+                              : 'Criando rede LAN...'
+                            : brokenLanNetwork && !primaryLanNetwork
+                              ? `Corrigir ${brokenLanNetwork.name} → ${brokenLanNetwork.parentMasterBridge}`
+                              : primaryLanNetwork
+                                ? `Usar ${primaryLanNetwork.name}`
+                                : `Criar ${lanSuggestion.suggestedNetworkName} e usar`}
                         </button>
-                      )}
+                      ) : null}
                       {isLanNetworkSelected &&
+                        !selectedNetworkInfo?.parentMasterBridge &&
                         lanSuggestion.suggestedContainerIp &&
                         staticIpv4.trim() !== lanSuggestion.suggestedContainerIp && (
                           <button
@@ -1160,7 +1207,9 @@ export function DockerContainerModal({
                         const info = networkDetails.find((n) => n.name === net);
                         let label = net;
                         if (info?.isLan) {
-                          label = `${net} — LAN ${info.driver}${info.subnet ? ` (${info.subnet})` : ''}`;
+                          label = info.parentMasterBridge
+                            ? `${net} — LAN ${info.driver} (conflito em ${info.parentInterface} → corrigir para ${info.parentMasterBridge})`
+                            : `${net} — LAN ${info.driver}${info.subnet ? ` (${info.subnet})` : ''}`;
                         } else if (net === 'bridge') {
                           label = 'bridge — NAT interno Docker';
                         } else if (net === 'host') {

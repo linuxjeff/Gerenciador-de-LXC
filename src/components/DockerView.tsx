@@ -128,6 +128,7 @@ export function DockerView({
   const [isCreatingNetwork, setIsCreatingNetwork] = useState(false);
   const [confirmDeleteNetName, setConfirmDeleteNetName] = useState<string | null>(null);
   const [deletingNetName, setDeletingNetName] = useState<string | null>(null);
+  const [repairingNetName, setRepairingNetName] = useState<string | null>(null);
 
   const [copiedCmd, setCopiedCmd] = useState(false);
 
@@ -345,6 +346,27 @@ export function DockerView({
       );
     } finally {
       setDeletingNetName(null);
+    }
+  };
+
+  const handleRepairLanNetwork = async (name: string): Promise<DockerNetworkInfo> => {
+    setRepairingNetName(name);
+    setErrorMessage(null);
+    setFeedbackMessage(null);
+    try {
+      const repaired = await lxcClient.repairDockerLanNetwork(name);
+      setFeedbackMessage(
+        `Rede LAN "${repaired.name}" corrigida para usar a interface "${repaired.parentInterface ?? 'br0'}" sem conflito no kernel.`
+      );
+      await loadOverview(true);
+      return repaired;
+    } catch (error) {
+      const msg =
+        error instanceof Error ? error.message : `Erro ao corrigir rede LAN "${name}".`;
+      setErrorMessage(msg);
+      throw error;
+    } finally {
+      setRepairingNetName(null);
     }
   };
 
@@ -1194,8 +1216,17 @@ export function DockerView({
                           <td className="py-3 px-3 font-mono text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                             <div>{net.driver}</div>
                             {net.parentInterface && (
-                              <div className="text-[11px] text-slate-400">
+                              <div
+                                className={`text-[11px] ${
+                                  net.parentMasterBridge
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : 'text-slate-400'
+                                }`}
+                              >
                                 pai: {net.parentInterface}
+                                {net.parentMasterBridge
+                                  ? ` (porta de ${net.parentMasterBridge} — conflito)`
+                                  : ''}
                               </div>
                             )}
                           </td>
@@ -1232,20 +1263,40 @@ export function DockerView({
                                   </button>
                                 </div>
                               ) : (
-                                <button
-                                  type="button"
-                                  disabled={net.containersCount > 0}
-                                  onClick={() => setConfirmDeleteNetName(net.name)}
-                                  title={
-                                    net.containersCount > 0
-                                      ? 'Desconecte ou remova os contêineres desta rede primeiro'
-                                      : 'Remover rede Docker'
-                                  }
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-rose-700 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 rounded-md disabled:opacity-35"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                  <span>Remover</span>
-                                </button>
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  {net.parentMasterBridge && (
+                                    <button
+                                      type="button"
+                                      disabled={repairingNetName === net.name}
+                                      onClick={() => void handleRepairLanNetwork(net.name)}
+                                      title={`Recriar rede apontando para a bridge ${net.parentMasterBridge} para eliminar o erro "device or resource busy"`}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-amber-900 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/60 border border-amber-300 dark:border-amber-800 rounded-md disabled:opacity-50"
+                                    >
+                                      <RotateCw
+                                        className={`w-3 h-3 ${repairingNetName === net.name ? 'animate-spin' : ''}`}
+                                      />
+                                      <span>
+                                        {repairingNetName === net.name
+                                          ? 'Corrigindo...'
+                                          : `Corrigir → ${net.parentMasterBridge}`}
+                                      </span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={net.containersCount > 0 || repairingNetName === net.name}
+                                    onClick={() => setConfirmDeleteNetName(net.name)}
+                                    title={
+                                      net.containersCount > 0
+                                        ? 'Desconecte ou remova os contêineres desta rede primeiro'
+                                        : 'Remover rede Docker'
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-rose-700 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 rounded-md disabled:opacity-35"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    <span>Remover</span>
+                                  </button>
+                                </div>
                               )
                             ) : (
                               <span className="text-[11px] text-slate-400">Somente leitura</span>
@@ -1329,10 +1380,17 @@ export function DockerView({
                   className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-60"
                 >
                   {lanSuggestion.availableInterfaces.map((iface) => (
-                    <option key={iface.name} value={iface.name}>
+                    <option
+                      key={iface.name}
+                      value={iface.name}
+                      disabled={Boolean(iface.masterBridge)}
+                    >
                       {iface.name}
                       {iface.ipv4Cidr ? ` · ${iface.ipv4Cidr}` : ''}
                       {iface.isDefaultRoute ? ' (Rota padrão)' : ''}
+                      {iface.masterBridge
+                        ? ` (porta da bridge ${iface.masterBridge} — use ${iface.masterBridge})`
+                        : ''}
                     </option>
                   ))}
                 </select>
@@ -1823,6 +1881,7 @@ export function DockerView({
         errorMessage={modalError}
         onManageImages={onOpenImagesTab}
         onCreateLanNetwork={permissions.dockerManage ? handleCreateLanNetwork : undefined}
+        onRepairLanNetwork={permissions.dockerManage ? handleRepairLanNetwork : undefined}
         onClose={() => {
           if (!isSubmittingModal) {
             setIsModalOpen(false);

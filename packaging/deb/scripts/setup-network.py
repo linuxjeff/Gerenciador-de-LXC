@@ -842,7 +842,7 @@ def build_default_config(interfaces: List[Dict[str, Any]]) -> Dict[str, Any]:
         },
         "macvlan": {
             "enabled": True,
-            "parentInterface": uplink,
+            "parentInterface": detected_bridge_name if (is_wired_uplink or detected_bridge_name in {i["name"] for i in interfaces}) else uplink,
             "mode": "bridge",
             "hostShimEnabled": False,
             "hostShimName": "macvlan-host",
@@ -1192,13 +1192,38 @@ def ensure_docker_macvlan_network(
         )
         return
 
+    # Linux kernel rejects macvlan/ipvlan on a NIC enslaved to a bridge (EBUSY).
+    # Redirect to the bridge master (e.g. enp3s0f0 -> br0).
+    master_link = f"/sys/class/net/{parent}/master"
+    if os.path.islink(master_link):
+        master_bridge = os.path.basename(os.path.realpath(master_link))
+        if master_bridge and master_bridge in by_name:
+            actions.append(
+                f"Docker macvlan: interface '{parent}' e porta da bridge '{master_bridge}'; usando '{master_bridge}' como interface pai."
+            )
+            parent = master_bridge
+
     net_name = mv["dockerMacvlanName"]
     existing = inspect_docker_network(net_name)
     if existing:
-        actions.append(
-            f"Rede Docker macvlan '{net_name}' ja existe (parent={existing.get('Options', {}).get('parent', '?')})."
-        )
-        return
+        existing_parent = existing.get("Options", {}).get("parent", "")
+        existing_master = f"/sys/class/net/{existing_parent}/master" if existing_parent else ""
+        if existing_parent and os.path.islink(existing_master):
+            fixed_parent = os.path.basename(os.path.realpath(existing_master))
+            containers_map = existing.get("Containers") or {}
+            if not containers_map and fixed_parent in by_name:
+                rm_rc, _, _ = run_cmd(["docker", "network", "rm", net_name], timeout=15)
+                if rm_rc == 0:
+                    actions.append(
+                        f"Rede Docker macvlan '{net_name}' antiga (parent={existing_parent}, porta de {fixed_parent}) removida para recriacao correta em '{fixed_parent}'."
+                    )
+                    parent = fixed_parent
+                    existing = None
+        if existing:
+            actions.append(
+                f"Rede Docker macvlan '{net_name}' ja existe (parent={existing.get('Options', {}).get('parent', '?')})."
+            )
+            return
 
     cmd = [
         "docker",
