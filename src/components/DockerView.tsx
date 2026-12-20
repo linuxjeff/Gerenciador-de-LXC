@@ -227,6 +227,7 @@ export function DockerView({
       setErrorMessage(
         error instanceof Error ? error.message : `Falha ao executar "${action}" em "${name}".`
       );
+      void loadOverview(true);
     } finally {
       setBusyMap((prev) => {
         const next = { ...prev };

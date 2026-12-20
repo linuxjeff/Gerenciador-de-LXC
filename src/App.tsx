@@ -129,6 +129,7 @@ export default function App() {
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
   const [isTwoFactorOpen, setIsTwoFactorOpen] = useState(false);
   const [isSnoozingTwoFactor, setIsSnoozingTwoFactor] = useState(false);
+  const [globalActionError, setGlobalActionError] = useState<string | null>(null);
 
   const lastInteractionAtRef = useRef<number>(Date.now());
   const lastPingAtRef = useRef<number>(Date.now());
@@ -237,6 +238,7 @@ export default function App() {
     setHostMetrics(null);
     setContainers([]);
     setLxcRefreshToken(0);
+    setGlobalActionError(null);
     if (notice) {
       setSessionNotice(notice);
     }
@@ -312,7 +314,25 @@ export default function App() {
         .then((res) => {
           lastPingAtRef.current = Date.now();
           if (res.user) {
-            setAuthUser(res.user);
+            setAuthUser((prev) => {
+              if (!prev) return res.user;
+              const prevPolicy = prev.effectiveSessionPolicy;
+              const nextPolicy = res.user.effectiveSessionPolicy;
+              if (
+                prev.id === res.user.id &&
+                prev.passwordChangeRequired === res.user.passwordChangeRequired &&
+                prev.twoFactorEnabled === res.user.twoFactorEnabled &&
+                prev.twoFactorRemindAfter === res.user.twoFactorRemindAfter &&
+                prev.activeSessionsCount === res.user.activeSessionsCount &&
+                prevPolicy.sessionIdleTimeoutMinutes === nextPolicy.sessionIdleTimeoutMinutes &&
+                prevPolicy.maxConcurrentSessions === nextPolicy.maxConcurrentSessions &&
+                prevPolicy.idleTimeoutIsCustom === nextPolicy.idleTimeoutIsCustom &&
+                prevPolicy.maxConcurrentIsCustom === nextPolicy.maxConcurrentIsCustom
+              ) {
+                return prev;
+              }
+              return res.user;
+            });
           }
         })
         .catch(() => {
@@ -590,34 +610,47 @@ export default function App() {
     }
   }, [authUser, activeSection]);
 
+  const authUserId = authUser?.id ?? null;
+  const authPasswordChangeRequired = Boolean(authUser?.passwordChangeRequired);
+  const authFirstAllowedContainer = authUser?.allowedContainers?.[0] ?? null;
+  const authIsScoped = authUser ? authUser.allowedContainers !== null : false;
+  const canLoadContainersList = Boolean(
+    authUser &&
+      (authUser.permissions.containersView ||
+        authUser.permissions.filesRead ||
+        authUser.permissions.firewallView ||
+        authUser.permissions.usersManage)
+  );
+  const canLoadEnvOptions = Boolean(authUser?.permissions.containersView);
+  const canViewHostMetrics = Boolean(authUser?.permissions.hostView);
+
   useEffect(() => {
-    if (!authUser || authUser.passwordChangeRequired) return;
-    if (authUser.allowedContainers !== null) {
+    if (!authUserId || authPasswordChangeRequired) return;
+    if (authIsScoped) {
       setFileTarget('container');
-      setFileContainerName((prev) => prev ?? authUser.allowedContainers?.[0] ?? null);
+      setFileContainerName((prev) => prev ?? authFirstAllowedContainer);
     }
-    if (
-      authUser.permissions.containersView ||
-      authUser.permissions.filesRead ||
-      authUser.permissions.firewallView ||
-      authUser.permissions.usersManage
-    ) {
+    if (canLoadContainersList) {
       void loadContainers();
     } else {
       setContainers([]);
     }
-    if (authUser.permissions.containersView) {
+    if (canLoadEnvOptions) {
       void loadEnvironmentOptions();
     }
-  }, [authUser, loadContainers, loadEnvironmentOptions]);
+  }, [
+    authUserId,
+    authPasswordChangeRequired,
+    authIsScoped,
+    authFirstAllowedContainer,
+    canLoadContainersList,
+    canLoadEnvOptions,
+    loadContainers,
+    loadEnvironmentOptions,
+  ]);
 
   useEffect(() => {
-    if (
-      !authUser ||
-      authUser.passwordChangeRequired ||
-      activeSection !== 'server' ||
-      !authUser.permissions.hostView
-    ) {
+    if (!authUserId || authPasswordChangeRequired || activeSection !== 'server' || !canViewHostMetrics) {
       return;
     }
     void loadHostMetrics(Boolean(hostMetrics));
@@ -628,7 +661,7 @@ export default function App() {
     }, hostPollMs);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authUser, activeSection, hostPollMs, loadHostMetrics]);
+  }, [authUserId, authPasswordChangeRequired, activeSection, canViewHostMetrics, hostPollMs, loadHostMetrics]);
 
   const runContainerAction = async (
     name: string,
@@ -668,6 +701,15 @@ export default function App() {
         return next;
       });
     }
+  };
+
+  const handleSafeStartContainer = (name: string) => {
+    setGlobalActionError(null);
+    void runContainerAction(name, 'start').catch((error) => {
+      setGlobalActionError(
+        error instanceof Error ? error.message : `Não foi possível iniciar o contêiner "${name}".`
+      );
+    });
   };
 
   const handleCreateContainer = async (payload: CreateContainerPayload) => {
@@ -874,6 +916,18 @@ export default function App() {
         </header>
 
         <main className="flex-1 px-4 sm:px-6 py-6 max-w-7xl w-full mx-auto">
+          {globalActionError && (
+            <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+              <span>{globalActionError}</span>
+              <button
+                type="button"
+                onClick={() => setGlobalActionError(null)}
+                className="text-xs font-medium underline hover:no-underline shrink-0"
+              >
+                Fechar
+              </button>
+            </div>
+          )}
           {shouldShowTwoFactorBanner && (
             <TwoFactorReminderBanner
               isSnoozing={isSnoozingTwoFactor}
@@ -968,7 +1022,7 @@ export default function App() {
                 setFileTarget(nextTarget);
                 setFileContainerName(nextContainer);
               }}
-              onStartContainer={(name) => void runContainerAction(name, 'start')}
+              onStartContainer={handleSafeStartContainer}
             />
           ) : (
             <LxcView
@@ -1079,13 +1133,13 @@ export default function App() {
       <ContainerLogsDrawer
         container={logsContainer}
         onClose={() => setLogsContainerName(null)}
-        onStartContainer={(name) => void runContainerAction(name, 'start')}
+        onStartContainer={handleSafeStartContainer}
       />
 
       <ContainerTerminalDrawer
         container={terminalContainer}
         onClose={() => setTerminalContainerName(null)}
-        onStartContainer={(name) => void runContainerAction(name, 'start')}
+        onStartContainer={handleSafeStartContainer}
       />
 
       <ChangePasswordModal

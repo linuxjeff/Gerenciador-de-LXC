@@ -783,7 +783,7 @@ export const fileService = {
     target: FileTargetKind,
     rawContainerName: string | null,
     rawFilePath: string
-  ): Promise<{ filename: string; stream: Readable; sizeBytes?: number }> {
+  ): Promise<{ filename: string; stream: Readable; sizeBytes?: number; cleanup?: () => void }> {
     const virtualPath = normalizeVirtualPath(rawFilePath, '/root');
     assertNotKernelPseudoFs(virtualPath);
     const filename = validateFilename(path.posix.basename(virtualPath));
@@ -801,10 +801,14 @@ export const fileService = {
       if (!stat.isFile()) {
         throw new FileTransferError('Somente arquivos podem ser baixados.', 400);
       }
+      const stream = fs.createReadStream(diskPath);
       return {
         filename,
-        stream: fs.createReadStream(diskPath),
+        stream,
         sizeBytes: stat.size,
+        cleanup: () => {
+          if (!stream.destroyed) stream.destroy();
+        },
       };
     };
 
@@ -843,10 +847,25 @@ export const fileService = {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 
+      child.stderr?.resume();
+      child.once('error', (err) => {
+        if (!child.stdout.destroyed) {
+          child.stdout.destroy(err);
+        }
+      });
+
       return {
         filename,
         stream: child.stdout,
         sizeBytes: Number.isFinite(sizeNum) ? sizeNum : undefined,
+        cleanup: () => {
+          if (!child.stdout.destroyed) {
+            child.stdout.destroy();
+          }
+          if (!child.killed && child.exitCode === null) {
+            child.kill('SIGTERM');
+          }
+        },
       };
     }
 

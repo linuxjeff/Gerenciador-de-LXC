@@ -292,11 +292,33 @@ function closeServerGracefully(server: http.Server | https.Server | null): Promi
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   let activeServer: http.Server | https.Server | null = null;
   let activePort = PORT;
   let tlsSwitchInProgress = false;
 
   app.use(express.json({ limit: '1mb' }));
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (err && typeof err === 'object') {
+        const bodyErr = err as { type?: string; status?: number };
+        if (bodyErr.type === 'entity.parse.failed' || bodyErr.status === 400) {
+          res.status(400).json({ error: 'Corpo JSON inválido na requisição.' });
+          return;
+        }
+        if (bodyErr.type === 'entity.too.large' || bodyErr.status === 413) {
+          res.status(413).json({ error: 'Tamanho máximo da requisição excedido.' });
+          return;
+        }
+      }
+      next(err);
+    }
+  );
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'same-origin');
@@ -1405,22 +1427,31 @@ async function startServer() {
         res.setHeader('X-Accel-Buffering', 'no');
         res.flushHeaders();
 
+        const safeWrite = (chunk: string) => {
+          if (res.writableEnded || res.destroyed) return;
+          try {
+            res.write(chunk);
+          } catch {
+            // ignore broken client socket
+          }
+        };
+
         const unsubscribe = logService.subscribeContainerLogs(
           containerName,
           context,
           (entry) => {
-            res.write(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
+            safeWrite(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
           }
         );
 
         const keepAliveTimer = setInterval(() => {
-          res.write(': keepalive\n\n');
+          safeWrite(': keepalive\n\n');
         }, 25000);
 
         req.on('close', () => {
           clearInterval(keepAliveTimer);
           unsubscribe();
-          res.end();
+          if (!res.writableEnded) res.end();
         });
       } catch (error) {
         if (error instanceof LxcValidationError) {
@@ -1969,22 +2000,31 @@ async function startServer() {
         res.setHeader('X-Accel-Buffering', 'no');
         res.flushHeaders();
 
+        const safeWrite = (chunk: string) => {
+          if (res.writableEnded || res.destroyed) return;
+          try {
+            res.write(chunk);
+          } catch {
+            // ignore broken client socket
+          }
+        };
+
         const unsubscribe = logService.subscribeDockerLogs(
           containerName,
           { isDockerCli: context.isDockerCli, isRunning: context.isRunning },
           (entry) => {
-            res.write(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
+            safeWrite(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
           }
         );
 
         const keepAliveTimer = setInterval(() => {
-          res.write(': keepalive\n\n');
+          safeWrite(': keepalive\n\n');
         }, 25000);
 
         req.on('close', () => {
           clearInterval(keepAliveTimer);
           unsubscribe();
-          res.end();
+          if (!res.writableEnded) res.end();
         });
       } catch (error) {
         if (error instanceof DockerValidationError) {
@@ -2353,10 +2393,28 @@ async function startServer() {
           res.setHeader('Content-Length', String(opened.sizeBytes));
         }
 
+        let cleanedUp = false;
+        const cleanupDownload = () => {
+          if (cleanedUp) return;
+          cleanedUp = true;
+          try {
+            opened.cleanup?.();
+          } catch {
+            // ignore cleanup errors
+          }
+        };
+
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            cleanupDownload();
+          }
+        });
+
         opened.stream.on('error', () => {
+          cleanupDownload();
           if (!res.headersSent) {
             res.status(500).json({ error: 'Erro durante a leitura do arquivo.' });
-          } else {
+          } else if (!res.writableEnded) {
             res.end();
           }
         });
@@ -2440,18 +2498,27 @@ async function startServer() {
       res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders();
 
+      const safeWrite = (chunk: string) => {
+        if (res.writableEnded || res.destroyed) return;
+        try {
+          res.write(chunk);
+        } catch {
+          // ignore broken client socket
+        }
+      };
+
       const unsubscribe = systemLogService.subscribe((entry) => {
-        res.write(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
+        safeWrite(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
       });
 
       const keepAliveTimer = setInterval(() => {
-        res.write(': keepalive\n\n');
+        safeWrite(': keepalive\n\n');
       }, 25000);
 
       req.on('close', () => {
         clearInterval(keepAliveTimer);
         unsubscribe();
-        res.end();
+        if (!res.writableEnded) res.end();
       });
     }
   );
@@ -2552,7 +2619,18 @@ async function startServer() {
                 })
               );
             } else {
-              entry.ws.send(`\r\n\x1b[31m[Sessão encerrada] ${message}\x1b[0m\r\n`);
+              entry.ws.send(
+                JSON.stringify({
+                  type: 'output',
+                  data: `\r\n\x1b[31m[Sessão encerrada] ${message}\x1b[0m\r\n`,
+                })
+              );
+              entry.ws.send(
+                JSON.stringify({
+                  type: 'error',
+                  message,
+                })
+              );
             }
           }
           entry.ws.close(closeCode, code);
@@ -2733,7 +2811,14 @@ async function startServer() {
       }
 
       if (dockerMatch) {
-        const dockerName = decodeURIComponent(dockerMatch[1]);
+        let dockerName: string;
+        try {
+          dockerName = decodeURIComponent(dockerMatch[1]);
+        } catch {
+          socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+          socket.destroy();
+          return;
+        }
         terminalWss.handleUpgrade(req, socket, head, (ws) => {
           trackSessionSocket(connectedJti, {
             ws,
@@ -2745,7 +2830,14 @@ async function startServer() {
         return;
       }
 
-      const containerName = decodeURIComponent(containerMatch![1]);
+      let containerName: string;
+      try {
+        containerName = decodeURIComponent(containerMatch![1]);
+      } catch {
+        socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       if (!canAccessContainer(authedUser, containerName)) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();

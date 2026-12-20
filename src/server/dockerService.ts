@@ -1255,7 +1255,9 @@ async function unmountLoopIfPresent(dataPath: string): Promise<void> {
 function validateNetworkAndStaticIp(
   network: string,
   staticIpv4: string | null,
-  networkDetails: DockerNetworkInfo[]
+  networkDetails: DockerNetworkInfo[],
+  existingContainers: DockerContainer[] = [],
+  excludeContainerName?: string
 ): DockerNetworkInfo | null {
   const netInfo = networkDetails.find((n) => n.name === network) ?? null;
   if (!staticIpv4) return netInfo;
@@ -1285,6 +1287,20 @@ function validateNetworkAndStaticIp(
     throw new DockerValidationError(
       `O IP ${staticIpv4} coincide com o gateway da rede "${network}". Escolha outro endereço livre.`,
       400
+    );
+  }
+
+  const conflict = existingContainers.find((c) => {
+    if (excludeContainerName && c.name.toLowerCase() === excludeContainerName.toLowerCase()) {
+      return false;
+    }
+    if (c.network !== network) return false;
+    return c.staticIpv4 === staticIpv4 || c.ipv4 === staticIpv4;
+  });
+  if (conflict) {
+    throw new DockerValidationError(
+      `O IP ${staticIpv4} já está em uso pelo contêiner Docker "${conflict.name}" na rede "${network}". Escolha outro endereço livre.`,
+      409
     );
   }
 
@@ -2926,7 +2942,16 @@ export const dockerService = {
       env.driver === 'docker-cli'
         ? (await listRealDockerNetworksDetailed()).networkDetails
         : state.sandboxNetworks;
-    const networkInfo = validateNetworkAndStaticIp(network, staticIpv4, currentNetworks);
+    const currentContainers =
+      env.driver === 'docker-cli'
+        ? await listRealDockerContainers(state)
+        : state.sandboxContainers;
+    const networkInfo = validateNetworkAndStaticIp(
+      network,
+      staticIpv4,
+      currentNetworks,
+      currentContainers
+    );
 
     if (env.driver === 'docker-cli') {
       if (networkInfo?.isLan && networkInfo.parentMasterBridge) {
@@ -3420,7 +3445,13 @@ export const dockerService = {
         ? validateEnvVars(payload.environmentVars)
         : existing.environmentVars;
 
-    const networkInfo = validateNetworkAndStaticIp(network, staticIpv4, overview.networkDetails);
+    const networkInfo = validateNetworkAndStaticIp(
+      network,
+      staticIpv4,
+      overview.networkDetails,
+      overview.containers,
+      name
+    );
 
     if (env.driver === 'docker-cli') {
       const state = readStateFile();
