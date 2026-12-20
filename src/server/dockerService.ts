@@ -716,28 +716,96 @@ function splitCommandArgs(raw: string): string[] {
   }
   const tokens: string[] = [];
   let current = '';
+  let hasToken = false;
   let quote: '"' | "'" | null = null;
   for (let i = 0; i < trimmed.length; i += 1) {
     const ch = trimmed[i];
-    if (quote) {
-      if (ch === quote) {
+    if (quote === "'") {
+      if (ch === "'") {
         quote = null;
       } else {
         current += ch;
       }
+    } else if (quote === '"') {
+      if (ch === '\\' && i + 1 < trimmed.length && (trimmed[i + 1] === '"' || trimmed[i + 1] === '\\')) {
+        i += 1;
+        current += trimmed[i];
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+    } else if (ch === '\\' && i + 1 < trimmed.length) {
+      i += 1;
+      current += trimmed[i];
+      hasToken = true;
     } else if (ch === '"' || ch === "'") {
       quote = ch;
+      hasToken = true;
     } else if (/\s/.test(ch)) {
-      if (current) {
+      if (hasToken) {
         tokens.push(current);
         current = '';
+        hasToken = false;
       }
     } else {
       current += ch;
+      hasToken = true;
     }
   }
-  if (current) tokens.push(current);
+  if (hasToken) tokens.push(current);
   return tokens;
+}
+
+function formatCommandArgs(argv: string[]): string {
+  return argv
+    .map((arg) => {
+      if (arg === '') return '""';
+      if (/^[a-zA-Z0-9._/:=@+,-]+$/.test(arg)) return arg;
+      return `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    })
+    .join(' ');
+}
+
+function commandArraysEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+async function getImageDefaultCmd(image: string): Promise<string[] | null> {
+  if (!image.trim()) return null;
+  const res = await execCmd(
+    'docker',
+    ['image', 'inspect', '--format', '{{json .Config.Cmd}}', image],
+    5000
+  );
+  if (!res.ok) return null;
+  try {
+    const parsed = JSON.parse(res.stdout.trim());
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((item) => typeof item === 'string')) {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function isCorruptedUnquotedCmd(
+  actualCmd: string[] | null | undefined,
+  imageDefaultCmd: string[] | null
+): boolean {
+  if (!actualCmd || actualCmd.length === 0 || !imageDefaultCmd || imageDefaultCmd.length === 0) {
+    return false;
+  }
+  if (commandArraysEqual(actualCmd, imageDefaultCmd)) {
+    return false;
+  }
+  const unquotedBroken = splitCommandArgs(imageDefaultCmd.join(' '));
+  return commandArraysEqual(actualCmd, unquotedBroken);
 }
 
 function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
@@ -1747,7 +1815,7 @@ async function listRealDockerContainers(stateFile: StoredDockerStateFile): Promi
       staticIpv4,
       network: normalizedNetwork,
       restartPolicy,
-      command: Array.isArray(item.Config?.Cmd) ? item.Config!.Cmd!.join(' ') : '',
+      command: Array.isArray(item.Config?.Cmd) ? formatCommandArgs(item.Config!.Cmd!) : '',
       keepInteractiveTty,
       exitCode,
       stateError,
@@ -3062,18 +3130,23 @@ export const dockerService = {
     if (env.driver === 'docker-cli') {
       const state = readStateFile();
       let repairedNetworkName: string | null = null;
+      let repairedCorruptedCmd = false;
       if (action === 'start' || action === 'restart') {
         await ensureContainerLoopVolumeMounted(name, state);
 
-        // Proactive auto-repair: if this container is attached to a macvlan/ipvlan
-        // network whose parentInterface is enslaved to a Linux bridge (e.g. enp3s0f0 -> br0),
-        // repair the network BEFORE starting so Linux kernel won't reject with EBUSY.
-        const netModeRes = await execCmd(
-          'docker',
-          ['inspect', '--format', '{{.HostConfig.NetworkMode}}', name],
-          5000
-        );
-        const containerNetName = netModeRes.ok ? netModeRes.stdout.trim() : '';
+        // Single inspect to check both bridge-slave LAN networks and any previously corrupted unquoted Cmd
+        const inspectRes = await execCmd('docker', ['inspect', name], 8000);
+        let inspectedItem: DockerInspectRaw | null = null;
+        if (inspectRes.ok) {
+          try {
+            const parsed = JSON.parse(inspectRes.stdout) as DockerInspectRaw[];
+            inspectedItem = parsed[0] ?? null;
+          } catch {
+            inspectedItem = null;
+          }
+        }
+
+        const containerNetName = inspectedItem?.HostConfig?.NetworkMode?.trim() || '';
         if (containerNetName && !BUILTIN_DOCKER_NETWORKS.has(containerNetName)) {
           const netList = await listRealDockerNetworksDetailed();
           const netObj = netList.networkDetails.find((n) => n.name === containerNetName);
@@ -3082,56 +3155,98 @@ export const dockerService = {
             repairedNetworkName = containerNetName;
           }
         }
+
+        const containerImage = inspectedItem?.Config?.Image || '';
+        const containerCmd = inspectedItem?.Config?.Cmd;
+        if (containerImage && Array.isArray(containerCmd) && containerCmd.length > 0) {
+          const imageDefaultCmd = await getImageDefaultCmd(containerImage);
+          if (isCorruptedUnquotedCmd(containerCmd, imageDefaultCmd)) {
+            repairedCorruptedCmd = true;
+            systemLogService.record({
+              level: 'warn',
+              category: 'docker',
+              source: `dockerService.powerAction.${action}`,
+              message: `Comando corrompido por aspas ausentes detectado em "${name}" (${containerCmd.join(' ')}); recriando contêiner automaticamente com o CMD padrão da imagem "${containerImage}".`,
+            });
+          }
+        }
       }
 
-      let res = await execCmd('docker', [action, name], 30000);
-
-      // If the network was just recreated in-place and Docker still references the old network ID
-      // inside a stopped container's HostConfig, seamlessly recreate the container keeping its data.
-      if (
-        !res.ok &&
-        (action === 'start' || action === 'restart') &&
-        (repairedNetworkName || /network\s+[a-f0-9]+\s+not found/i.test(res.stderr))
-      ) {
+      const recreateExistingContainer = async (
+        clearCorruptedCmd: boolean
+      ): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
         const preList = await listRealDockerContainers(state);
         const targetCt = preList.find((c) => c.name === name);
-        if (targetCt) {
-          const refreshedNets = (await listRealDockerNetworksDetailed()).networkDetails;
-          const targetNetInfo = refreshedNets.find((n) => n.name === targetCt.network) ?? null;
-          const cpu = parseCpuLimit(targetCt.cpuLimit);
-          const memory = parseMemoryBytes(targetCt.memoryLimit, false, 'RAM');
-          const swap = parseMemoryBytes(targetCt.swapLimit, true, 'Swap');
-          const disk = parseDiskQuota(targetCt.diskQuota);
+        if (!targetCt) {
+          return { ok: false, stdout: '', stderr: `Contêiner "${name}" não encontrado para recriação.` };
+        }
+        const refreshedNets = (await listRealDockerNetworksDetailed()).networkDetails;
+        const targetNetInfo = refreshedNets.find((n) => n.name === targetCt.network) ?? null;
+        const cpu = parseCpuLimit(targetCt.cpuLimit);
+        const memory = parseMemoryBytes(targetCt.memoryLimit, false, 'RAM');
+        const swap = parseMemoryBytes(targetCt.swapLimit, true, 'Swap');
+        const disk = parseDiskQuota(targetCt.diskQuota);
 
-          await execCmd('docker', ['rm', '-f', name], 15000);
-          const runArgs = buildRunArgs(
-            name,
-            {
-              image: targetCt.image,
-              restartPolicy: targetCt.restartPolicy,
-              command: targetCt.command,
-              keepInteractiveTty: Boolean(targetCt.keepInteractiveTty),
-              cpuNumeric: cpu.numeric,
-              cpuWeight: targetCt.cpuWeight,
-              cpusetCpus: targetCt.cpusetCpus,
-              memoryBytes: memory.bytes,
-              swapBytes: swap.bytes,
-              pidsLimit: targetCt.pidsLimit,
-              ioWeight: targetCt.ioWeight,
-              dataPath: targetCt.dataPath,
-              dataMountTarget: targetCt.dataMountTarget,
-              diskQuotaGb: disk.gb,
-              diskQuotaMode: targetCt.diskQuotaMode,
-              mounts: targetCt.mounts,
-              network: targetCt.network,
-              networkInfo: targetNetInfo,
-              staticIpv4: targetCt.staticIpv4 ?? null,
-              ports: targetCt.ports,
-              environmentVars: targetCt.environmentVars,
-            },
-            'run'
-          );
-          res = await execDockerWithCgroupFallback(runArgs, 60000);
+        let effectiveCommand = targetCt.command;
+        if (clearCorruptedCmd) {
+          effectiveCommand = '';
+        } else {
+          const imageDefaultCmd = await getImageDefaultCmd(targetCt.image);
+          const parsedCmd = splitCommandArgs(targetCt.command);
+          if (
+            imageDefaultCmd &&
+            (commandArraysEqual(parsedCmd, imageDefaultCmd) ||
+              isCorruptedUnquotedCmd(parsedCmd, imageDefaultCmd))
+          ) {
+            effectiveCommand = '';
+          }
+        }
+
+        await execCmd('docker', ['rm', '-f', name], 15000);
+        const runArgs = buildRunArgs(
+          name,
+          {
+            image: targetCt.image,
+            restartPolicy: targetCt.restartPolicy,
+            command: effectiveCommand,
+            keepInteractiveTty: Boolean(targetCt.keepInteractiveTty),
+            cpuNumeric: cpu.numeric,
+            cpuWeight: targetCt.cpuWeight,
+            cpusetCpus: targetCt.cpusetCpus,
+            memoryBytes: memory.bytes,
+            swapBytes: swap.bytes,
+            pidsLimit: targetCt.pidsLimit,
+            ioWeight: targetCt.ioWeight,
+            dataPath: targetCt.dataPath,
+            dataMountTarget: targetCt.dataMountTarget,
+            diskQuotaGb: disk.gb,
+            diskQuotaMode: targetCt.diskQuotaMode,
+            mounts: targetCt.mounts,
+            network: targetCt.network,
+            networkInfo: targetNetInfo,
+            staticIpv4: targetCt.staticIpv4 ?? null,
+            ports: targetCt.ports,
+            environmentVars: targetCt.environmentVars,
+          },
+          'run'
+        );
+        return execDockerWithCgroupFallback(runArgs, 60000);
+      };
+
+      let res: { ok: boolean; stdout: string; stderr: string };
+      if (repairedCorruptedCmd && (action === 'start' || action === 'restart')) {
+        res = await recreateExistingContainer(true);
+      } else {
+        res = await execCmd('docker', [action, name], 30000);
+
+        // If the network was just recreated in-place and Docker still references the old network ID
+        // inside a stopped container's HostConfig, seamlessly recreate the container keeping its data.
+        if (
+          !res.ok &&
+          (action === 'start' || action === 'restart') &&
+          (repairedNetworkName || /network\s+[a-f0-9]+\s+not found/i.test(res.stderr))
+        ) {
+          res = await recreateExistingContainer(false);
         }
       }
 
@@ -3154,10 +3269,17 @@ export const dockerService = {
           400
         );
       }
+      const repairNotes: string[] = [];
+      if (repairedNetworkName) {
+        repairNotes.push(`rede "${repairedNetworkName}" reparada automaticamente`);
+      }
+      if (repairedCorruptedCmd) {
+        repairNotes.push('comando padrão da imagem restaurado automaticamente');
+      }
       logService.recordDockerLifecycleEvent(
         name,
         'system',
-        `[docker] Ação "${action}" executada em "${name}"${repairedNetworkName ? ` (rede "${repairedNetworkName}" reparada automaticamente)` : ''}.`
+        `[docker] Ação "${action}" executada em "${name}"${repairNotes.length > 0 ? ` (${repairNotes.join('; ')})` : ''}.`
       );
 
       if (action === 'start' || action === 'restart') {
@@ -3302,7 +3424,17 @@ export const dockerService = {
 
     if (env.driver === 'docker-cli') {
       const state = readStateFile();
+      const imageDefaultCmd = await getImageDefaultCmd(image);
+      const requestedCmdArgs = splitCommandArgs(command);
+      const corruptedCmdDetected = isCorruptedUnquotedCmd(requestedCmdArgs, imageDefaultCmd);
+      const effectiveCommand =
+        corruptedCmdDetected ||
+        (imageDefaultCmd !== null && commandArraysEqual(requestedCmdArgs, imageDefaultCmd))
+          ? ''
+          : command;
+
       const structuralChanged =
+        corruptedCmdDetected ||
         image !== existing.image ||
         command !== existing.command ||
         keepInteractiveTty !== Boolean(existing.keepInteractiveTty) ||
@@ -3346,7 +3478,8 @@ export const dockerService = {
         if (networkInfo?.isLan && networkInfo.parentMasterBridge) {
           await repairBridgeSlaveLanNetworkReal(network);
         }
-        const wasRunning = existing.state === 'RUNNING';
+        const shouldStartAfterRecreate =
+          existing.state === 'RUNNING' || existing.state === 'RESTARTING';
         let loopImagePath = state.containerMeta[name]?.loopImagePath;
         if (diskQuotaMode === 'loop-volume' && disk.gb !== null) {
           loopImagePath = await prepareLoopDiskVolume(name, dataPath, disk.gb);
@@ -3355,7 +3488,7 @@ export const dockerService = {
         }
 
         await execCmd('docker', ['stop', name], 20000);
-        const rmRes = await execCmd('docker', ['rm', name], 20000);
+        const rmRes = await execCmd('docker', ['rm', '-f', name], 20000);
         if (!rmRes.ok) {
           throw new DockerValidationError(
             `Erro ao recriar contêiner "${name}": ${rmRes.stderr.trim()}`,
@@ -3368,7 +3501,7 @@ export const dockerService = {
           {
             image,
             restartPolicy,
-            command,
+            command: effectiveCommand,
             keepInteractiveTty,
             cpuNumeric: cpu.numeric,
             cpuWeight,
@@ -3388,7 +3521,7 @@ export const dockerService = {
             ports,
             environmentVars,
           },
-          wasRunning ? 'run' : 'create'
+          shouldStartAfterRecreate ? 'run' : 'create'
         );
         const recreateRes = await execDockerWithCgroupFallback(runArgs, 180000);
         if (!recreateRes.ok) {
@@ -3396,6 +3529,13 @@ export const dockerService = {
             `Erro ao recriar contêiner "${name}" com nova configuração: ${recreateRes.stderr.trim()}`,
             400
           );
+        }
+
+        if (shouldStartAfterRecreate) {
+          const check = await verifyContainerRunningAfterStart(name, 750);
+          if (!check.ok && check.reason) {
+            throw new DockerValidationError(check.reason, 400);
+          }
         }
 
         state.containerMeta[name] = {
