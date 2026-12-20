@@ -8,12 +8,14 @@ import type {
   ContainersListResponse,
   CreateContainerPayload,
   CreateDockerContainerPayload,
+  CreateDockerLanNetworkPayload,
   CreateFirewallRulePayload,
   CreateUserPayload,
   DockerContainer,
   DockerDaemonConfig,
   DockerImageInfo,
   DockerImageUpdateResult,
+  DockerNetworkInfo,
   DockerOverviewResponse,
   FileListResponse,
   FileTargetKind,
@@ -802,6 +804,23 @@ export const lxcClient = {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
+  },
+
+  async createDockerLanNetwork(
+    payload: CreateDockerLanNetworkPayload
+  ): Promise<DockerNetworkInfo> {
+    const data = await requestJson<{ network: DockerNetworkInfo }>('/api/docker/networks/lan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return data.network;
+  },
+
+  async deleteDockerNetwork(name: string): Promise<void> {
+    await requestJson<{ deleted: boolean }>(
+      `/api/docker/networks/${encodeURIComponent(name)}`,
+      { method: 'DELETE' }
+    );
   },
 
   updateLxcImage(id: string): Promise<LxcImageUpdateResult> {

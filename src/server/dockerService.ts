@@ -1,21 +1,27 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
   BatchImageUpdateItem,
   BatchImageUpdateResult,
   CreateDockerContainerPayload,
+  CreateDockerLanNetworkPayload,
   DockerContainer,
   DockerContainerState,
   DockerDaemonConfig,
   DockerDiskQuotaMode,
   DockerDriverMode,
   DockerEnvVar,
+  DockerHostInterfaceOption,
   DockerImageInfo,
   DockerImageUpdateResult,
+  DockerLanDriver,
+  DockerLanNetworkSuggestion,
   DockerMountMapping,
+  DockerNetworkInfo,
   DockerOverviewResponse,
   DockerPortMapping,
   DockerResourceUsage,
@@ -25,17 +31,49 @@ import type {
 } from '../types/lxc.ts';
 import { logService } from './logService.ts';
 import { lxcService } from './lxcService.ts';
+import { systemLogService } from './systemLogService.ts';
 
 const execFileAsync = promisify(execFile);
 
 const DOCKER_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/;
+const IFACE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$/;
 const IMAGE_REF_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,180}$/;
 const ENV_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const CPUSET_REGEX = /^[0-9]+([,-][0-9]+)*$/;
 const IPV4_REGEX =
   /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const IPV4_CIDR_REGEX =
+  /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\/([1-9]|[12]\d|3[0-2])$/;
 const LOG_SIZE_REGEX = /^[1-9][0-9]{0,4}[kmgKMG]$/;
 const LOG_FILE_REGEX = /^[1-9][0-9]{0,2}$/;
+const BUILTIN_DOCKER_NETWORKS = new Set(['bridge', 'host', 'none']);
+const SHELL_BASE_IMAGE_REPOS = new Set([
+  'debian',
+  'ubuntu',
+  'alpine',
+  'busybox',
+  'archlinux',
+  'fedora',
+  'rockylinux',
+  'almalinux',
+  'centos',
+  'kalilinux',
+  'opensuse',
+  'amazonlinux',
+  'oraclelinux',
+  'voidlinux',
+  'gentoo',
+]);
+const SHELL_ONLY_COMMANDS = new Set([
+  'sh',
+  '/bin/sh',
+  'bash',
+  '/bin/bash',
+  'ash',
+  '/bin/ash',
+  'zsh',
+  '/bin/zsh',
+]);
 
 const ALLOWED_RESTART_POLICIES: readonly DockerRestartPolicy[] = [
   'no',
@@ -83,6 +121,8 @@ interface StoredContainerMeta {
   ioWeight: number;
   cpusetCpus: string;
   pidsLimit: string;
+  keepInteractiveTty?: boolean;
+  staticIpv4?: string | null;
 }
 
 interface StoredSandboxDaemon {
@@ -101,6 +141,68 @@ interface StoredDockerStateFile {
   sandboxDaemon: StoredSandboxDaemon;
   sandboxContainers: DockerContainer[];
   sandboxImages: DockerImageInfo[];
+  sandboxNetworks: DockerNetworkInfo[];
+}
+
+function buildDefaultSandboxNetworks(): DockerNetworkInfo[] {
+  return [
+    {
+      id: 'net-bridge',
+      name: 'bridge',
+      driver: 'bridge',
+      scope: 'local',
+      subnet: '172.17.0.0/16',
+      gateway: '172.17.0.1',
+      ipRange: null,
+      parentInterface: null,
+      isBuiltin: true,
+      isLan: false,
+      supportsStaticIp: false,
+      containersCount: 2,
+    },
+    {
+      id: 'net-host',
+      name: 'host',
+      driver: 'host',
+      scope: 'local',
+      subnet: null,
+      gateway: null,
+      ipRange: null,
+      parentInterface: null,
+      isBuiltin: true,
+      isLan: false,
+      supportsStaticIp: false,
+      containersCount: 0,
+    },
+    {
+      id: 'net-none',
+      name: 'none',
+      driver: 'null',
+      scope: 'local',
+      subnet: null,
+      gateway: null,
+      ipRange: null,
+      parentInterface: null,
+      isBuiltin: true,
+      isLan: false,
+      supportsStaticIp: false,
+      containersCount: 0,
+    },
+    {
+      id: 'net-app',
+      name: 'app-net',
+      driver: 'bridge',
+      scope: 'local',
+      subnet: '172.24.0.0/16',
+      gateway: '172.24.0.1',
+      ipRange: null,
+      parentInterface: null,
+      isBuiltin: false,
+      isLan: false,
+      supportsStaticIp: true,
+      containersCount: 0,
+    },
+  ];
 }
 
 function resolveStateFilePath(): string {
@@ -284,6 +386,7 @@ function buildDefaultSandboxState(): StoredDockerStateFile {
         inUseCount: 1,
       },
     ],
+    sandboxNetworks: buildDefaultSandboxNetworks(),
   };
 }
 
@@ -316,6 +419,10 @@ function readStateFile(): StoredDockerStateFile {
       sandboxImages: Array.isArray(parsed.sandboxImages)
         ? parsed.sandboxImages
         : fallback.sandboxImages,
+      sandboxNetworks:
+        Array.isArray(parsed.sandboxNetworks) && parsed.sandboxNetworks.length > 0
+          ? parsed.sandboxNetworks
+          : fallback.sandboxNetworks,
     };
   } catch {
     return buildDefaultSandboxState();
@@ -893,6 +1000,76 @@ function readRealDaemonJson(fallbackDataRoot: string, fallbackDriver: string): {
   };
 }
 
+function ipv4ToInt(ip: string): number {
+  const parts = ip.split('.').map(Number);
+  return (
+    (((parts[0] << 24) >>> 0) +
+      ((parts[1] << 16) >>> 0) +
+      ((parts[2] << 8) >>> 0) +
+      parts[3]) >>>
+    0
+  );
+}
+
+function intToIpv4(num: number): string {
+  const u = num >>> 0;
+  return `${(u >>> 24) & 255}.${(u >>> 16) & 255}.${(u >>> 8) & 255}.${u & 255}`;
+}
+
+function parseCidrInfo(cidr: string): {
+  ip: string;
+  prefix: number;
+  networkInt: number;
+  broadcastInt: number;
+  networkCidr: string;
+} {
+  const trimmed = cidr.trim();
+  if (!IPV4_CIDR_REGEX.test(trimmed)) {
+    throw new DockerValidationError(
+      `Sub-rede CIDR inválida ("${trimmed}"). Use o formato IPv4/prefixo (ex.: 10.0.0.0/16 ou 192.168.1.0/24).`
+    );
+  }
+  const [ip, prefixStr] = trimmed.split('/');
+  const prefix = Number(prefixStr);
+  const ipInt = ipv4ToInt(ip);
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  const networkInt = (ipInt & mask) >>> 0;
+  const broadcastInt = (networkInt | (~mask >>> 0)) >>> 0;
+  return {
+    ip,
+    prefix,
+    networkInt,
+    broadcastInt,
+    networkCidr: `${intToIpv4(networkInt)}/${prefix}`,
+  };
+}
+
+function isIpInCidr(ip: string, cidr: string): boolean {
+  if (!IPV4_REGEX.test(ip) || !IPV4_CIDR_REGEX.test(cidr)) return false;
+  const parsed = parseCidrInfo(cidr);
+  const target = ipv4ToInt(ip);
+  return target > parsed.networkInt && target < parsed.broadcastInt;
+}
+
+function isLikelyShellOnlyImage(image: string, command: string): boolean {
+  const trimmedCmd = command.trim();
+  if (trimmedCmd) {
+    const firstToken = trimmedCmd.split(/\s+/)[0]?.replace(/^["']|["']$/g, '') ?? '';
+    return SHELL_ONLY_COMMANDS.has(firstToken);
+  }
+  const withoutDigest = image.split('@')[0] ?? image;
+  const withoutTag = withoutDigest.includes(':')
+    ? withoutDigest.slice(0, withoutDigest.lastIndexOf(':'))
+    : withoutDigest;
+  const repoSegment = withoutTag.split('/').pop()?.toLowerCase() ?? '';
+  return SHELL_BASE_IMAGE_REPOS.has(repoSegment);
+}
+
+async function ensureLoopKernelModules(): Promise<void> {
+  await execCmd('modprobe', ['loop'], 4000);
+  await execCmd('modprobe', ['ext4'], 4000);
+}
+
 async function prepareLoopDiskVolume(
   name: string,
   dataPath: string,
@@ -907,6 +1084,8 @@ async function prepareLoopDiskVolume(
   if (mountCheck.ok) {
     return loopImgPath;
   }
+
+  await ensureLoopKernelModules();
 
   if (!fs.existsSync(loopImgPath)) {
     const trunc = await execCmd('truncate', ['-s', `${sizeGb}G`, loopImgPath], 10000);
@@ -935,6 +1114,32 @@ async function prepareLoopDiskVolume(
   return loopImgPath;
 }
 
+async function ensureContainerLoopVolumeMounted(
+  name: string,
+  state: StoredDockerStateFile
+): Promise<void> {
+  const meta = state.containerMeta[name];
+  if (!meta || meta.diskQuotaMode !== 'loop-volume' || !meta.dataPath) return;
+  const parentDir = path.posix.dirname(meta.dataPath);
+  const loopImgPath = meta.loopImagePath || path.posix.join(parentDir, `.${name}.disk.img`);
+  if (!fs.existsSync(loopImgPath)) return;
+
+  const mountCheck = await execCmd('mountpoint', ['-q', meta.dataPath], 4000);
+  if (mountCheck.ok) return;
+
+  await ensureLoopKernelModules();
+  fs.mkdirSync(meta.dataPath, { recursive: true, mode: 0o755 });
+  const mnt = await execCmd('mount', ['-o', 'loop', loopImgPath, meta.dataPath], 10000);
+  if (!mnt.ok) {
+    systemLogService.record({
+      level: 'warn',
+      category: 'docker',
+      source: 'dockerService.ensureContainerLoopVolumeMounted',
+      message: `Aviso ao remontar volume loop de "${name}" em ${meta.dataPath}: ${mnt.stderr.trim()}`,
+    });
+  }
+}
+
 async function expandLoopDiskVolume(
   dataPath: string,
   loopImagePath: string,
@@ -946,6 +1151,7 @@ async function expandLoopDiskVolume(
       404
     );
   }
+  await ensureLoopKernelModules();
   const trunc = await execCmd('truncate', ['-s', `${newSizeGb}G`, loopImagePath], 10000);
   if (!trunc.ok) {
     throw new DockerValidationError(`Erro ao expandir arquivo de disco: ${trunc.stderr}`, 500);
@@ -978,12 +1184,113 @@ async function unmountLoopIfPresent(dataPath: string): Promise<void> {
   }
 }
 
+function validateNetworkAndStaticIp(
+  network: string,
+  staticIpv4: string | null,
+  networkDetails: DockerNetworkInfo[]
+): DockerNetworkInfo | null {
+  const netInfo = networkDetails.find((n) => n.name === network) ?? null;
+  if (!staticIpv4) return netInfo;
+
+  if (BUILTIN_DOCKER_NETWORKS.has(network)) {
+    throw new DockerValidationError(
+      `A rede Docker padrão "${network}" não aceita IP fixo (--ip). Para dar um IP da rede do servidor ao contêiner Docker, crie/selecione uma rede LAN (macvlan) na aba "Rede e Portas".`,
+      400
+    );
+  }
+
+  if (netInfo && !netInfo.supportsStaticIp) {
+    throw new DockerValidationError(
+      `A rede "${network}" não possui sub-rede IPAM configurada para aceitar IPv4 fixo.`,
+      400
+    );
+  }
+
+  if (netInfo?.subnet && !isIpInCidr(staticIpv4, netInfo.subnet)) {
+    throw new DockerValidationError(
+      `O IP ${staticIpv4} não pertence à sub-rede ${netInfo.subnet} da rede "${network}".`,
+      400
+    );
+  }
+
+  if (netInfo?.gateway && staticIpv4 === netInfo.gateway) {
+    throw new DockerValidationError(
+      `O IP ${staticIpv4} coincide com o gateway da rede "${network}". Escolha outro endereço livre.`,
+      400
+    );
+  }
+
+  return netInfo;
+}
+
+function stripDockerFlagPair(args: string[], flag: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === flag) {
+      i += 1;
+      continue;
+    }
+    out.push(args[i]);
+  }
+  return out;
+}
+
+async function execDockerWithCgroupFallback(
+  args: string[],
+  timeoutMs: number
+): Promise<{ ok: boolean; stdout: string; stderr: string; strippedFlags: string[] }> {
+  const first = await execCmd('docker', args, timeoutMs);
+  if (first.ok) {
+    return { ...first, strippedFlags: [] };
+  }
+
+  const lowerErr = first.stderr.toLowerCase();
+  const strippedFlags: string[] = [];
+  let retryArgs = [...args];
+
+  if (
+    retryArgs.includes('--blkio-weight') &&
+    (lowerErr.includes('blkio') ||
+      lowerErr.includes('io.bfq') ||
+      lowerErr.includes('bfq') ||
+      lowerErr.includes('weight'))
+  ) {
+    retryArgs = stripDockerFlagPair(retryArgs, '--blkio-weight');
+    strippedFlags.push('--blkio-weight');
+  }
+
+  if (
+    retryArgs.includes('--memory-swap') &&
+    (lowerErr.includes('memory-swap') ||
+      lowerErr.includes('swap limit') ||
+      lowerErr.includes('memory.swap'))
+  ) {
+    retryArgs = stripDockerFlagPair(retryArgs, '--memory-swap');
+    strippedFlags.push('--memory-swap');
+  }
+
+  if (strippedFlags.length === 0) {
+    return { ...first, strippedFlags: [] };
+  }
+
+  systemLogService.record({
+    level: 'warn',
+    category: 'docker',
+    source: 'dockerService.execDockerWithCgroupFallback',
+    message: `Kernel/cgroup v2 recusou ${strippedFlags.join(', ')}; repetindo operação Docker automaticamente sem esses parâmetros.`,
+  });
+
+  const retry = await execCmd('docker', retryArgs, timeoutMs);
+  return { ...retry, strippedFlags };
+}
+
 function buildRunArgs(
   name: string,
   params: {
     image: string;
     restartPolicy: DockerRestartPolicy;
     command: string;
+    keepInteractiveTty: boolean;
     cpuNumeric: number | null;
     cpuWeight: number;
     cpusetCpus: string;
@@ -997,6 +1304,7 @@ function buildRunArgs(
     diskQuotaMode: DockerDiskQuotaMode;
     mounts: DockerMountMapping[];
     network: string;
+    networkInfo?: DockerNetworkInfo | null;
     staticIpv4: string | null;
     ports: DockerPortMapping[];
     environmentVars: DockerEnvVar[];
@@ -1007,13 +1315,16 @@ function buildRunArgs(
   if (subcommand === 'run') {
     args.push('-d');
   }
+  if (params.keepInteractiveTty) {
+    args.push('-t', '-i');
+  }
   args.push('--name', name);
   args.push('--restart', params.restartPolicy);
 
   if (params.cpuNumeric !== null) {
     args.push('--cpus', String(params.cpuNumeric));
   }
-  if (params.cpuWeight > 0) {
+  if (params.cpuWeight > 0 && params.cpuWeight !== 1024) {
     args.push('--cpu-shares', String(params.cpuWeight));
   }
   if (params.cpusetCpus) {
@@ -1031,7 +1342,8 @@ function buildRunArgs(
   if (params.pidsLimit !== 'Ilimitado') {
     args.push('--pids-limit', params.pidsLimit);
   }
-  if (params.ioWeight >= 10 && params.ioWeight <= 1000) {
+  // Avoid passing --blkio-weight when default (500) because Debian 13 cgroup v2 without BFQ can reject it
+  if (params.ioWeight >= 10 && params.ioWeight <= 1000 && params.ioWeight !== 500) {
     args.push('--blkio-weight', String(params.ioWeight));
   }
 
@@ -1042,13 +1354,20 @@ function buildRunArgs(
   if (params.network && params.network !== 'bridge') {
     args.push('--network', params.network);
   }
-  if (params.staticIpv4 && params.network !== 'host' && params.network !== 'none') {
+  if (params.staticIpv4 && !BUILTIN_DOCKER_NETWORKS.has(params.network)) {
     args.push('--ip', params.staticIpv4);
   }
 
-  for (const p of params.ports) {
-    const prefix = p.hostIp ? `${p.hostIp}:` : '';
-    args.push('-p', `${prefix}${p.hostPort}:${p.containerPort}/${p.protocol}`);
+  const isDirectLanOrHost =
+    params.network === 'host' ||
+    params.network === 'none' ||
+    Boolean(params.networkInfo?.isLan);
+
+  if (!isDirectLanOrHost) {
+    for (const p of params.ports) {
+      const prefix = p.hostIp ? `${p.hostIp}:` : '';
+      args.push('-p', `${prefix}${p.hostPort}:${p.containerPort}/${p.protocol}`);
+    }
   }
 
   if (params.dataPath && params.dataMountTarget) {
@@ -1092,12 +1411,17 @@ interface DockerInspectRaw {
     Image?: string;
     Env?: string[];
     Cmd?: string[];
+    Tty?: boolean;
+    OpenStdin?: boolean;
   };
   State?: {
     Status?: string;
     Running?: boolean;
     Paused?: boolean;
     Restarting?: boolean;
+    OOMKilled?: boolean;
+    ExitCode?: number;
+    Error?: string;
     StartedAt?: string;
     FinishedAt?: string;
   };
@@ -1122,7 +1446,13 @@ interface DockerInspectRaw {
   }>;
   NetworkSettings?: {
     IPAddress?: string;
-    Networks?: Record<string, { IPAddress?: string }>;
+    Networks?: Record<
+      string,
+      {
+        IPAddress?: string;
+        IPAMConfig?: { IPv4Address?: string } | null;
+      }
+    >;
   };
 }
 
@@ -1140,6 +1470,77 @@ function mapDockerState(rawState?: DockerInspectRaw['State']): DockerContainerSt
   if (rawState?.Restarting) return 'RESTARTING';
   if (rawState?.Running) return 'RUNNING';
   return 'STOPPED';
+}
+
+async function verifyContainerRunningAfterStart(
+  name: string,
+  delayMs = 750
+): Promise<{ ok: boolean; reason: string | null }> {
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
+  const inspectRes = await execCmd('docker', ['inspect', name], 8000);
+  if (!inspectRes.ok) {
+    return { ok: true, reason: null };
+  }
+
+  let item: DockerInspectRaw | null = null;
+  try {
+    const arr = JSON.parse(inspectRes.stdout) as DockerInspectRaw[];
+    item = arr[0] ?? null;
+  } catch {
+    return { ok: true, reason: null };
+  }
+  if (!item) return { ok: true, reason: null };
+
+  const st = item.State;
+  const running = Boolean(st?.Running) && !st?.Restarting;
+  if (running) {
+    return { ok: true, reason: null };
+  }
+
+  const exitCode = typeof st?.ExitCode === 'number' ? st.ExitCode : null;
+  const stateError = (st?.Error || '').trim();
+  const oomKilled = Boolean(st?.OOMKilled);
+  const hasTty = Boolean(item.Config?.Tty && item.Config?.OpenStdin);
+
+  const logsRes = await execCmd('docker', ['logs', '--tail', '15', name], 5000);
+  const combinedLogs = [logsRes.stdout, logsRes.stderr]
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join('\n')
+    .replace(/\r/g, '')
+    .slice(-420);
+
+  let reason: string;
+  if (oomKilled) {
+    reason = `O contêiner "${name}" iniciou mas foi encerrado por falta de memória RAM (OOMKilled). Aumente o limite de RAM em "Configurar".`;
+  } else if (stateError) {
+    reason = `O contêiner "${name}" falhou ao iniciar: ${stateError}`;
+  } else if (exitCode === 0 && !hasTty) {
+    reason = `O contêiner "${name}" iniciou e encerrou imediatamente (código 0) porque a imagem "${item.Config?.Image || ''}" não tem um serviço contínuo e está sem terminal interativo (-it). Abra "Configurar" e marque "Manter terminal ativo em segundo plano (-it)" ou defina um comando persistente.`;
+  } else if (st?.Restarting) {
+    reason = `O contêiner "${name}" entrou em loop de reinicialização (código ${exitCode ?? '?'}).${combinedLogs ? ` Últimos logs: ${combinedLogs}` : ' Abra os Logs do contêiner para ver o erro interno.'}`;
+  } else {
+    reason = `O contêiner "${name}" encerrou logo após iniciar (código ${exitCode ?? '?'}).${combinedLogs ? ` Últimos logs: ${combinedLogs}` : ' Abra os Logs do contêiner para investigar.'}`;
+  }
+
+  systemLogService.record({
+    level: 'warn',
+    category: 'docker',
+    source: 'dockerService.verifyContainerRunningAfterStart',
+    message: reason,
+    details: {
+      container: name,
+      image: item.Config?.Image ?? null,
+      exitCode,
+      stateError: stateError || null,
+      oomKilled,
+      tty: Boolean(item.Config?.Tty),
+      openStdin: Boolean(item.Config?.OpenStdin),
+      restarting: Boolean(st?.Restarting),
+    },
+  });
+
+  return { ok: false, reason };
 }
 
 async function listRealDockerContainers(stateFile: StoredDockerStateFile): Promise<DockerContainer[]> {
@@ -1207,10 +1608,27 @@ async function listRealDockerContainers(stateFile: StoredDockerStateFile): Promi
     }
 
     const networkMode = item.HostConfig?.NetworkMode || 'bridge';
+    const normalizedNetwork = networkMode === 'default' ? 'bridge' : networkMode;
     let ipv4: string | null = item.NetworkSettings?.IPAddress || null;
-    if (!ipv4 && item.NetworkSettings?.Networks) {
-      const firstNet = Object.values(item.NetworkSettings.Networks).find((n) => n?.IPAddress);
-      ipv4 = firstNet?.IPAddress || null;
+    let staticIpv4: string | null = meta?.staticIpv4 ?? null;
+    if (item.NetworkSettings?.Networks) {
+      const targetNetObj = item.NetworkSettings.Networks[normalizedNetwork];
+      if (targetNetObj?.IPAMConfig?.IPv4Address) {
+        staticIpv4 = targetNetObj.IPAMConfig.IPv4Address;
+      }
+      if (!ipv4 && targetNetObj?.IPAddress) {
+        ipv4 = targetNetObj.IPAddress;
+      }
+      if (!ipv4) {
+        const firstNet = Object.values(item.NetworkSettings.Networks).find((n) => n?.IPAddress);
+        ipv4 = firstNet?.IPAddress || null;
+      }
+      if (!staticIpv4) {
+        const firstStatic = Object.values(item.NetworkSettings.Networks).find(
+          (n) => n?.IPAMConfig?.IPv4Address
+        );
+        staticIpv4 = firstStatic?.IPAMConfig?.IPv4Address || null;
+      }
     }
 
     const ports: DockerPortMapping[] = [];
@@ -1308,16 +1726,32 @@ async function listRealDockerContainers(stateFile: StoredDockerStateFile): Promi
       meta?.pidsLimit ||
       (typeof pidsRaw === 'number' && pidsRaw > 0 ? String(pidsRaw) : 'Ilimitado');
 
+    const keepInteractiveTty =
+      Boolean(item.Config?.Tty && item.Config?.OpenStdin) || Boolean(meta?.keepInteractiveTty);
+    const exitCode =
+      state === 'STOPPED' || state === 'RESTARTING'
+        ? typeof item.State?.ExitCode === 'number'
+          ? item.State.ExitCode
+          : null
+        : null;
+    const stateError = item.State?.Error?.trim() ? item.State.Error.trim() : null;
+    const oomKilled = Boolean(item.State?.OOMKilled);
+
     containers.push({
       id,
       name,
       image: item.Config?.Image || 'unknown',
       state,
       statusText: statusById.get(item.Id || '') || item.State?.Status || state,
-      ipv4,
-      network: networkMode === 'default' ? 'bridge' : networkMode,
+      ipv4: ipv4 || staticIpv4 || null,
+      staticIpv4,
+      network: normalizedNetwork,
       restartPolicy,
       command: Array.isArray(item.Config?.Cmd) ? item.Config!.Cmd!.join(' ') : '',
+      keepInteractiveTty,
+      exitCode,
+      stateError,
+      oomKilled,
       cpuLimit,
       cpuWeight: item.HostConfig?.CpuShares || meta?.cpuWeight || 1024,
       cpusetCpus: item.HostConfig?.CpusetCpus || meta?.cpusetCpus || '',
@@ -1383,15 +1817,361 @@ async function listRealDockerImages(containers: DockerContainer[]): Promise<Dock
   return images;
 }
 
-async function listRealDockerNetworks(): Promise<string[]> {
-  const res = await execCmd('docker', ['network', 'ls', '--format', '{{.Name}}'], 5000);
-  if (!res.ok || !res.stdout.trim()) return ['bridge', 'host', 'none'];
-  const names = res.stdout
+interface DockerNetworkInspectRaw {
+  Id?: string;
+  Name?: string;
+  Driver?: string;
+  Scope?: string;
+  IPAM?: {
+    Config?: Array<{
+      Subnet?: string;
+      Gateway?: string;
+      IPRange?: string;
+    }>;
+  };
+  Options?: Record<string, string> | null;
+  Containers?: Record<string, unknown> | null;
+}
+
+async function listRealDockerNetworksDetailed(): Promise<{
+  networks: string[];
+  networkDetails: DockerNetworkInfo[];
+}> {
+  const lsRes = await execCmd('docker', ['network', 'ls', '--no-trunc', '--format', '{{.ID}}'], 5000);
+  if (!lsRes.ok || !lsRes.stdout.trim()) {
+    return {
+      networks: ['bridge', 'host', 'none'],
+      networkDetails: buildDefaultSandboxNetworks().filter((n) => n.isBuiltin),
+    };
+  }
+  const ids = lsRes.stdout
     .trim()
     .split('\n')
-    .map((n) => n.trim())
+    .map((id) => id.trim())
     .filter(Boolean);
-  return Array.from(new Set(['bridge', 'host', 'none', ...names]));
+  if (ids.length === 0) {
+    return {
+      networks: ['bridge', 'host', 'none'],
+      networkDetails: buildDefaultSandboxNetworks().filter((n) => n.isBuiltin),
+    };
+  }
+
+  const inspectRes = await execCmd('docker', ['network', 'inspect', ...ids], 8000);
+  if (!inspectRes.ok || !inspectRes.stdout.trim()) {
+    const namesRes = await execCmd('docker', ['network', 'ls', '--format', '{{.Name}}'], 5000);
+    const names = namesRes.ok
+      ? Array.from(
+          new Set([
+            'bridge',
+            'host',
+            'none',
+            ...namesRes.stdout
+              .trim()
+              .split('\n')
+              .map((n) => n.trim())
+              .filter(Boolean),
+          ])
+        )
+      : ['bridge', 'host', 'none'];
+    return {
+      networks: names,
+      networkDetails: names.map((name) => ({
+        id: name,
+        name,
+        driver: name === 'host' ? 'host' : name === 'none' ? 'null' : 'bridge',
+        scope: 'local',
+        subnet: null,
+        gateway: null,
+        ipRange: null,
+        parentInterface: null,
+        isBuiltin: BUILTIN_DOCKER_NETWORKS.has(name),
+        isLan: false,
+        supportsStaticIp: !BUILTIN_DOCKER_NETWORKS.has(name),
+        containersCount: 0,
+      })),
+    };
+  }
+
+  let parsed: DockerNetworkInspectRaw[] = [];
+  try {
+    parsed = JSON.parse(inspectRes.stdout) as DockerNetworkInspectRaw[];
+  } catch {
+    parsed = [];
+  }
+
+  const details: DockerNetworkInfo[] = [];
+  for (const item of parsed) {
+    const name = (item.Name || '').trim();
+    if (!name) continue;
+    const driver = (item.Driver || 'bridge').trim();
+    const cfg = item.IPAM?.Config?.[0];
+    const subnet = cfg?.Subnet?.trim() || null;
+    const gateway = cfg?.Gateway?.trim() || null;
+    const ipRange = cfg?.IPRange?.trim() || null;
+    const parentInterface = item.Options?.parent?.trim() || null;
+    const isBuiltin = BUILTIN_DOCKER_NETWORKS.has(name);
+    const isLan = driver === 'macvlan' || driver === 'ipvlan';
+    const supportsStaticIp = !isBuiltin && Boolean(subnet);
+    const containersCount = item.Containers ? Object.keys(item.Containers).length : 0;
+
+    details.push({
+      id: (item.Id || name).slice(0, 12),
+      name,
+      driver,
+      scope: (item.Scope || 'local').trim(),
+      subnet,
+      gateway,
+      ipRange,
+      parentInterface,
+      isBuiltin,
+      isLan,
+      supportsStaticIp,
+      containersCount,
+    });
+  }
+
+  details.sort((a, b) => {
+    if (a.isLan !== b.isLan) return a.isLan ? -1 : 1;
+    if (a.isBuiltin !== b.isBuiltin) return a.isBuiltin ? 1 : -1;
+    return a.name.localeCompare(b.name);
+  });
+
+  const networks = Array.from(new Set(['bridge', 'host', 'none', ...details.map((d) => d.name)]));
+  return { networks, networkDetails: details };
+}
+
+function pickNextFreeIpInSubnet(
+  subnetCidr: string,
+  anchorIp: string,
+  usedIps: Set<string>
+): string | null {
+  try {
+    const { networkInt, broadcastInt } = parseCidrInfo(subnetCidr);
+    const anchorInt = IPV4_REGEX.test(anchorIp) ? ipv4ToInt(anchorIp) : networkInt + 10;
+    const startInt = Math.max(networkInt + 1, Math.min(broadcastInt - 1, anchorInt + 1));
+
+    for (let offset = 0; offset < 254; offset += 1) {
+      const candidateInt = startInt + offset;
+      if (candidateInt >= broadcastInt) break;
+      const ip = intToIpv4(candidateInt);
+      if (!usedIps.has(ip)) return ip;
+    }
+
+    for (let candidateInt = networkInt + 2; candidateInt < broadcastInt; candidateInt += 1) {
+      if (candidateInt - (networkInt + 2) > 254) break;
+      const ip = intToIpv4(candidateInt);
+      if (!usedIps.has(ip)) return ip;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function detectHostLanNetworkSuggestion(
+  networkDetails: DockerNetworkInfo[],
+  dockerContainers: DockerContainer[]
+): Promise<DockerLanNetworkSuggestion | null> {
+  const [routeRes, ipAddrRes] = await Promise.all([
+    execCmd('ip', ['route', 'show', 'default'], 4000),
+    execCmd('ip', ['-j', 'addr'], 4000),
+  ]);
+
+  let defaultIface = '';
+  let defaultGateway = '';
+  if (routeRes.ok && routeRes.stdout.trim()) {
+    const firstLine = routeRes.stdout.trim().split('\n')[0] || '';
+    const gwMatch = firstLine.match(/\bvia\s+([0-9.]+)/);
+    const devMatch = firstLine.match(/\bdev\s+([^\s]+)/);
+    if (gwMatch?.[1] && IPV4_REGEX.test(gwMatch[1])) defaultGateway = gwMatch[1];
+    if (devMatch?.[1]) defaultIface = devMatch[1];
+  }
+
+  const availableInterfaces: DockerHostInterfaceOption[] = [];
+  const usedIps = new Set<string>();
+  let hostIp = '';
+  let hostPrefix = 24;
+
+  if (ipAddrRes.ok && ipAddrRes.stdout.trim()) {
+    try {
+      const items = JSON.parse(ipAddrRes.stdout) as Array<{
+        ifname?: string;
+        operstate?: string;
+        flags?: string[];
+        master?: string;
+        linkinfo?: { info_kind?: string };
+        addr_info?: Array<{ family?: string; local?: string; prefixlen?: number }>;
+      }>;
+      for (const item of items) {
+        const name = (item.ifname || '').trim();
+        if (!name || name === 'lo') continue;
+        if (
+          name.startsWith('veth') ||
+          name.startsWith('docker') ||
+          name.startsWith('br-') ||
+          name.startsWith('lxcbr') ||
+          name.startsWith('virbr')
+        ) {
+          continue;
+        }
+        const isBridge =
+          item.linkinfo?.info_kind === 'bridge' ||
+          fs.existsSync(`/sys/class/net/${name}/bridge`);
+        const v4 = (item.addr_info || []).find(
+          (a) => a.family === 'inet' && a.local && IPV4_REGEX.test(a.local) && a.prefixlen
+        );
+        if (v4?.local) usedIps.add(v4.local);
+        const isUp =
+          item.operstate === 'UP' ||
+          (Array.isArray(item.flags) && item.flags.includes('UP'));
+        const isDefault = Boolean(defaultIface && name === defaultIface);
+
+        availableInterfaces.push({
+          name,
+          ipv4Cidr: v4?.local && v4.prefixlen ? `${v4.local}/${v4.prefixlen}` : null,
+          isBridge,
+          isDefaultRoute: isDefault,
+          isUp,
+        });
+
+        if (isDefault && v4?.local && v4.prefixlen) {
+          hostIp = v4.local;
+          hostPrefix = v4.prefixlen;
+        }
+      }
+    } catch {
+      // fallback below
+    }
+  }
+
+  if (!hostIp) {
+    const osIfaces = os.networkInterfaces();
+    for (const [name, addrs] of Object.entries(osIfaces)) {
+      if (
+        name === 'lo' ||
+        name.startsWith('veth') ||
+        name.startsWith('docker') ||
+        name.startsWith('br-') ||
+        name.startsWith('lxcbr') ||
+        name.startsWith('virbr')
+      ) {
+        continue;
+      }
+      const v4 = (addrs || []).find(
+        (a) => a.family === 'IPv4' && !a.internal && IPV4_REGEX.test(a.address)
+      );
+      if (!v4) continue;
+      usedIps.add(v4.address);
+      const prefix = v4.cidr?.includes('/') ? Number(v4.cidr.split('/')[1]) : 24;
+      if (!defaultIface) defaultIface = name;
+      if (name === defaultIface || !hostIp) {
+        hostIp = v4.address;
+        hostPrefix = Number.isInteger(prefix) ? prefix : 24;
+      }
+      if (!availableInterfaces.some((i) => i.name === name)) {
+        availableInterfaces.push({
+          name,
+          ipv4Cidr: `${v4.address}/${Number.isInteger(prefix) ? prefix : 24}`,
+          isBridge: fs.existsSync(`/sys/class/net/${name}/bridge`) || name.startsWith('br'),
+          isDefaultRoute: name === defaultIface,
+          isUp: true,
+        });
+      }
+    }
+  }
+
+  if (!defaultIface || !hostIp) return null;
+
+  const { networkCidr, networkInt } = parseCidrInfo(`${hostIp}/${hostPrefix}`);
+  const gateway = defaultGateway || intToIpv4(networkInt + 1);
+  usedIps.add(hostIp);
+  usedIps.add(gateway);
+
+  for (const c of dockerContainers) {
+    if (c.ipv4 && IPV4_REGEX.test(c.ipv4)) usedIps.add(c.ipv4);
+    if (c.staticIpv4 && IPV4_REGEX.test(c.staticIpv4)) usedIps.add(c.staticIpv4);
+  }
+
+  // Also avoid colliding with existing LXC containers on the same LAN
+  try {
+    const lxcList = await lxcService.listContainers();
+    for (const ct of lxcList.containers) {
+      const ipOnly = (ct.ipv4 || '').split(',')[0]?.split('/')[0]?.trim() || '';
+      if (ipOnly && IPV4_REGEX.test(ipOnly)) {
+        usedIps.add(ipOnly);
+      }
+    }
+  } catch {
+    // best-effort collision avoidance
+  }
+
+  const existingLan = networkDetails.find(
+    (n) =>
+      n.isLan &&
+      (n.parentInterface === defaultIface ||
+        (n.subnet && n.subnet === networkCidr))
+  );
+
+  const safeIfaceSlug = defaultIface.replace(/[^a-zA-Z0-9_.-]/g, '-');
+  const suggestedNetworkName = existingLan?.name || `lan-${safeIfaceSlug}`;
+  const suggestedContainerIp = pickNextFreeIpInSubnet(networkCidr, hostIp, usedIps);
+
+  availableInterfaces.sort((a, b) => {
+    if (a.isDefaultRoute !== b.isDefaultRoute) return a.isDefaultRoute ? -1 : 1;
+    if (a.isBridge !== b.isBridge) return a.isBridge ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
+  return {
+    parentInterface: defaultIface,
+    hostIp,
+    subnet: networkCidr,
+    prefixLength: hostPrefix,
+    gateway,
+    suggestedNetworkName,
+    existingLanNetworkName: existingLan?.name ?? null,
+    suggestedContainerIp,
+    availableInterfaces,
+  };
+}
+
+function buildSandboxLanSuggestion(
+  networkDetails: DockerNetworkInfo[],
+  containers: DockerContainer[]
+): DockerLanNetworkSuggestion {
+  const existingLan = networkDetails.find((n) => n.isLan) ?? null;
+  const used = new Set<string>(['10.0.0.1', '10.0.5.0', '10.0.5.1']);
+  for (const c of containers) {
+    if (c.ipv4 && IPV4_REGEX.test(c.ipv4)) used.add(c.ipv4);
+    if (c.staticIpv4 && IPV4_REGEX.test(c.staticIpv4)) used.add(c.staticIpv4);
+  }
+  const suggestedContainerIp = pickNextFreeIpInSubnet('10.0.0.0/16', '10.0.5.0', used);
+  return {
+    parentInterface: 'br0',
+    hostIp: '10.0.5.0',
+    subnet: '10.0.0.0/16',
+    prefixLength: 16,
+    gateway: '10.0.0.1',
+    suggestedNetworkName: existingLan?.name || 'lan-br0',
+    existingLanNetworkName: existingLan?.name ?? null,
+    suggestedContainerIp,
+    availableInterfaces: [
+      {
+        name: 'br0',
+        ipv4Cidr: '10.0.5.0/16',
+        isBridge: true,
+        isDefaultRoute: true,
+        isUp: true,
+      },
+      {
+        name: 'enp3s0f0',
+        ipv4Cidr: null,
+        isBridge: false,
+        isDefaultRoute: false,
+        isUp: true,
+      },
+    ],
+  };
 }
 
 function jitterSandboxUsage(container: DockerContainer): DockerResourceUsage {
@@ -1440,12 +2220,15 @@ export const dockerService = {
 
     if (env.driver === 'docker-cli') {
       const daemonFile = readRealDaemonJson(env.activeDataRoot, env.activeStorageDriver);
-      const [diskStats, containers, networks] = await Promise.all([
+      const [diskStats, containers, netData] = await Promise.all([
         getDiskStatsForPath(daemonFile.dataRoot),
         listRealDockerContainers(state),
-        listRealDockerNetworks(),
+        listRealDockerNetworksDetailed(),
       ]);
-      const images = await listRealDockerImages(containers);
+      const [images, lanSuggestion] = await Promise.all([
+        listRealDockerImages(containers),
+        detectHostLanNetworkSuggestion(netData.networkDetails, containers),
+      ]);
 
       const daemonConfig: DockerDaemonConfig = {
         dataRoot: daemonFile.dataRoot,
@@ -1471,7 +2254,9 @@ export const dockerService = {
         daemonRunning: true,
         daemonMessage: null,
         daemonConfig,
-        networks,
+        networks: netData.networks,
+        networkDetails: netData.networkDetails,
+        lanSuggestion,
         containers,
         images,
       };
@@ -1504,6 +2289,8 @@ export const dockerService = {
         daemonMessage: env.daemonMessage,
         daemonConfig,
         networks: ['bridge', 'host', 'none'],
+        networkDetails: buildDefaultSandboxNetworks().filter((n) => n.isBuiltin),
+        lanSuggestion: null,
         containers: [],
         images: [],
       };
@@ -1515,6 +2302,11 @@ export const dockerService = {
       ...c,
       usage: jitterSandboxUsage(c),
     }));
+    const networkDetails = state.sandboxNetworks.map((net) => ({
+      ...net,
+      containersCount: containers.filter((c) => c.network === net.name).length,
+    }));
+    const lanSuggestion = buildSandboxLanSuggestion(networkDetails, containers);
     const diskStats = await getDiskStatsForPath('/');
 
     const daemonConfig: DockerDaemonConfig = {
@@ -1541,10 +2333,221 @@ export const dockerService = {
       daemonRunning: true,
       daemonMessage: null,
       daemonConfig,
-      networks: ['bridge', 'host', 'none', 'app-net'],
+      networks: Array.from(new Set(['bridge', 'host', 'none', ...networkDetails.map((n) => n.name)])),
+      networkDetails,
+      lanSuggestion,
       containers,
       images: state.sandboxImages,
     };
+  },
+
+  async createLanNetwork(payload: CreateDockerLanNetworkPayload): Promise<DockerNetworkInfo> {
+    const env = await detectDockerEnvironment();
+    if (env.driver === 'docker-unavailable') {
+      throw new DockerValidationError(
+        env.daemonMessage || 'Docker não está ativo neste servidor.',
+        503
+      );
+    }
+
+    const parentInterface =
+      typeof payload?.parentInterface === 'string' ? payload.parentInterface.trim() : '';
+    if (!IFACE_NAME_REGEX.test(parentInterface) || parentInterface === 'lo' || parentInterface.includes('..')) {
+      throw new DockerValidationError(
+        'Interface de rede pai inválida (ex.: br0 ou enp3s0f0).'
+      );
+    }
+
+    const driverRaw = (payload?.driver || 'macvlan').trim().toLowerCase() as DockerLanDriver;
+    if (driverRaw !== 'macvlan' && driverRaw !== 'ipvlan') {
+      throw new DockerValidationError('Driver de rede LAN inválido. Use "macvlan" ou "ipvlan".');
+    }
+
+    const defaultName = `lan-${parentInterface.replace(/[^a-zA-Z0-9_.-]/g, '-')}`;
+    const name = validateDockerName(payload?.name?.trim() || defaultName);
+    if (BUILTIN_DOCKER_NETWORKS.has(name)) {
+      throw new DockerValidationError(
+        `O nome "${name}" é reservado pelo Docker. Escolha outro nome (ex.: ${defaultName}).`
+      );
+    }
+
+    const subnetInfo = parseCidrInfo(payload?.subnet || '');
+    const gateway = typeof payload?.gateway === 'string' ? payload.gateway.trim() : '';
+    if (!IPV4_REGEX.test(gateway)) {
+      throw new DockerValidationError('Gateway inválido. Informe um IPv4 válido (ex.: 10.0.0.1).');
+    }
+    if (!isIpInCidr(gateway, subnetInfo.networkCidr)) {
+      throw new DockerValidationError(
+        `O gateway ${gateway} não pertence à sub-rede ${subnetInfo.networkCidr}.`
+      );
+    }
+
+    let ipRange: string | null = null;
+    if (typeof payload?.ipRange === 'string' && payload.ipRange.trim()) {
+      const rangeInfo = parseCidrInfo(payload.ipRange.trim());
+      if (
+        rangeInfo.prefix < subnetInfo.prefix ||
+        rangeInfo.networkInt < subnetInfo.networkInt ||
+        rangeInfo.broadcastInt > subnetInfo.broadcastInt
+      ) {
+        throw new DockerValidationError(
+          `A faixa IP (${rangeInfo.networkCidr}) deve estar contida dentro da sub-rede ${subnetInfo.networkCidr}.`
+        );
+      }
+      ipRange = rangeInfo.networkCidr;
+    }
+
+    let auxHostIp: string | null = null;
+    if (typeof payload?.auxHostIp === 'string' && payload.auxHostIp.trim()) {
+      const candidate = payload.auxHostIp.trim();
+      if (!IPV4_REGEX.test(candidate)) {
+        throw new DockerValidationError('IP reservado do servidor (aux-address) inválido.');
+      }
+      if (isIpInCidr(candidate, subnetInfo.networkCidr) && candidate !== gateway) {
+        auxHostIp = candidate;
+      }
+    }
+
+    if (env.driver === 'docker-cli') {
+      const existingNet = await execCmd('docker', ['network', 'inspect', name], 5000);
+      if (existingNet.ok) {
+        const netData = await listRealDockerNetworksDetailed();
+        const found = netData.networkDetails.find((n) => n.name === name);
+        if (found) return found;
+      }
+
+      const ifaceCheck = await execCmd('ip', ['link', 'show', 'dev', parentInterface], 4000);
+      if (!ifaceCheck.ok) {
+        throw new DockerValidationError(
+          `A interface de rede "${parentInterface}" não existe neste servidor.`,
+          400
+        );
+      }
+
+      await execCmd('modprobe', [driverRaw], 4000);
+
+      const args = [
+        'network',
+        'create',
+        '--driver',
+        driverRaw,
+        `--subnet=${subnetInfo.networkCidr}`,
+        `--gateway=${gateway}`,
+        '-o',
+        `parent=${parentInterface}`,
+      ];
+      if (driverRaw === 'ipvlan') {
+        args.push('-o', 'ipvlan_mode=l2');
+      }
+      if (ipRange) {
+        args.push(`--ip-range=${ipRange}`);
+      }
+      if (auxHostIp) {
+        args.push(`--aux-address=host=${auxHostIp}`);
+      }
+      args.push(name);
+
+      const createRes = await execCmd('docker', args, 15000);
+      if (!createRes.ok) {
+        const rawErr = createRes.stderr.trim();
+        if (rawErr.toLowerCase().includes('pool overlaps with other one')) {
+          throw new DockerValidationError(
+            `Já existe outra rede Docker usando a sub-rede ${subnetInfo.networkCidr}. Selecione essa rede existente na lista ou remova-a antes de recriar.`,
+            409
+          );
+        }
+        throw new DockerValidationError(
+          `Falha ao criar rede LAN Docker "${name}": ${rawErr}`,
+          400
+        );
+      }
+
+      systemLogService.record({
+        level: 'info',
+        category: 'docker',
+        source: 'dockerService.createLanNetwork',
+        message: `Rede Docker LAN "${name}" (${driverRaw}) criada sobre ${parentInterface} (${subnetInfo.networkCidr}, gw ${gateway}).`,
+      });
+
+      const netData = await listRealDockerNetworksDetailed();
+      const created = netData.networkDetails.find((n) => n.name === name);
+      if (!created) {
+        throw new DockerValidationError('Rede criada, mas não localizada ao inspecionar.', 500);
+      }
+      return created;
+    }
+
+    // Sandbox store mode
+    const state = readStateFile();
+    const existing = state.sandboxNetworks.find((n) => n.name === name);
+    if (existing) return existing;
+
+    const created: DockerNetworkInfo = {
+      id: `net-${crypto.randomBytes(5).toString('hex')}`,
+      name,
+      driver: driverRaw,
+      scope: 'local',
+      subnet: subnetInfo.networkCidr,
+      gateway,
+      ipRange,
+      parentInterface,
+      isBuiltin: false,
+      isLan: true,
+      supportsStaticIp: true,
+      containersCount: 0,
+    };
+    state.sandboxNetworks.push(created);
+    writeStateFileAtomic(state);
+    return created;
+  },
+
+  async deleteNetwork(rawName: string): Promise<void> {
+    const env = await detectDockerEnvironment();
+    if (env.driver === 'docker-unavailable') {
+      throw new DockerValidationError(
+        env.daemonMessage || 'Docker não está ativo neste servidor.',
+        503
+      );
+    }
+    const name = validateDockerName(rawName);
+    if (BUILTIN_DOCKER_NETWORKS.has(name)) {
+      throw new DockerValidationError(
+        `A rede padrão "${name}" do Docker não pode ser removida.`,
+        400
+      );
+    }
+
+    if (env.driver === 'docker-cli') {
+      const res = await execCmd('docker', ['network', 'rm', name], 12000);
+      if (!res.ok) {
+        throw new DockerValidationError(
+          `Não foi possível remover a rede "${name}": ${res.stderr.trim()}`,
+          400
+        );
+      }
+      systemLogService.record({
+        level: 'info',
+        category: 'docker',
+        source: 'dockerService.deleteNetwork',
+        message: `Rede Docker "${name}" removida.`,
+      });
+      return;
+    }
+
+    const state = readStateFile();
+    const inUse = state.sandboxContainers.some((c) => c.network === name);
+    if (inUse) {
+      throw new DockerValidationError(
+        `A rede "${name}" está em uso por um ou mais contêineres. Altere a rede dos contêineres antes de removê-la.`,
+        409
+      );
+    }
+    const next = state.sandboxNetworks.filter((n) => n.name !== name);
+    if (next.length === state.sandboxNetworks.length) {
+      throw new DockerValidationError(`Rede Docker "${name}" não encontrada.`, 404);
+    }
+    state.sandboxNetworks = next;
+    writeStateFileAtomic(state);
   },
 
   async createContainer(payload: CreateDockerContainerPayload): Promise<DockerContainer> {
@@ -1561,6 +2564,10 @@ export const dockerService = {
     const image = validateImageRef(payload?.image);
     const restartPolicy = validateRestartPolicy(payload?.restartPolicy);
     const command = typeof payload?.command === 'string' ? payload.command.trim().slice(0, 512) : '';
+    const keepInteractiveTty =
+      typeof payload?.keepInteractiveTty === 'boolean'
+        ? payload.keepInteractiveTty
+        : isLikelyShellOnlyImage(image, command);
     const cpu = parseCpuLimit(payload?.cpuLimit ?? '1 vCPU');
     const cpuWeight = clampInt(payload?.cpuWeight, 2, 10000, 1024);
     const cpusetCpus = validateCpuset(payload?.cpusetCpus);
@@ -1586,6 +2593,12 @@ export const dockerService = {
     const environmentVars = validateEnvVars(payload?.environmentVars);
     const startAfterCreate = payload?.startAfterCreate !== false;
 
+    const currentNetworks =
+      env.driver === 'docker-cli'
+        ? (await listRealDockerNetworksDetailed()).networkDetails
+        : state.sandboxNetworks;
+    const networkInfo = validateNetworkAndStaticIp(network, staticIpv4, currentNetworks);
+
     if (env.driver === 'docker-cli') {
       let loopImagePath: string | undefined;
       if (diskQuotaMode === 'loop-volume' && disk.gb !== null) {
@@ -1600,6 +2613,7 @@ export const dockerService = {
           image,
           restartPolicy,
           command,
+          keepInteractiveTty,
           cpuNumeric: cpu.numeric,
           cpuWeight,
           cpusetCpus,
@@ -1613,6 +2627,7 @@ export const dockerService = {
           diskQuotaMode,
           mounts,
           network,
+          networkInfo,
           staticIpv4,
           ports,
           environmentVars,
@@ -1623,7 +2638,7 @@ export const dockerService = {
       const localImageCheck = await execCmd('docker', ['image', 'inspect', image], 5000);
       const imageWasCached = localImageCheck.ok;
 
-      const res = await execCmd('docker', args, imageWasCached ? 90000 : 180000);
+      const res = await execDockerWithCgroupFallback(args, imageWasCached ? 90000 : 180000);
       if (!res.ok) {
         throw new DockerValidationError(
           `Erro ao criar contêiner Docker "${name}": ${res.stderr.trim()}`,
@@ -1641,14 +2656,20 @@ export const dockerService = {
         ioWeight,
         cpusetCpus,
         pidsLimit,
+        keepInteractiveTty,
+        staticIpv4,
       };
       writeStateFileAtomic(state);
 
       logService.recordDockerLifecycleEvent(
         name,
         'system',
-        `[docker] Contêiner "${name}" criado (${image}${imageWasCached ? ' · imagem local reutilizada, download ignorado' : ' · imagem baixada do registry'} · dados: ${dataPath} · disco: ${disk.label}).`
+        `[docker] Contêiner "${name}" criado (${image}${imageWasCached ? ' · imagem local reutilizada, download ignorado' : ' · imagem baixada do registry'} · rede: ${network}${staticIpv4 ? ` (${staticIpv4})` : ''} · dados: ${dataPath} · disco: ${disk.label}).`
       );
+
+      if (startAfterCreate) {
+        await verifyContainerRunningAfterStart(name, 750);
+      }
 
       const overview = await this.getOverview();
       const created = overview.containers.find((c) => c.name === name);
@@ -1664,13 +2685,17 @@ export const dockerService = {
     }
 
     const nowIso = new Date().toISOString();
-    const usedIps = new Set(state.sandboxContainers.map((c) => c.ipv4).filter(Boolean));
+    const usedIps = new Set(
+      state.sandboxContainers.flatMap((c) => [c.ipv4, c.staticIpv4]).filter((v): v is string => Boolean(v))
+    );
     let assignedIp: string | null = null;
     if (startAfterCreate && network !== 'none') {
       if (staticIpv4) {
         assignedIp = staticIpv4;
       } else if (network === 'host') {
         assignedIp = '127.0.0.1';
+      } else if (networkInfo?.subnet) {
+        assignedIp = pickNextFreeIpInSubnet(networkInfo.subnet, networkInfo.gateway || '', usedIps);
       } else {
         for (let octet = 4; octet < 250; octet += 1) {
           const candidate = `172.17.0.${octet}`;
@@ -1688,10 +2713,15 @@ export const dockerService = {
       image,
       state: startAfterCreate ? 'RUNNING' : 'STOPPED',
       statusText: startAfterCreate ? 'Up 1 second' : 'Created',
-      ipv4: assignedIp,
+      ipv4: assignedIp ?? staticIpv4 ?? null,
+      staticIpv4,
       network,
       restartPolicy,
       command,
+      keepInteractiveTty,
+      exitCode: null,
+      stateError: null,
+      oomKilled: false,
       cpuLimit: cpu.label,
       cpuWeight,
       cpusetCpus,
@@ -1704,7 +2734,7 @@ export const dockerService = {
       diskQuota: disk.label,
       diskQuotaMode,
       mounts,
-      ports,
+      ports: networkInfo?.isLan || network === 'host' || network === 'none' ? [] : ports,
       environmentVars,
       usage: {
         cpuPercent: startAfterCreate ? 0.8 : 0,
@@ -1746,7 +2776,7 @@ export const dockerService = {
     logService.recordDockerLifecycleEvent(
       name,
       'system',
-      `[docker] Contêiner "${name}" criado (${image} · dados: ${dataPath} · cota: ${disk.label}).`
+      `[docker] Contêiner "${name}" criado (${image} · rede: ${network}${staticIpv4 ? ` (${staticIpv4})` : ''} · dados: ${dataPath} · cota: ${disk.label}).`
     );
 
     return created;
@@ -1766,10 +2796,22 @@ export const dockerService = {
     const name = validateDockerName(rawName);
 
     if (env.driver === 'docker-cli') {
+      const state = readStateFile();
+      if (action === 'start' || action === 'restart') {
+        await ensureContainerLoopVolumeMounted(name, state);
+      }
+
       const res = await execCmd('docker', [action, name], 30000);
       if (!res.ok) {
+        const stderrClean = res.stderr.trim();
+        systemLogService.record({
+          level: 'error',
+          category: 'docker',
+          source: `dockerService.powerAction.${action}`,
+          message: `Falha ao executar "${action}" no contêiner "${name}": ${stderrClean}`,
+        });
         throw new DockerValidationError(
-          `Erro ao executar "${action}" no contêiner "${name}": ${res.stderr.trim()}`,
+          `Erro ao executar "${action}" no contêiner "${name}": ${stderrClean}`,
           400
         );
       }
@@ -1778,6 +2820,14 @@ export const dockerService = {
         'system',
         `[docker] Ação "${action}" executada em "${name}".`
       );
+
+      if (action === 'start' || action === 'restart') {
+        const check = await verifyContainerRunningAfterStart(name, 750);
+        if (!check.ok && check.reason) {
+          throw new DockerValidationError(check.reason, 400);
+        }
+      }
+
       const overview = await this.getOverview();
       const found = overview.containers.find((c) => c.name === name);
       if (!found) {
@@ -1796,8 +2846,10 @@ export const dockerService = {
     if (action === 'start' || action === 'restart' || action === 'unpause') {
       target.state = 'RUNNING';
       target.statusText = action === 'restart' ? 'Up 1 second' : 'Up just now';
+      target.exitCode = null;
+      target.stateError = null;
       if (!target.ipv4 && target.network !== 'none') {
-        target.ipv4 = target.network === 'host' ? '127.0.0.1' : '172.17.0.12';
+        target.ipv4 = target.staticIpv4 || (target.network === 'host' ? '127.0.0.1' : '172.17.0.12');
       }
       target.usage = {
         ...target.usage,
@@ -1814,7 +2866,7 @@ export const dockerService = {
     } else if (action === 'stop') {
       target.state = 'STOPPED';
       target.statusText = 'Exited (0) just now';
-      target.ipv4 = null;
+      target.ipv4 = target.staticIpv4 ?? null;
       target.usage = {
         ...target.usage,
         cpuPercent: 0,
@@ -1860,6 +2912,10 @@ export const dockerService = {
         : existing.restartPolicy;
     const command =
       payload.command !== undefined ? payload.command.trim().slice(0, 512) : existing.command;
+    const keepInteractiveTty =
+      payload.keepInteractiveTty !== undefined
+        ? Boolean(payload.keepInteractiveTty)
+        : Boolean(existing.keepInteractiveTty);
     const cpu = parseCpuLimit(payload.cpuLimit ?? existing.cpuLimit);
     const cpuWeight =
       payload.cpuWeight !== undefined
@@ -1891,7 +2947,11 @@ export const dockerService = {
     const network =
       payload.network !== undefined ? validateNetwork(payload.network) : existing.network;
     const staticIpv4 =
-      payload.staticIpv4 !== undefined ? validateStaticIpv4(payload.staticIpv4) : null;
+      payload.staticIpv4 !== undefined
+        ? validateStaticIpv4(payload.staticIpv4)
+        : network === existing.network
+          ? (existing.staticIpv4 ?? null)
+          : null;
     const ports = payload.ports !== undefined ? validatePorts(payload.ports) : existing.ports;
     const mounts = payload.mounts !== undefined ? validateMounts(payload.mounts) : existing.mounts;
     const environmentVars =
@@ -1899,14 +2959,18 @@ export const dockerService = {
         ? validateEnvVars(payload.environmentVars)
         : existing.environmentVars;
 
+    const networkInfo = validateNetworkAndStaticIp(network, staticIpv4, overview.networkDetails);
+
     if (env.driver === 'docker-cli') {
       const state = readStateFile();
       const structuralChanged =
         image !== existing.image ||
         command !== existing.command ||
+        keepInteractiveTty !== Boolean(existing.keepInteractiveTty) ||
         dataPath !== existing.dataPath ||
         dataMountTarget !== existing.dataMountTarget ||
         network !== existing.network ||
+        (staticIpv4 ?? null) !== (existing.staticIpv4 ?? null) ||
         diskQuotaMode !== existing.diskQuotaMode ||
         JSON.stringify(ports) !== JSON.stringify(existing.ports) ||
         JSON.stringify(mounts) !== JSON.stringify(existing.mounts) ||
@@ -1915,7 +2979,7 @@ export const dockerService = {
       if (!structuralChanged) {
         const updateArgs = ['update', '--restart', restartPolicy];
         if (cpu.numeric !== null) updateArgs.push('--cpus', String(cpu.numeric));
-        if (cpuWeight > 0) updateArgs.push('--cpu-shares', String(cpuWeight));
+        if (cpuWeight > 0 && cpuWeight !== 1024) updateArgs.push('--cpu-shares', String(cpuWeight));
         if (cpusetCpus) updateArgs.push('--cpuset-cpus', cpusetCpus);
         if (memory.bytes !== null) {
           updateArgs.push('--memory', String(memory.bytes));
@@ -1927,12 +2991,12 @@ export const dockerService = {
         if (pidsLimit !== 'Ilimitado') {
           updateArgs.push('--pids-limit', pidsLimit);
         }
-        if (ioWeight >= 10 && ioWeight <= 1000) {
+        if (ioWeight >= 10 && ioWeight <= 1000 && ioWeight !== 500) {
           updateArgs.push('--blkio-weight', String(ioWeight));
         }
         updateArgs.push(name);
 
-        const res = await execCmd('docker', updateArgs, 20000);
+        const res = await execDockerWithCgroupFallback(updateArgs, 20000);
         if (!res.ok) {
           throw new DockerValidationError(
             `Erro ao atualizar limites do contêiner "${name}": ${res.stderr.trim()}`,
@@ -1963,6 +3027,7 @@ export const dockerService = {
             image,
             restartPolicy,
             command,
+            keepInteractiveTty,
             cpuNumeric: cpu.numeric,
             cpuWeight,
             cpusetCpus,
@@ -1976,13 +3041,14 @@ export const dockerService = {
             diskQuotaMode,
             mounts,
             network,
+            networkInfo,
             staticIpv4,
             ports,
             environmentVars,
           },
           wasRunning ? 'run' : 'create'
         );
-        const recreateRes = await execCmd('docker', runArgs, 180000);
+        const recreateRes = await execDockerWithCgroupFallback(runArgs, 180000);
         if (!recreateRes.ok) {
           throw new DockerValidationError(
             `Erro ao recriar contêiner "${name}" com nova configuração: ${recreateRes.stderr.trim()}`,
@@ -2000,6 +3066,8 @@ export const dockerService = {
           ioWeight,
           cpusetCpus,
           pidsLimit,
+          keepInteractiveTty,
+          staticIpv4,
         };
       }
 
@@ -2013,13 +3081,15 @@ export const dockerService = {
         ioWeight,
         cpusetCpus,
         pidsLimit,
+        keepInteractiveTty,
+        staticIpv4,
       };
       writeStateFileAtomic(state);
 
       logService.recordDockerLifecycleEvent(
         name,
         'system',
-        `[docker] Configuração de "${name}" atualizada (CPU: ${cpu.label} · RAM: ${memory.label} · Disco: ${disk.label}).`
+        `[docker] Configuração de "${name}" atualizada (rede: ${network}${staticIpv4 ? ` · IP: ${staticIpv4}` : ''} · CPU: ${cpu.label} · RAM: ${memory.label} · Disco: ${disk.label}).`
       );
 
       const refreshed = await this.getOverview();
@@ -2043,6 +3113,7 @@ export const dockerService = {
       image,
       restartPolicy,
       command,
+      keepInteractiveTty,
       cpuLimit: cpu.label,
       cpuWeight,
       cpusetCpus,
@@ -2056,8 +3127,9 @@ export const dockerService = {
       diskQuotaMode,
       mounts,
       network,
-      ipv4: staticIpv4 ?? prev.ipv4,
-      ports,
+      staticIpv4,
+      ipv4: staticIpv4 ?? (network === prev.network ? prev.ipv4 : null),
+      ports: networkInfo?.isLan || network === 'host' || network === 'none' ? [] : ports,
       environmentVars,
       usage: {
         ...prev.usage,
@@ -2073,7 +3145,7 @@ export const dockerService = {
     logService.recordDockerLifecycleEvent(
       name,
       'system',
-      `[docker] Configuração de "${name}" atualizada (CPU: ${cpu.label} · RAM: ${memory.label} · Disco: ${disk.label} · Dados: ${dataPath}).`
+      `[docker] Configuração de "${name}" atualizada (rede: ${network}${staticIpv4 ? ` · IP: ${staticIpv4}` : ''} · CPU: ${cpu.label} · RAM: ${memory.label} · Disco: ${disk.label}).`
     );
 
     return updated;

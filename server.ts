@@ -2126,6 +2126,58 @@ async function startServer() {
     }
   );
 
+  app.post(
+    '/api/docker/networks/lan',
+    requireAuth,
+    requirePermission('dockerManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem criar redes Docker globais.',
+        });
+        return;
+      }
+      try {
+        const network = await dockerService.createLanNetwork(req.body ?? {});
+        res.status(201).json({ network });
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao criar rede LAN Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/docker/networks/:name',
+    requireAuth,
+    requirePermission('dockerManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem remover redes Docker globais.',
+        });
+        return;
+      }
+      try {
+        await dockerService.deleteNetwork(req.params.name);
+        res.json({ deleted: true });
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao remover rede Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
   app.get('/api/package/deb/status', requireAuth, (_req, res) => {
     const latest = resolveLatestDebFile();
     if (!latest) {

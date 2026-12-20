@@ -737,6 +737,53 @@ export interface DockerResourceUsage {
   pidsCurrent: number;
 }
 
+export type DockerLanDriver = 'macvlan' | 'ipvlan';
+
+export interface DockerNetworkInfo {
+  id: string;
+  name: string;
+  driver: string;
+  scope: string;
+  subnet: string | null;
+  gateway: string | null;
+  ipRange: string | null;
+  parentInterface: string | null;
+  isBuiltin: boolean;
+  isLan: boolean;
+  supportsStaticIp: boolean;
+  containersCount: number;
+}
+
+export interface DockerHostInterfaceOption {
+  name: string;
+  ipv4Cidr: string | null;
+  isBridge: boolean;
+  isDefaultRoute: boolean;
+  isUp: boolean;
+}
+
+export interface DockerLanNetworkSuggestion {
+  parentInterface: string;
+  hostIp: string;
+  subnet: string;
+  prefixLength: number;
+  gateway: string;
+  suggestedNetworkName: string;
+  existingLanNetworkName: string | null;
+  suggestedContainerIp: string | null;
+  availableInterfaces: DockerHostInterfaceOption[];
+}
+
+export interface CreateDockerLanNetworkPayload {
+  name?: string;
+  driver?: DockerLanDriver;
+  parentInterface: string;
+  subnet: string;
+  gateway: string;
+  ipRange?: string;
+  auxHostIp?: string;
+}
+
 export interface DockerContainer {
   id: string;
   name: string;
@@ -744,9 +791,14 @@ export interface DockerContainer {
   state: DockerContainerState;
   statusText: string;
   ipv4: string | null;
+  staticIpv4?: string | null;
   network: string;
   restartPolicy: DockerRestartPolicy;
   command: string;
+  keepInteractiveTty?: boolean;
+  exitCode?: number | null;
+  stateError?: string | null;
+  oomKilled?: boolean;
 
   // Configurable resource limits (matching LXC)
   cpuLimit: string;
@@ -809,6 +861,8 @@ export interface DockerOverviewResponse {
   daemonMessage: string | null;
   daemonConfig: DockerDaemonConfig;
   networks: string[];
+  networkDetails: DockerNetworkInfo[];
+  lanSuggestion: DockerLanNetworkSuggestion | null;
   containers: DockerContainer[];
   images: DockerImageInfo[];
 }
@@ -818,6 +872,7 @@ export interface CreateDockerContainerPayload {
   image: string;
   restartPolicy?: DockerRestartPolicy;
   command?: string;
+  keepInteractiveTty?: boolean;
 
   cpuLimit?: string;
   cpuWeight?: number;
@@ -844,6 +899,7 @@ export interface UpdateDockerContainerPayload {
   image?: string;
   restartPolicy?: DockerRestartPolicy;
   command?: string;
+  keepInteractiveTty?: boolean;
 
   cpuLimit?: string;
   cpuWeight?: number;

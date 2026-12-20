@@ -8,6 +8,7 @@ import {
   FolderOpen,
   HardDrive,
   Layers,
+  Network,
   Pause,
   PauseCircle,
   Play,
@@ -26,7 +27,10 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import { lxcClient } from '../services/lxcClient.ts';
 import type {
   CreateDockerContainerPayload,
+  CreateDockerLanNetworkPayload,
   DockerContainer,
+  DockerLanDriver,
+  DockerNetworkInfo,
   DockerOverviewResponse,
   UpdateDockerContainerPayload,
   UserPermissions,
@@ -43,7 +47,7 @@ interface DockerViewProps {
   onOpenImagesTab?: () => void;
 }
 
-type DockerSubTab = 'containers' | 'images' | 'daemon';
+type DockerSubTab = 'containers' | 'networks' | 'images' | 'daemon';
 type DockerStatusFilter = 'ALL' | 'RUNNING' | 'STOPPED';
 
 function formatBytes(bytes: number | null | undefined): string {
@@ -113,6 +117,18 @@ export function DockerView({
   const [daemonRestartOnSave, setDaemonRestartOnSave] = useState(false);
   const [isSavingDaemon, setIsSavingDaemon] = useState(false);
 
+  // Networks Form (LAN macvlan / ipvlan)
+  const [netName, setNetName] = useState('');
+  const [netDriver, setNetDriver] = useState<DockerLanDriver>('macvlan');
+  const [netParentInterface, setNetParentInterface] = useState('');
+  const [netSubnet, setNetSubnet] = useState('');
+  const [netGateway, setNetGateway] = useState('');
+  const [netIpRange, setNetIpRange] = useState('');
+  const [netAuxHostIp, setNetAuxHostIp] = useState('');
+  const [isCreatingNetwork, setIsCreatingNetwork] = useState(false);
+  const [confirmDeleteNetName, setConfirmDeleteNetName] = useState<string | null>(null);
+  const [deletingNetName, setDeletingNetName] = useState<string | null>(null);
+
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const loadOverview = useCallback(async (silent = false) => {
@@ -127,6 +143,14 @@ export function DockerView({
       setDaemonLogMaxSize(data.daemonConfig.logMaxSize);
       setDaemonLogMaxFile(data.daemonConfig.logMaxFile);
       setDaemonLiveRestore(data.daemonConfig.liveRestore);
+      if (data.lanSuggestion) {
+        const s = data.lanSuggestion;
+        setNetName((prev) => prev || s.suggestedNetworkName);
+        setNetParentInterface((prev) => prev || s.parentInterface);
+        setNetSubnet((prev) => prev || s.subnet);
+        setNetGateway((prev) => prev || s.gateway);
+        setNetAuxHostIp((prev) => prev || s.hostIp);
+      }
     } catch (error) {
       setErrorMessage(
         error instanceof Error ? error.message : 'Erro ao consultar o ambiente Docker.'
@@ -152,6 +176,8 @@ export function DockerView({
 
   const containers = overview?.containers ?? [];
   const images = overview?.images ?? [];
+  const networkDetails = overview?.networkDetails ?? [];
+  const lanSuggestion = overview?.lanSuggestion ?? null;
   const daemonConfig = overview?.daemonConfig ?? null;
 
   const filteredContainers = useMemo(() => {
@@ -239,18 +265,86 @@ export function DockerView({
   const handleCreateSubmit = async (payload: CreateDockerContainerPayload) => {
     setIsSubmittingModal(true);
     setModalError(null);
+    setErrorMessage(null);
+    setFeedbackMessage(null);
     try {
       const created = await lxcClient.createDockerContainer(payload);
       setIsModalOpen(false);
       setEditingContainer(null);
-      setFeedbackMessage(
-        `Contêiner Docker "${created.name}" criado (dados em ${created.dataPath} · cota ${created.diskQuota}).`
-      );
+      if (payload.startAfterCreate !== false && created.state !== 'RUNNING') {
+        const reason = created.oomKilled
+          ? 'encerrado por falta de memória RAM (OOMKilled)'
+          : created.stateError
+            ? created.stateError
+            : created.statusText || 'encerrou logo após iniciar';
+        setErrorMessage(
+          `Contêiner "${created.name}" foi criado, mas não permaneceu em execução (${reason}). Abra os Logs para ver o motivo ou ative "Manter terminal interativo (-it)" em Configurar.`
+        );
+      } else {
+        setFeedbackMessage(
+          `Contêiner Docker "${created.name}" criado${created.ipv4 ? ` com IP ${created.ipv4}` : ''} (dados em ${created.dataPath} · cota ${created.diskQuota}).`
+        );
+      }
       await loadOverview(true);
     } catch (error) {
       setModalError(error instanceof Error ? error.message : 'Erro ao criar contêiner Docker.');
     } finally {
       setIsSubmittingModal(false);
+    }
+  };
+
+  const handleCreateLanNetwork = async (
+    payload: CreateDockerLanNetworkPayload
+  ): Promise<DockerNetworkInfo> => {
+    setErrorMessage(null);
+    setFeedbackMessage(null);
+    const created = await lxcClient.createDockerLanNetwork(payload);
+    setFeedbackMessage(
+      `Rede LAN "${created.name}" (${created.driver} em ${created.parentInterface ?? payload.parentInterface} · ${created.subnet ?? payload.subnet}) criada com sucesso.`
+    );
+    await loadOverview(true);
+    return created;
+  };
+
+  const handleCreateLanNetworkForm = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setIsCreatingNetwork(true);
+    setErrorMessage(null);
+    setFeedbackMessage(null);
+    try {
+      await handleCreateLanNetwork({
+        name: netName.trim() || undefined,
+        driver: netDriver,
+        parentInterface: netParentInterface.trim(),
+        subnet: netSubnet.trim(),
+        gateway: netGateway.trim(),
+        ipRange: netIpRange.trim() || undefined,
+        auxHostIp: netAuxHostIp.trim() || undefined,
+      });
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : 'Erro ao criar rede LAN no Docker.'
+      );
+    } finally {
+      setIsCreatingNetwork(false);
+    }
+  };
+
+  const handleDeleteNetwork = async (name: string) => {
+    setDeletingNetName(name);
+    setErrorMessage(null);
+    setFeedbackMessage(null);
+    try {
+      await lxcClient.deleteDockerNetwork(name);
+      setConfirmDeleteNetName(null);
+      setFeedbackMessage(`Rede Docker "${name}" removida.`);
+      await loadOverview(true);
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : `Erro ao remover rede "${name}".`
+      );
+    } finally {
+      setDeletingNetName(null);
     }
   };
 
@@ -534,6 +628,7 @@ export function DockerView({
           {(
             [
               { id: 'containers', label: `Contêineres (${containers.length})`, icon: Layers },
+              { id: 'networks', label: `Redes (${networkDetails.length})`, icon: Network },
               { id: 'images', label: `Imagens (${images.length})`, icon: Download },
               { id: 'daemon', label: 'Armazenamento e Daemon', icon: Settings2 },
             ] as const
@@ -724,19 +819,24 @@ export function DockerView({
                           </div>
                         </td>
 
-                        <td className="py-3 px-3 whitespace-nowrap">
+                        <td className="py-3 px-3">
                           {isRunning ? (
-                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
                               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                               <span>Em execução</span>
                             </span>
                           ) : isPaused ? (
-                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400">
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap">
                               <PauseCircle className="w-3.5 h-3.5 shrink-0" />
                               <span>Pausado</span>
                             </span>
+                          ) : c.state === 'RESTARTING' ? (
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap">
+                              <RotateCw className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                              <span>Reiniciando</span>
+                            </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">
                               <Square className="w-3 h-3 shrink-0" />
                               <span>Parado</span>
                             </span>
@@ -744,6 +844,20 @@ export function DockerView({
                           <div className="text-[11px] text-slate-400 dark:text-slate-500 font-mono">
                             {c.restartPolicy}
                           </div>
+                          {!isRunning && !isPaused && (c.oomKilled || c.stateError || c.statusText) && (
+                            <div
+                              title={c.stateError || c.statusText}
+                              className={`mt-0.5 text-[11px] truncate max-w-[190px] ${
+                                c.oomKilled || c.stateError || (c.exitCode !== null && c.exitCode !== undefined && c.exitCode !== 0)
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {c.oomKilled
+                                ? 'Sem memória RAM (OOM)'
+                                : c.stateError || c.statusText}
+                            </div>
+                          )}
                         </td>
 
                         <td className="py-3 px-3 whitespace-nowrap">
@@ -810,16 +924,30 @@ export function DockerView({
                         </td>
 
                         <td className="hidden xl:table-cell py-3 px-3 whitespace-nowrap">
-                          <div className="text-xs font-mono text-slate-700 dark:text-slate-200">
-                            {c.ipv4 ?? '—'} <span className="text-slate-400">({c.network})</span>
-                          </div>
-                          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate max-w-[170px]">
-                            {c.ports.length > 0
-                              ? c.ports
-                                  .map((p) => `${p.hostPort}:${p.containerPort}/${p.protocol}`)
-                                  .join(', ')
-                              : 'Sem portas expostas'}
-                          </div>
+                          {(() => {
+                            const netInfo = networkDetails.find((n) => n.name === c.network);
+                            const isLan = Boolean(netInfo?.isLan);
+                            return (
+                              <>
+                                <div className="text-xs font-mono text-slate-700 dark:text-slate-200">
+                                  {c.ipv4 ?? c.staticIpv4 ?? '—'}{' '}
+                                  <span className="text-slate-400">
+                                    ({c.network}
+                                    {isLan ? ' · LAN' : ''})
+                                  </span>
+                                </div>
+                                <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate max-w-[180px]">
+                                  {isLan
+                                    ? 'Acesso direto pelo IP da LAN'
+                                    : c.ports.length > 0
+                                      ? c.ports
+                                          .map((p) => `${p.hostPort}:${p.containerPort}/${p.protocol}`)
+                                          .join(', ')
+                                      : 'Sem portas expostas'}
+                                </div>
+                              </>
+                            );
+                          })()}
                         </td>
 
                         <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
@@ -1003,7 +1131,327 @@ export function DockerView({
         </div>
       )}
 
-      {/* SUBTAB 2: IMAGES */}
+      {/* SUBTAB 2: NETWORKS */}
+      {subTab === 'networks' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                Redes Docker Disponíveis
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Para atribuir um IP da rede do servidor a um contêiner Docker, use uma rede <span className="font-mono">macvlan</span> ou <span className="font-mono">ipvlan</span> ligada à interface principal do servidor.
+              </p>
+            </div>
+
+            {networkDetails.length === 0 ? (
+              <div className="px-6 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
+                Nenhuma rede Docker encontrada.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/80 text-xs font-medium text-slate-500 dark:text-slate-400">
+                      <th scope="col" className="py-3 pl-4 pr-3">
+                        Rede
+                      </th>
+                      <th scope="col" className="py-3 px-3">
+                        Driver / Interface
+                      </th>
+                      <th scope="col" className="py-3 px-3">
+                        Sub-rede / Gateway
+                      </th>
+                      <th scope="col" className="py-3 px-3 text-right">
+                        Contêineres
+                      </th>
+                      <th scope="col" className="py-3 pl-3 pr-4 text-right">
+                        Ação
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
+                    {networkDetails.map((net) => {
+                      const isConfirm = confirmDeleteNetName === net.name;
+                      const isDeleting = deletingNetName === net.name;
+                      return (
+                        <tr
+                          key={`${net.id}-${net.name}`}
+                          className="hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                        >
+                          <td className="py-3 pl-4 pr-3">
+                            <div className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                              {net.name}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {net.isLan
+                                ? 'Rede LAN do servidor (IP fixo)'
+                                : net.supportsStaticIp
+                                  ? 'Customizada (IP fixo)'
+                                  : 'Padrão do Docker'}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 font-mono text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                            <div>{net.driver}</div>
+                            {net.parentInterface && (
+                              <div className="text-[11px] text-slate-400">
+                                pai: {net.parentInterface}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 font-mono text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                            <div>{net.subnet ?? '—'}</div>
+                            {net.gateway && (
+                              <div className="text-[11px] text-slate-400">gw: {net.gateway}</div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 font-mono tabular-nums text-xs text-right text-slate-700 dark:text-slate-300">
+                            {net.containersCount}
+                          </td>
+                          <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
+                            {net.isBuiltin ? (
+                              <span className="text-[11px] text-slate-400">Sistema</span>
+                            ) : permissions.dockerManage ? (
+                              isConfirm ? (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isDeleting}
+                                    onClick={() => void handleDeleteNetwork(net.name)}
+                                    className="px-2 py-1 text-xs font-medium text-white bg-rose-600 hover:bg-rose-500 rounded-md disabled:opacity-50"
+                                  >
+                                    {isDeleting ? 'Removendo...' : 'Confirmar'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isDeleting}
+                                    onClick={() => setConfirmDeleteNetName(null)}
+                                    className="px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 rounded-md"
+                                  >
+                                    Cancelar
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={net.containersCount > 0}
+                                  onClick={() => setConfirmDeleteNetName(net.name)}
+                                  title={
+                                    net.containersCount > 0
+                                      ? 'Desconecte ou remova os contêineres desta rede primeiro'
+                                      : 'Remover rede Docker'
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-rose-700 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 rounded-md disabled:opacity-35"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>Remover</span>
+                                </button>
+                              )
+                            ) : (
+                              <span className="text-[11px] text-slate-400">Somente leitura</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <form
+            onSubmit={(e) => void handleCreateLanNetworkForm(e)}
+            className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 self-start"
+          >
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                Criar Rede LAN do Servidor
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Conecta contêineres Docker diretamente à rede física/bridge do servidor para receberem IPs próprios (como os contêineres LXC).
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="docker-lan-name"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Nome da rede
+                </label>
+                <input
+                  id="docker-lan-name"
+                  type="text"
+                  required
+                  disabled={!permissions.dockerManage}
+                  value={netName}
+                  onChange={(e) => setNetName(e.target.value)}
+                  placeholder="lan-br0"
+                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-60"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="docker-lan-driver"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Driver LAN
+                </label>
+                <select
+                  id="docker-lan-driver"
+                  disabled={!permissions.dockerManage}
+                  value={netDriver}
+                  onChange={(e) => setNetDriver(e.target.value as DockerLanDriver)}
+                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-60"
+                >
+                  <option value="macvlan">macvlan (MAC próprio na LAN)</option>
+                  <option value="ipvlan">ipvlan (L2, compartilha MAC)</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="docker-lan-parent"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+              >
+                Interface pai do servidor
+              </label>
+              {lanSuggestion && lanSuggestion.availableInterfaces.length > 0 ? (
+                <select
+                  id="docker-lan-parent"
+                  disabled={!permissions.dockerManage}
+                  value={netParentInterface}
+                  onChange={(e) => setNetParentInterface(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-60"
+                >
+                  {lanSuggestion.availableInterfaces.map((iface) => (
+                    <option key={iface.name} value={iface.name}>
+                      {iface.name}
+                      {iface.ipv4Cidr ? ` · ${iface.ipv4Cidr}` : ''}
+                      {iface.isDefaultRoute ? ' (Rota padrão)' : ''}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  id="docker-lan-parent"
+                  type="text"
+                  required
+                  disabled={!permissions.dockerManage}
+                  value={netParentInterface}
+                  onChange={(e) => setNetParentInterface(e.target.value)}
+                  placeholder="br0"
+                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-60"
+                />
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="docker-lan-subnet"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Sub-rede (CIDR)
+                </label>
+                <input
+                  id="docker-lan-subnet"
+                  type="text"
+                  required
+                  disabled={!permissions.dockerManage}
+                  value={netSubnet}
+                  onChange={(e) => setNetSubnet(e.target.value)}
+                  placeholder="10.0.0.0/16"
+                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-60"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="docker-lan-gateway"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Gateway da rede
+                </label>
+                <input
+                  id="docker-lan-gateway"
+                  type="text"
+                  required
+                  disabled={!permissions.dockerManage}
+                  value={netGateway}
+                  onChange={(e) => setNetGateway(e.target.value)}
+                  placeholder="10.0.0.1"
+                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-60"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="docker-lan-aux"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  IP do servidor (reservado)
+                </label>
+                <input
+                  id="docker-lan-aux"
+                  type="text"
+                  disabled={!permissions.dockerManage}
+                  value={netAuxHostIp}
+                  onChange={(e) => setNetAuxHostIp(e.target.value)}
+                  placeholder="Ex.: 10.0.5.0"
+                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-60"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="docker-lan-range"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Faixa automática (opcional)
+                </label>
+                <input
+                  id="docker-lan-range"
+                  type="text"
+                  disabled={!permissions.dockerManage}
+                  value={netIpRange}
+                  onChange={(e) => setNetIpRange(e.target.value)}
+                  placeholder="Opcional (ex.: 10.0.5.128/25)"
+                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-60"
+                />
+              </div>
+            </div>
+
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              Dispositivos na sua rede local acessam o contêiner diretamente pelo IP atribuído. Por padrão do kernel Linux, o próprio servidor não conversa diretamente com contêineres <span className="font-mono">macvlan</span> na mesma interface, mas outros computadores e contêineres LXC na rede acessam normalmente.
+            </p>
+
+            {permissions.dockerManage ? (
+              <div className="pt-1 flex justify-end">
+                <button
+                  type="submit"
+                  disabled={isCreatingNetwork || !overview?.daemonRunning}
+                  className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors disabled:opacity-50"
+                >
+                  {isCreatingNetwork ? 'Criando rede LAN...' : 'Criar rede LAN no Docker'}
+                </button>
+              </div>
+            ) : (
+              <p className="text-xs text-amber-700 dark:text-amber-400">
+                Sua conta não tem permissão para criar ou remover redes Docker.
+              </p>
+            )}
+          </form>
+        </div>
+      )}
+
+      {/* SUBTAB 3: IMAGES */}
       {subTab === 'images' && (
         <div className="space-y-4">
           {permissions.dockerManage && overview?.daemonRunning && (
@@ -1367,11 +1815,14 @@ export function DockerView({
         defaultDataBaseDir={daemonConfig?.defaultDataBaseDir ?? '/srv/docker/containers'}
         pquotaSupported={Boolean(daemonConfig?.pquotaSupported)}
         networks={overview?.networks ?? ['bridge', 'host', 'none']}
+        networkDetails={networkDetails}
+        lanSuggestion={lanSuggestion}
         localImages={images}
         initialImage={preselectedImage}
         isSubmitting={isSubmittingModal}
         errorMessage={modalError}
         onManageImages={onOpenImagesTab}
+        onCreateLanNetwork={permissions.dockerManage ? handleCreateLanNetwork : undefined}
         onClose={() => {
           if (!isSubmittingModal) {
             setIsModalOpen(false);

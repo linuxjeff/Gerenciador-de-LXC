@@ -13,11 +13,14 @@ import {
 import { useEffect, useState, type FormEvent } from 'react';
 import type {
   CreateDockerContainerPayload,
+  CreateDockerLanNetworkPayload,
   DockerContainer,
   DockerDiskQuotaMode,
   DockerEnvVar,
   DockerImageInfo,
+  DockerLanNetworkSuggestion,
   DockerMountMapping,
+  DockerNetworkInfo,
   DockerPortMapping,
   DockerRestartPolicy,
   UpdateDockerContainerPayload,
@@ -29,11 +32,14 @@ interface DockerContainerModalProps {
   defaultDataBaseDir: string;
   pquotaSupported: boolean;
   networks: string[];
+  networkDetails?: DockerNetworkInfo[];
+  lanSuggestion?: DockerLanNetworkSuggestion | null;
   localImages?: DockerImageInfo[];
   initialImage?: string | null;
   isSubmitting: boolean;
   errorMessage: string | null;
   onManageImages?: () => void;
+  onCreateLanNetwork?: (payload: CreateDockerLanNetworkPayload) => Promise<DockerNetworkInfo>;
   onClose: () => void;
   onCreate: (payload: CreateDockerContainerPayload) => Promise<void>;
   onUpdate: (name: string, payload: UpdateDockerContainerPayload) => Promise<void>;
@@ -59,17 +65,40 @@ function randomId(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+function isLikelyShellOnlyImage(image: string): boolean {
+  const normalized = image.trim().toLowerCase().split('@')[0];
+  const withoutTag = normalized.split(':')[0];
+  const baseName = withoutTag.split('/').pop() ?? '';
+  return [
+    'debian',
+    'ubuntu',
+    'alpine',
+    'busybox',
+    'archlinux',
+    'fedora',
+    'centos',
+    'rockylinux',
+    'almalinux',
+    'opensuse',
+    'kali',
+    'kali-rolling',
+  ].includes(baseName);
+}
+
 export function DockerContainerModal({
   isOpen,
   editingContainer,
   defaultDataBaseDir,
   pquotaSupported,
   networks,
+  networkDetails = [],
+  lanSuggestion = null,
   localImages = [],
   initialImage = null,
   isSubmitting,
   errorMessage,
   onManageImages,
+  onCreateLanNetwork,
   onClose,
   onCreate,
   onUpdate,
@@ -82,6 +111,8 @@ export function DockerContainerModal({
   const [image, setImage] = useState('nginx:alpine');
   const [restartPolicy, setRestartPolicy] = useState<DockerRestartPolicy>('unless-stopped');
   const [command, setCommand] = useState('');
+  const [keepInteractiveTty, setKeepInteractiveTty] = useState(false);
+  const [ttyManuallyToggled, setTtyManuallyToggled] = useState(false);
   const [startAfterCreate, setStartAfterCreate] = useState(true);
 
   // Resources
@@ -105,6 +136,7 @@ export function DockerContainerModal({
   const [network, setNetwork] = useState('bridge');
   const [staticIpv4, setStaticIpv4] = useState('');
   const [ports, setPorts] = useState<DockerPortMapping[]>([]);
+  const [isCreatingLanNet, setIsCreatingLanNet] = useState(false);
 
   // Env vars
   const [envVars, setEnvVars] = useState<DockerEnvVar[]>([]);
@@ -115,12 +147,15 @@ export function DockerContainerModal({
     if (!isOpen) return;
     setActiveTab('general');
     setLocalError(null);
+    setIsCreatingLanNet(false);
 
     if (editingContainer) {
       setName(editingContainer.name);
       setImage(editingContainer.image);
       setRestartPolicy(editingContainer.restartPolicy);
       setCommand(editingContainer.command);
+      setKeepInteractiveTty(Boolean(editingContainer.keepInteractiveTty));
+      setTtyManuallyToggled(true);
       setStartAfterCreate(true);
 
       setCpuLimit(editingContainer.cpuLimit);
@@ -139,7 +174,7 @@ export function DockerContainerModal({
       setMounts(editingContainer.mounts.map((m) => ({ ...m })));
 
       setNetwork(editingContainer.network || 'bridge');
-      setStaticIpv4('');
+      setStaticIpv4(editingContainer.staticIpv4 ?? '');
       setPorts(editingContainer.ports.map((p) => ({ ...p })));
       setEnvVars(editingContainer.environmentVars.map((e) => ({ ...e })));
     } else {
@@ -156,6 +191,8 @@ export function DockerContainerModal({
       setImage(preferredImage);
       setRestartPolicy('unless-stopped');
       setCommand('');
+      setKeepInteractiveTty(isLikelyShellOnlyImage(preferredImage));
+      setTtyManuallyToggled(false);
       setStartAfterCreate(true);
 
       setCpuLimit('1 vCPU');
@@ -175,12 +212,36 @@ export function DockerContainerModal({
 
       setNetwork('bridge');
       setStaticIpv4('');
-      setPorts([{ id: randomId('prt'), hostPort: 8081, containerPort: 80, protocol: 'tcp' }]);
+      setPorts(
+        matchedPreset && matchedPreset.port > 0
+          ? [
+              {
+                id: randomId('prt'),
+                hostPort: matchedPreset.port === 80 ? 8081 : matchedPreset.port,
+                containerPort: matchedPreset.port,
+                protocol: 'tcp',
+              },
+            ]
+          : []
+      );
       setEnvVars([{ id: randomId('env'), key: 'TZ', value: 'America/Sao_Paulo' }]);
     }
-  }, [isOpen, editingContainer, defaultDataBaseDir]);
+  }, [isOpen, editingContainer, defaultDataBaseDir, initialImage]);
 
   if (!isOpen) return null;
+
+  const selectedNetworkInfo = networkDetails.find((n) => n.name === network) ?? null;
+  const existingLanNetworks = networkDetails.filter((n) => n.isLan);
+  const primaryLanNetwork =
+    existingLanNetworks.find((n) => n.name === lanSuggestion?.existingLanNetworkName) ??
+    existingLanNetworks[0] ??
+    null;
+  const isLanNetworkSelected = Boolean(selectedNetworkInfo?.isLan);
+  const staticIpDisabled =
+    network === 'bridge' ||
+    network === 'host' ||
+    network === 'none' ||
+    (selectedNetworkInfo ? !selectedNetworkInfo.supportsStaticIp : false);
 
   const handleNameChange = (val: string) => {
     setName(val);
@@ -191,11 +252,21 @@ export function DockerContainerModal({
     }
   };
 
+  const handleImageInputChange = (nextImage: string) => {
+    setImage(nextImage);
+    if (!isEdit && !ttyManuallyToggled) {
+      setKeepInteractiveTty(isLikelyShellOnlyImage(nextImage));
+    }
+  };
+
   const applyImagePreset = (preset: (typeof IMAGE_PRESETS)[number]) => {
     setImage(preset.image);
     if (!isEdit) {
       setDataMountTarget(preset.dataTarget);
-      if (preset.port > 0) {
+      if (!ttyManuallyToggled) {
+        setKeepInteractiveTty(isLikelyShellOnlyImage(preset.image));
+      }
+      if (preset.port > 0 && !isLanNetworkSelected) {
         setPorts([
           {
             id: randomId('prt'),
@@ -207,6 +278,42 @@ export function DockerContainerModal({
       } else {
         setPorts([]);
       }
+    }
+  };
+
+  const handleUseOrCreateLanNetwork = async () => {
+    setLocalError(null);
+    if (primaryLanNetwork) {
+      setNetwork(primaryLanNetwork.name);
+      if (!staticIpv4.trim() && lanSuggestion?.suggestedContainerIp) {
+        setStaticIpv4(lanSuggestion.suggestedContainerIp);
+      }
+      return;
+    }
+    if (!lanSuggestion || !onCreateLanNetwork) return;
+
+    setIsCreatingLanNet(true);
+    try {
+      const created = await onCreateLanNetwork({
+        name: lanSuggestion.suggestedNetworkName,
+        driver: 'macvlan',
+        parentInterface: lanSuggestion.parentInterface,
+        subnet: lanSuggestion.subnet,
+        gateway: lanSuggestion.gateway,
+        auxHostIp: lanSuggestion.hostIp,
+      });
+      setNetwork(created.name);
+      if (!staticIpv4.trim() && lanSuggestion.suggestedContainerIp) {
+        setStaticIpv4(lanSuggestion.suggestedContainerIp);
+      }
+    } catch (error) {
+      setLocalError(
+        error instanceof Error
+          ? error.message
+          : 'Não foi possível criar a rede LAN no servidor.'
+      );
+    } finally {
+      setIsCreatingLanNet(false);
     }
   };
 
@@ -235,11 +342,16 @@ export function DockerContainerModal({
     const effectiveQuotaMode: DockerDiskQuotaMode =
       diskQuota.trim().toLowerCase() === 'ilimitado' ? 'none' : diskQuotaMode;
 
+    const effectiveStaticIp = staticIpDisabled ? undefined : staticIpv4.trim() || undefined;
+    const effectivePorts =
+      network === 'host' || network === 'none' || isLanNetworkSelected ? [] : ports;
+
     if (isEdit && editingContainer) {
       const payload: UpdateDockerContainerPayload = {
         image: image.trim(),
         restartPolicy,
         command: command.trim(),
+        keepInteractiveTty,
         cpuLimit: cpuLimit.trim(),
         cpuWeight: Number(cpuWeight) || 1024,
         cpusetCpus: cpusetCpus.trim(),
@@ -253,8 +365,8 @@ export function DockerContainerModal({
         diskQuotaMode: effectiveQuotaMode,
         mounts: cleanedMounts,
         network: network.trim() || 'bridge',
-        staticIpv4: staticIpv4.trim() || undefined,
-        ports,
+        staticIpv4: effectiveStaticIp,
+        ports: effectivePorts,
         environmentVars: cleanedEnv,
         recreateIfNeeded: true,
       };
@@ -265,6 +377,7 @@ export function DockerContainerModal({
         image: image.trim(),
         restartPolicy,
         command: command.trim(),
+        keepInteractiveTty,
         cpuLimit: cpuLimit.trim(),
         cpuWeight: Number(cpuWeight) || 1024,
         cpusetCpus: cpusetCpus.trim(),
@@ -278,8 +391,8 @@ export function DockerContainerModal({
         diskQuotaMode: effectiveQuotaMode,
         mounts: cleanedMounts,
         network: network.trim() || 'bridge',
-        staticIpv4: staticIpv4.trim() || undefined,
-        ports,
+        staticIpv4: effectiveStaticIp,
+        ports: effectivePorts,
         environmentVars: cleanedEnv,
         startAfterCreate,
       };
@@ -432,7 +545,7 @@ export function DockerContainerModal({
                     type="text"
                     required
                     value={image}
-                    onChange={(e) => setImage(e.target.value)}
+                    onChange={(e) => handleImageInputChange(e.target.value)}
                     placeholder="ex: nginx:alpine, postgres:16-alpine, ghcr.io/org/app:latest"
                     className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
                   />
@@ -489,7 +602,7 @@ export function DockerContainerModal({
                                       if (preset) {
                                         applyImagePreset(preset);
                                       } else {
-                                        setImage(ref);
+                                        handleImageInputChange(ref);
                                       }
                                     }}
                                     className={`px-2.5 py-1 text-[11px] font-mono rounded border transition-colors ${
@@ -549,19 +662,41 @@ export function DockerContainerModal({
                   />
                 </div>
 
-                {!isEdit && (
-                  <label className="inline-flex items-center gap-2.5 cursor-pointer select-none pt-1">
+                <div className="space-y-2.5 pt-1">
+                  <label className="flex items-start gap-2.5 cursor-pointer select-none">
                     <input
                       type="checkbox"
-                      checked={startAfterCreate}
-                      onChange={(e) => setStartAfterCreate(e.target.checked)}
-                      className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 text-sky-600 focus:ring-sky-600"
+                      checked={keepInteractiveTty}
+                      onChange={(e) => {
+                        setKeepInteractiveTty(e.target.checked);
+                        setTtyManuallyToggled(true);
+                      }}
+                      className="mt-0.5 w-4 h-4 rounded border-slate-300 dark:border-slate-700 text-sky-600 focus:ring-sky-600"
                     />
-                    <span className="text-sm text-slate-700 dark:text-slate-200">
-                      Iniciar contêiner automaticamente após criar
+                    <span>
+                      <span className="block text-sm text-slate-700 dark:text-slate-200">
+                        Manter terminal interativo aberto (<span className="font-mono text-xs">-it</span>)
+                      </span>
+                      <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                        Necessário para imagens base de sistema (Debian, Ubuntu, Alpine) permanecerem em execução em segundo plano.
+                      </span>
                     </span>
                   </label>
-                )}
+
+                  {!isEdit && (
+                    <label className="inline-flex items-center gap-2.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={startAfterCreate}
+                        onChange={(e) => setStartAfterCreate(e.target.checked)}
+                        className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 text-sky-600 focus:ring-sky-600"
+                      />
+                      <span className="text-sm text-slate-700 dark:text-slate-200">
+                        Iniciar contêiner automaticamente após criar
+                      </span>
+                    </label>
+                  )}
+                </div>
               </div>
             )}
 
@@ -946,6 +1081,49 @@ export function DockerContainerModal({
             {/* TAB 4: NETWORK & PORTS */}
             {activeTab === 'network' && (
               <div className="space-y-5">
+                {lanSuggestion && (
+                  <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        IP na rede do servidor ({lanSuggestion.parentInterface} ·{' '}
+                        <span className="font-mono">{lanSuggestion.subnet}</span>)
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {primaryLanNetwork
+                          ? `Use a rede LAN "${primaryLanNetwork.name}" (${primaryLanNetwork.driver}) para dar um IP próprio da rede local a este contêiner.`
+                          : `A rede "bridge" padrão do Docker não aceita IP da sua LAN. Crie a rede "${lanSuggestion.suggestedNetworkName}" (macvlan em ${lanSuggestion.parentInterface}) para atribuir IPs da faixa ${lanSuggestion.subnet}.`}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!isLanNetworkSelected && (primaryLanNetwork || onCreateLanNetwork) && (
+                        <button
+                          type="button"
+                          disabled={isCreatingLanNet || isSubmitting}
+                          onClick={() => void handleUseOrCreateLanNetwork()}
+                          className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-md transition-colors whitespace-nowrap disabled:opacity-50"
+                        >
+                          {isCreatingLanNet
+                            ? 'Criando rede LAN...'
+                            : primaryLanNetwork
+                              ? `Usar ${primaryLanNetwork.name}`
+                              : `Criar ${lanSuggestion.suggestedNetworkName} e usar`}
+                        </button>
+                      )}
+                      {isLanNetworkSelected &&
+                        lanSuggestion.suggestedContainerIp &&
+                        staticIpv4.trim() !== lanSuggestion.suggestedContainerIp && (
+                          <button
+                            type="button"
+                            onClick={() => setStaticIpv4(lanSuggestion.suggestedContainerIp ?? '')}
+                            className="px-3 py-1.5 text-xs font-medium text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 hover:bg-sky-100 dark:hover:bg-sky-950 border border-sky-200 dark:border-sky-800 rounded-md whitespace-nowrap"
+                          >
+                            Sugerir {lanSuggestion.suggestedContainerIp}
+                          </button>
+                        )}
+                    </div>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label
@@ -957,14 +1135,47 @@ export function DockerContainerModal({
                     <select
                       id="docker-network"
                       value={network}
-                      onChange={(e) => setNetwork(e.target.value)}
+                      onChange={(e) => {
+                        const nextNet = e.target.value;
+                        setNetwork(nextNet);
+                        const info = networkDetails.find((n) => n.name === nextNet);
+                        if (
+                          nextNet === 'bridge' ||
+                          nextNet === 'host' ||
+                          nextNet === 'none' ||
+                          (info && !info.supportsStaticIp)
+                        ) {
+                          setStaticIpv4('');
+                        }
+                      }}
                       className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
                     >
-                      {Array.from(new Set([...networks, network])).map((net) => (
-                        <option key={net} value={net}>
-                          {net}
-                        </option>
-                      ))}
+                      {Array.from(
+                        new Set([
+                          ...networkDetails.map((n) => n.name),
+                          ...networks,
+                          network,
+                        ])
+                      ).map((net) => {
+                        const info = networkDetails.find((n) => n.name === net);
+                        let label = net;
+                        if (info?.isLan) {
+                          label = `${net} — LAN ${info.driver}${info.subnet ? ` (${info.subnet})` : ''}`;
+                        } else if (net === 'bridge') {
+                          label = 'bridge — NAT interno Docker';
+                        } else if (net === 'host') {
+                          label = 'host — Mesma rede do servidor';
+                        } else if (net === 'none') {
+                          label = 'none — Sem acesso de rede';
+                        } else if (info?.subnet) {
+                          label = `${net} — ${info.driver} (${info.subnet})`;
+                        }
+                        return (
+                          <option key={net} value={net}>
+                            {label}
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
 
@@ -973,17 +1184,30 @@ export function DockerContainerModal({
                       htmlFor="docker-static-ip"
                       className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
                     >
-                      IPv4 estático (opcional, redes customizadas)
+                      IPv4 estático {isLanNetworkSelected ? '(rede do servidor)' : '(redes customizadas)'}
                     </label>
                     <input
                       id="docker-static-ip"
                       type="text"
-                      disabled={network === 'host' || network === 'none'}
-                      value={staticIpv4}
+                      disabled={staticIpDisabled}
+                      value={staticIpDisabled ? '' : staticIpv4}
                       onChange={(e) => setStaticIpv4(e.target.value)}
-                      placeholder="Automático (DHCP interno)"
+                      placeholder={
+                        staticIpDisabled
+                          ? `Indisponível na rede "${network}"`
+                          : lanSuggestion?.suggestedContainerIp && isLanNetworkSelected
+                            ? `Ex.: ${lanSuggestion.suggestedContainerIp}`
+                            : 'Automático'
+                      }
                       className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-50"
                     />
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      {staticIpDisabled
+                        ? 'A rede bridge padrão não aceita IP fixo. Use a rede LAN do servidor acima para atribuir um IP da sua rede.'
+                        : selectedNetworkInfo?.subnet
+                          ? `Sub-rede: ${selectedNetworkInfo.subnet}${selectedNetworkInfo.gateway ? ` · Gateway: ${selectedNetworkInfo.gateway}` : ''}`
+                          : 'Informe um IPv4 livre dentro da sub-rede escolhida ou deixe vazio para automático.'}
+                    </p>
                   </div>
                 </div>
 
@@ -994,7 +1218,7 @@ export function DockerContainerModal({
                     </span>
                     <button
                       type="button"
-                      disabled={network === 'host' || network === 'none'}
+                      disabled={network === 'host' || network === 'none' || isLanNetworkSelected}
                       onClick={() =>
                         setPorts((prev) => [
                           ...prev,
@@ -1013,7 +1237,11 @@ export function DockerContainerModal({
                     </button>
                   </div>
 
-                  {ports.length === 0 ? (
+                  {isLanNetworkSelected ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Na rede LAN direta ({selectedNetworkInfo?.driver}), o contêiner recebe um IP próprio na rede do servidor e todas as portas dele já ficam acessíveis diretamente nesse IP (não é necessário mapear portas no host).
+                    </p>
+                  ) : ports.length === 0 ? (
                     <p className="text-xs text-slate-500 dark:text-slate-400">
                       Nenhuma porta publicada no host.
                     </p>
