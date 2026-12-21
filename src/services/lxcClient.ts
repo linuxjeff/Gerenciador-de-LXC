@@ -3,14 +3,38 @@ import type {
   AuthSessionResponse,
   AuthStatusResponse,
   AuthUser,
+  BackupDownloadTicketPayload,
+  BackupDownloadTicketResponse,
+  BackupEncryptionMode,
+  BackupOverviewResponse,
+  BackupRemoteConfigPublic,
+  BackupRestoreExecutePayload,
+  BackupRestoreResult,
+  BackupRestoreUploadCompleteResponse,
+  BackupRestoreUploadInitResponse,
+  BackupScheduleConfigPublic,
   BatchImageUpdateResult,
+  CloneContainerPayload,
+  CloneContainerResult,
+  ContainerBackupDownloadTicketPayload,
+  ContainerBackupItem,
+  ContainerBackupOverviewResponse,
   ContainerFirewallPolicy,
   ContainersListResponse,
+  CreateContainerBackupPayload,
   CreateContainerPayload,
+  LocalBackupCopy,
+  RestoreContainerBackupPayload,
+  RestoreContainerBackupResult,
+  UpdateBackupRemoteConfigPayload,
+  UpdateBackupSchedulePayload,
   CreateDockerContainerPayload,
   CreateDockerLanNetworkPayload,
   CreateFirewallRulePayload,
   CreateUserPayload,
+  DockerCatalogCategory,
+  DockerCatalogSearchResponse,
+  DockerCatalogTagsResponse,
   DockerContainer,
   DockerDaemonConfig,
   DockerImageInfo,
@@ -134,7 +158,15 @@ async function requestJson<T>(
   }
 
   if (!response.ok) {
-    throw new Error(data.error ?? `Erro HTTP ${response.status}`);
+    const err = new Error(data.error ?? `Erro HTTP ${response.status}`) as Error & {
+      code?: string;
+      status?: number;
+    };
+    if (typeof (data as { code?: unknown }).code === 'string') {
+      err.code = (data as { code?: string }).code;
+    }
+    err.status = response.status;
+    throw err;
   }
   return data;
 }
@@ -778,6 +810,26 @@ export const lxcClient = {
     );
   },
 
+  getDockerCatalogFeatured(
+    category: DockerCatalogCategory = 'all'
+  ): Promise<DockerCatalogSearchResponse> {
+    return requestJson<DockerCatalogSearchResponse>(
+      `/api/docker/catalog/featured?category=${encodeURIComponent(category)}`
+    );
+  },
+
+  searchDockerCatalog(query: string): Promise<DockerCatalogSearchResponse> {
+    return requestJson<DockerCatalogSearchResponse>(
+      `/api/docker/catalog/search?q=${encodeURIComponent(query)}`
+    );
+  },
+
+  getDockerCatalogTags(repo: string, filter = ''): Promise<DockerCatalogTagsResponse> {
+    const params = new URLSearchParams({ repo });
+    if (filter.trim()) params.set('q', filter.trim());
+    return requestJson<DockerCatalogTagsResponse>(`/api/docker/catalog/tags?${params.toString()}`);
+  },
+
   async pullDockerImage(image: string): Promise<DockerImageInfo> {
     const data = await requestJson<{ image: DockerImageInfo }>('/api/docker/images/pull', {
       method: 'POST',
@@ -1005,6 +1057,270 @@ export const lxcClient = {
       throw new Error(errData.error ?? `Erro HTTP ${response.status}`);
     }
     return response.blob();
+  },
+
+  // -------------------------------------------------------------------------
+  // Backup & Restore (Streaming ZIP64, AES-256-GCM, Cloud & 24/7 Scheduler)
+  // -------------------------------------------------------------------------
+
+  getBackupOverview(): Promise<BackupOverviewResponse> {
+    return requestJson<BackupOverviewResponse>('/api/backup/overview');
+  },
+
+  issueBackupDownloadTicket(
+    payload: BackupDownloadTicketPayload
+  ): Promise<BackupDownloadTicketResponse> {
+    return requestJson<BackupDownloadTicketResponse>('/api/backup/download-ticket', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  buildBackupDownloadUrl(ticket: string): string {
+    return `/api/backup/download/${encodeURIComponent(ticket)}`;
+  },
+
+  createLocalBackup(payload: {
+    encryptionMode: BackupEncryptionMode;
+    password?: string;
+  }): Promise<{ copy: LocalBackupCopy; overview: BackupOverviewResponse }> {
+    return requestJson<{ copy: LocalBackupCopy; overview: BackupOverviewResponse }>(
+      '/api/backup/local',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  deleteLocalBackup(
+    id: string
+  ): Promise<{ deleted: boolean; overview: BackupOverviewResponse }> {
+    return requestJson<{ deleted: boolean; overview: BackupOverviewResponse }>(
+      `/api/backup/local/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      }
+    );
+  },
+
+  initBackupRestoreUpload(
+    filename: string,
+    totalBytes: number
+  ): Promise<BackupRestoreUploadInitResponse> {
+    return requestJson<BackupRestoreUploadInitResponse>('/api/backup/restore/init', {
+      method: 'POST',
+      body: JSON.stringify({ filename, totalBytes }),
+    });
+  },
+
+  async uploadBackupRestoreChunk(
+    uploadId: string,
+    offset: number,
+    chunk: Blob,
+    signal?: AbortSignal
+  ): Promise<{ uploadId: string; receivedBytes: number; chunkBytes: number }> {
+    const response = await fetch(
+      `/api/backup/restore/chunk/${encodeURIComponent(uploadId)}?offset=${encodeURIComponent(String(offset))}`,
+      {
+        method: 'PUT',
+        headers: buildAuthHeaders({
+          'Content-Type': 'application/octet-stream',
+        }),
+        body: chunk,
+        signal,
+      }
+    );
+    const data = (await response.json().catch(() => ({}))) as {
+      uploadId?: string;
+      receivedBytes?: number;
+      chunkBytes?: number;
+      error?: string;
+      code?: SessionTerminationCode;
+    };
+
+    if (response.status === 401) {
+      memoryAccessToken = null;
+      unauthorizedHandler?.({
+        code: data.code,
+        message: data.error ?? 'Sessão expirada ou não autenticada. Faça login novamente.',
+      });
+    }
+
+    if (!response.ok) {
+      const err = new Error(data.error ?? `Erro HTTP ${response.status}`) as Error & {
+        status?: number;
+      };
+      err.status = response.status;
+      throw err;
+    }
+
+    return {
+      uploadId: data.uploadId ?? uploadId,
+      receivedBytes: data.receivedBytes ?? offset + chunk.size,
+      chunkBytes: data.chunkBytes ?? chunk.size,
+    };
+  },
+
+  completeBackupRestoreUpload(uploadId: string): Promise<BackupRestoreUploadCompleteResponse> {
+    return requestJson<BackupRestoreUploadCompleteResponse>(
+      `/api/backup/restore/complete/${encodeURIComponent(uploadId)}`,
+      { method: 'POST' }
+    );
+  },
+
+  cancelBackupRestoreUpload(uploadId: string): Promise<{ canceled: boolean }> {
+    return requestJson<{ canceled: boolean }>(
+      `/api/backup/restore/upload/${encodeURIComponent(uploadId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  executeBackupRestore(
+    payload: BackupRestoreExecutePayload
+  ): Promise<{ result: BackupRestoreResult; overview: BackupOverviewResponse }> {
+    return requestJson<{ result: BackupRestoreResult; overview: BackupOverviewResponse }>(
+      '/api/backup/restore/execute',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  updateBackupRemoteConfig(
+    payload: UpdateBackupRemoteConfigPayload
+  ): Promise<{ remote: BackupRemoteConfigPublic; overview: BackupOverviewResponse }> {
+    return requestJson<{ remote: BackupRemoteConfigPublic; overview: BackupOverviewResponse }>(
+      '/api/backup/remote',
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  testBackupRemoteConfig(
+    payload?: UpdateBackupRemoteConfigPayload
+  ): Promise<{ ok: boolean; message: string; overview: BackupOverviewResponse }> {
+    return requestJson<{ ok: boolean; message: string; overview: BackupOverviewResponse }>(
+      '/api/backup/remote/test',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  },
+
+  uploadBackupToRemoteNow(): Promise<{
+    upload: {
+      filename: string;
+      sizeBytes: number;
+      destination: string;
+      encrypted: boolean;
+      prunedCount: number;
+      durationMs: number;
+    };
+    overview: BackupOverviewResponse;
+  }> {
+    return requestJson('/api/backup/remote/upload-now', {
+      method: 'POST',
+    });
+  },
+
+  updateBackupScheduleConfig(
+    payload: UpdateBackupSchedulePayload
+  ): Promise<{ schedule: BackupScheduleConfigPublic; overview: BackupOverviewResponse }> {
+    return requestJson<{ schedule: BackupScheduleConfigPublic; overview: BackupOverviewResponse }>(
+      '/api/backup/schedule',
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  runBackupScheduleNow(): Promise<{
+    copy: LocalBackupCopy;
+    remoteMessage: string | null;
+    overview: BackupOverviewResponse;
+  }> {
+    return requestJson('/api/backup/schedule/run-now', {
+      method: 'POST',
+    });
+  },
+
+  clearBackupHistory(): Promise<{ cleared: boolean; overview: BackupOverviewResponse }> {
+    return requestJson('/api/backup/history', {
+      method: 'DELETE',
+    });
+  },
+
+  // Container Backup & Cloning (LXC & Docker)
+  getContainerBackupOverview(): Promise<ContainerBackupOverviewResponse> {
+    return requestJson<ContainerBackupOverviewResponse>('/api/backup/containers/overview');
+  },
+
+  cloneContainer(
+    payload: CloneContainerPayload
+  ): Promise<{ result: CloneContainerResult; overview: ContainerBackupOverviewResponse }> {
+    return requestJson('/api/backup/containers/clone', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  createContainerBackup(
+    payload: CreateContainerBackupPayload
+  ): Promise<{ backup: ContainerBackupItem; overview: ContainerBackupOverviewResponse }> {
+    return requestJson('/api/backup/containers/backup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  issueContainerBackupDownloadTicket(
+    payload: ContainerBackupDownloadTicketPayload
+  ): Promise<BackupDownloadTicketResponse> {
+    return requestJson<BackupDownloadTicketResponse>('/api/backup/containers/download-ticket', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  buildContainerBackupDownloadUrl(ticket: string): string {
+    return `/api/backup/containers/download/${encodeURIComponent(ticket)}`;
+  },
+
+  restoreContainerBackup(
+    payload: RestoreContainerBackupPayload
+  ): Promise<{ result: RestoreContainerBackupResult; overview: ContainerBackupOverviewResponse }> {
+    return requestJson('/api/backup/containers/restore', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  uploadContainerBackupToRemote(id: string): Promise<{
+    upload: {
+      filename: string;
+      destination: string;
+      prunedCount: number;
+      durationMs: number;
+    };
+    overview: ContainerBackupOverviewResponse;
+  }> {
+    return requestJson(`/api/backup/containers/${encodeURIComponent(id)}/upload-remote`, {
+      method: 'POST',
+    });
+  },
+
+  deleteContainerBackup(
+    id: string
+  ): Promise<{ deleted: boolean; overview: ContainerBackupOverviewResponse }> {
+    return requestJson(`/api/backup/containers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
   },
 };
 

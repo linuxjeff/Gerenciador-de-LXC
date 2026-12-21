@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  Archive,
   Check,
   CheckCircle2,
   Copy,
@@ -29,6 +30,7 @@ import type {
   CreateDockerContainerPayload,
   CreateDockerLanNetworkPayload,
   DockerContainer,
+  DockerImageInfo,
   DockerLanDriver,
   DockerNetworkInfo,
   DockerOverviewResponse,
@@ -38,6 +40,7 @@ import type {
 import { copyToClipboard } from '../utils/clipboard.ts';
 import { ContainerLogsDrawer } from './ContainerLogsDrawer.tsx';
 import { ContainerTerminalDrawer } from './ContainerTerminalDrawer.tsx';
+import { DockerCatalogCard } from './DockerCatalogCard.tsx';
 import { DockerContainerModal } from './DockerContainerModal.tsx';
 
 interface DockerViewProps {
@@ -45,6 +48,7 @@ interface DockerViewProps {
   initialCreateImage?: string | null;
   onConsumeInitialCreateImage?: () => void;
   onOpenImagesTab?: () => void;
+  onOpenContainerBackup?: (containerName: string, action: 'clone' | 'backup') => void;
 }
 
 type DockerSubTab = 'containers' | 'networks' | 'images' | 'daemon';
@@ -69,6 +73,7 @@ export function DockerView({
   initialCreateImage = null,
   onConsumeInitialCreateImage,
   onOpenImagesTab,
+  onOpenContainerBackup,
 }: DockerViewProps) {
   const [subTab, setSubTab] = useState<DockerSubTab>('containers');
   const [overview, setOverview] = useState<DockerOverviewResponse | null>(null);
@@ -101,9 +106,7 @@ export function DockerView({
   const [logsName, setLogsName] = useState<string | null>(null);
   const [terminalName, setTerminalName] = useState<string | null>(null);
 
-  // Image Pull & Update
-  const [pullImageInput, setPullImageInput] = useState('');
-  const [isPullingImage, setIsPullingImage] = useState(false);
+  // Image Update & Delete
   const [updatingImageRef, setUpdatingImageRef] = useState<string | null>(null);
   const [deletingImageId, setDeletingImageId] = useState<string | null>(null);
 
@@ -409,22 +412,10 @@ export function DockerView({
     }
   };
 
-  const handlePullImage = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!pullImageInput.trim()) return;
-    setIsPullingImage(true);
+  const handleCatalogImagePulled = async (pulled: DockerImageInfo) => {
     setErrorMessage(null);
-    setFeedbackMessage(null);
-    try {
-      const pulled = await lxcClient.pullDockerImage(pullImageInput.trim());
-      setPullImageInput('');
-      setFeedbackMessage(`Imagem "${pulled.repository}:${pulled.tag}" disponível localmente.`);
-      await loadOverview(true);
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Erro ao baixar imagem.');
-    } finally {
-      setIsPullingImage(false);
-    }
+    setFeedbackMessage(`Imagem "${pulled.repository}:${pulled.tag}" disponível localmente.`);
+    await loadOverview(true);
   };
 
   const handleUpdateImage = async (ref: string) => {
@@ -1127,6 +1118,29 @@ export function DockerView({
                                     <HardDrive className="w-3.5 h-3.5" />
                                   </button>
 
+                                  {onOpenContainerBackup && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenContainerBackup(c.name, 'clone')}
+                                        title="Clonar contêiner Docker"
+                                        aria-label={`Clonar ${c.name}`}
+                                        className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-sky-700 dark:hover:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 border border-slate-200 dark:border-slate-700 rounded-md transition-colors"
+                                      >
+                                        <Copy className="w-3.5 h-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenContainerBackup(c.name, 'backup')}
+                                        title="Fazer backup completo do contêiner Docker"
+                                        aria-label={`Backup de ${c.name}`}
+                                        className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-sky-700 dark:hover:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 border border-slate-200 dark:border-slate-700 rounded-md transition-colors"
+                                      >
+                                        <Archive className="w-3.5 h-3.5" />
+                                      </button>
+                                    </>
+                                  )}
+
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -1513,27 +1527,23 @@ export function DockerView({
       {/* SUBTAB 3: IMAGES */}
       {subTab === 'images' && (
         <div className="space-y-4">
-          {permissions.dockerManage && overview?.daemonRunning && (
-            <form
-              onSubmit={(e) => void handlePullImage(e)}
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-3"
-            >
-              <input
-                type="text"
-                value={pullImageInput}
-                onChange={(e) => setPullImageInput(e.target.value)}
-                placeholder="Baixar imagem do Docker Hub ou registry (ex.: nginx:alpine, postgres:16-alpine)"
-                className="flex-1 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-              />
-              <button
-                type="submit"
-                disabled={isPullingImage || !pullImageInput.trim()}
-                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>{isPullingImage ? 'Baixando imagem...' : 'Baixar imagem (Pull)'}</span>
-              </button>
-            </form>
+          {overview?.daemonRunning && (
+            <DockerCatalogCard
+              localImages={images}
+              canManage={permissions.dockerManage}
+              onImagePulled={(pulled) => void handleCatalogImagePulled(pulled)}
+              onCreateWithImage={
+                permissions.dockerManage
+                  ? (imageRef) => {
+                      setEditingContainer(null);
+                      setPreselectedImage(imageRef);
+                      setModalError(null);
+                      setIsModalOpen(true);
+                    }
+                  : undefined
+              }
+              onError={(msg) => setErrorMessage(msg)}
+            />
           )}
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">

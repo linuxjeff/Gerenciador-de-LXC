@@ -1,6 +1,8 @@
 import {
+  Archive,
   Cable,
   CheckCircle2,
+  Copy,
   Download,
   FileText,
   FolderOpen,
@@ -65,6 +67,7 @@ interface LxcViewProps {
   onExpandDisk: (container: LxcContainer) => void;
   onOpenCreate: () => void;
   onOpenCreateWithImage?: (imageRef: string) => void;
+  onOpenContainerBackup?: (containerName: string, action: 'clone' | 'backup') => void;
 }
 
 export type LxcSubTab = 'containers' | 'images' | 'ip-pools' | 'network-drivers' | 'daemon';
@@ -104,6 +107,7 @@ export function LxcView({
   onExpandDisk,
   onOpenCreate,
   onOpenCreateWithImage,
+  onOpenContainerBackup,
 }: LxcViewProps) {
   const isGlobalAccess = allowedContainers === null;
 
@@ -864,6 +868,29 @@ export function LxcView({
                                 >
                                   <HardDrive className="w-3.5 h-3.5" />
                                 </button>
+                              )}
+
+                              {onOpenContainerBackup && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenContainerBackup(c.name, 'clone')}
+                                    title="Clonar contêiner LXC"
+                                    aria-label={`Clonar ${c.name}`}
+                                    className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-sky-700 dark:hover:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 border border-slate-200 dark:border-slate-700 rounded-md transition-colors"
+                                  >
+                                    <Copy className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenContainerBackup(c.name, 'backup')}
+                                    title="Fazer backup completo do contêiner LXC"
+                                    aria-label={`Backup de ${c.name}`}
+                                    className="p-1.5 text-slate-600 dark:text-slate-300 hover:text-sky-700 dark:hover:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 border border-slate-200 dark:border-slate-700 rounded-md transition-colors"
+                                  >
+                                    <Archive className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
                               )}
 
                               {permissions.containersDelete && (

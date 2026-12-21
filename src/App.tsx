@@ -1,6 +1,7 @@
 import { Menu, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AuthScreen } from './components/AuthScreen.tsx';
+import { BackupView, type BackupContainerShortcut } from './components/BackupView.tsx';
 import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 import { ContainerLogsDrawer } from './components/ContainerLogsDrawer.tsx';
 import { ContainerTerminalDrawer } from './components/ContainerTerminalDrawer.tsx';
@@ -59,6 +60,7 @@ const SECTION_LABELS: Record<NavSection, string> = {
   files: 'Arquivos',
   users: 'Usuários',
   security: 'HTTPS / TLS',
+  backup: 'Backup e Restauração',
   manual: 'Manual do Sistema',
 };
 
@@ -87,6 +89,8 @@ function isSectionAllowed(section: NavSection, user: AuthUser): boolean {
     case 'users':
       return user.permissions.usersManage;
     case 'security':
+      return user.permissions.usersManage && user.allowedContainers === null;
+    case 'backup':
       return user.permissions.usersManage && user.allowedContainers === null;
     case 'manual':
       return true;
@@ -156,6 +160,8 @@ export default function App() {
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [preselectedLxcImage, setPreselectedLxcImage] = useState<string | null>(null);
   const [pendingDockerCreateImage, setPendingDockerCreateImage] = useState<string | null>(null);
+  const [pendingBackupContainerTarget, setPendingBackupContainerTarget] =
+    useState<BackupContainerShortcut | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -963,6 +969,18 @@ export default function App() {
               onOpenImagesTab={
                 authUser.allowedContainers === null ? () => setActiveSection('images') : undefined
               }
+              onOpenContainerBackup={
+                authUser.permissions.usersManage && authUser.allowedContainers === null
+                  ? (containerName, action) => {
+                      setPendingBackupContainerTarget({
+                        kind: 'docker',
+                        name: containerName,
+                        action,
+                      });
+                      setActiveSection('backup');
+                    }
+                  : undefined
+              }
             />
           ) : activeSection === 'firewall' && authUser.permissions.firewallView ? (
             <FirewallView
@@ -985,6 +1003,24 @@ export default function App() {
             authUser.permissions.usersManage &&
             authUser.allowedContainers === null ? (
             <HttpsSecurityView />
+          ) : activeSection === 'backup' &&
+            authUser.permissions.usersManage &&
+            authUser.allowedContainers === null ? (
+            <BackupView
+              initialContainerTarget={pendingBackupContainerTarget}
+              onConsumeInitialTarget={() => setPendingBackupContainerTarget(null)}
+              onRestored={() => {
+                setLxcRefreshToken((prev) => prev + 1);
+                void lxcClient
+                  .getAuthStatus()
+                  .then((status) => {
+                    if (status.authenticated && status.user) {
+                      setAuthUser(status.user);
+                    }
+                  })
+                  .catch(() => {});
+              }}
+            />
           ) : activeSection === 'server' && authUser.permissions.hostView ? (
             <ServerMonitorView
               metrics={hostMetrics}
@@ -1063,6 +1099,18 @@ export default function App() {
               }}
               onOpenCreate={() => openCreateContainerModal(null)}
               onOpenCreateWithImage={(imageRef) => openCreateContainerModal(imageRef)}
+              onOpenContainerBackup={
+                authUser.permissions.usersManage && authUser.allowedContainers === null
+                  ? (containerName, action) => {
+                      setPendingBackupContainerTarget({
+                        kind: 'lxc',
+                        name: containerName,
+                        action,
+                      });
+                      setActiveSection('backup');
+                    }
+                  : undefined
+              }
             />
           )}
         </main>

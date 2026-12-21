@@ -1,4 +1,5 @@
 import {
+  Archive,
   BookOpen,
   Boxes,
   Container,
@@ -31,6 +32,7 @@ export type NavSection =
   | 'files'
   | 'users'
   | 'security'
+  | 'backup'
   | 'manual';
 
 interface DebStatus {
@@ -133,6 +135,12 @@ export function Sidebar({
       id: 'security',
       label: 'HTTPS / TLS',
       icon: Lock,
+      visible: permissions.usersManage && allowedContainers === null,
+    },
+    {
+      id: 'backup',
+      label: 'Backup',
+      icon: Archive,
       visible: permissions.usersManage && allowedContainers === null,
     },
     { id: 'manual', label: 'Manual', icon: BookOpen, visible: true },

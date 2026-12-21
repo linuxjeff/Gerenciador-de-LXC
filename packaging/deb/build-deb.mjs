@@ -110,7 +110,7 @@ fs.writeFileSync(
   'utf-8'
 );
 
-const runtimeDeps = collectRuntimePackages(['express', 'dotenv', 'ws']);
+const runtimeDeps = collectRuntimePackages(['express', 'dotenv', 'ws', 'archiver', 'yauzl']);
 const targetNodeModules = path.join(appInstallDir, 'node_modules');
 fs.mkdirSync(targetNodeModules, { recursive: true });
 for (const [depName, depDir] of runtimeDeps.entries()) {
@@ -149,6 +149,10 @@ LXC_CATALOG_CACHE_FILE=/etc/gerenciador-lxc/lxc-catalog-cache.json
 LXC_IP_POOL_FILE=/etc/gerenciador-lxc/ip-pool.json
 LXC_NETWORK_SETUP_FILE=/etc/gerenciador-lxc/network-setup.json
 LXC_NETWORK_REPORT_FILE=/etc/gerenciador-lxc/network-validation.json
+LXC_BACKUP_CONFIG_FILE=/etc/gerenciador-lxc/backup-config.json
+LXC_BACKUP_DIR=/var/backups/gerenciador-lxc
+# Opcional: defina uma chave fixa (>= 16 caracteres) para criptografar em repouso credenciais remotas e senha padrão de backup
+# LXC_BACKUP_KEY=
 # Opcional: defina uma chave fixa (>= 16 caracteres) para manter sessões web ativas após reiniciar ou atualizar o pacote
 # LXC_SESSION_SECRET=
 # Opcional: defina usuário e senha fixos por variável de ambiente (além das contas cadastradas em /etc/gerenciador-lxc/auth.json)
@@ -241,6 +245,10 @@ if [ "$1" = "configure" ]; then
   chmod 700 /etc/gerenciador-lxc
   mkdir -p /etc/gerenciador-lxc/tls
   chmod 700 /etc/gerenciador-lxc/tls
+  mkdir -p /var/backups/gerenciador-lxc
+  chmod 700 /var/backups/gerenciador-lxc
+  mkdir -p /var/backups/gerenciador-lxc/containers
+  chmod 700 /var/backups/gerenciador-lxc/containers
   mkdir -p /var/log/lxc
   chmod 755 /var/log/lxc
   if [ -f /etc/gerenciador-lxc/tls/server.key ]; then
@@ -275,6 +283,12 @@ if [ "$1" = "configure" ]; then
   fi
   if [ -f /etc/gerenciador-lxc/network-validation.json ]; then
     chmod 600 /etc/gerenciador-lxc/network-validation.json || true
+  fi
+  if [ -f /etc/gerenciador-lxc/backup-config.json ]; then
+    chmod 600 /etc/gerenciador-lxc/backup-config.json || true
+  fi
+  if [ -f /etc/gerenciador-lxc/.backup-master.key ]; then
+    chmod 600 /etc/gerenciador-lxc/.backup-master.key || true
   fi
   if [ -d /etc/modules-load.d ] && command -v modprobe >/dev/null 2>&1; then
     MOD_CONF=/etc/modules-load.d/gerenciador-lxc-storage.conf

@@ -840,6 +840,50 @@ export interface DockerImageInfo {
   inUseCount: number;
 }
 
+export type DockerCatalogCategory =
+  | 'all'
+  | 'media'
+  | 'web'
+  | 'database'
+  | 'automation'
+  | 'network'
+  | 'cloud'
+  | 'devtools';
+
+export interface DockerCatalogItem {
+  repository: string;
+  title: string;
+  description: string;
+  category: Exclude<DockerCatalogCategory, 'all'> | 'community';
+  isOfficial: boolean;
+  isVerified: boolean;
+  starCount: number;
+  pullCount: number | null;
+  recommendedTag: string;
+  suggestedTags: string[];
+}
+
+export interface DockerCatalogSearchResponse {
+  query: string;
+  source: 'docker-hub' | 'curated-fallback';
+  items: DockerCatalogItem[];
+  notice: string | null;
+}
+
+export interface DockerCatalogTagInfo {
+  name: string;
+  sizeBytes: number | null;
+  lastUpdated: string | null;
+  architectures: string[];
+}
+
+export interface DockerCatalogTagsResponse {
+  repository: string;
+  source: 'docker-hub' | 'curated-fallback';
+  tags: DockerCatalogTagInfo[];
+  notice: string | null;
+}
+
 export interface DockerDaemonConfig {
   dataRoot: string;
   defaultDataBaseDir: string;
@@ -1323,6 +1367,307 @@ export interface TlsMutationResponse {
   message: string;
   liveSwitched: boolean;
   redirectUrl: string | null;
+}
+
+export type BackupEncryptionMode = 'none' | 'password' | 'server-default';
+
+export type BackupRemoteType = 'none' | 's3' | 'webdav' | 'folder' | 'http';
+
+export type BackupScheduleFrequency = 'daily' | 'weekly' | 'interval';
+
+export type BackupHistoryAction = 'backup' | 'restore' | 'cloud-upload' | 'test';
+
+export type BackupTriggerSource = 'manual' | 'scheduled' | 'cloud-manual' | 'local-manual';
+
+export interface BackupInventoryCategory {
+  id: string;
+  label: string;
+  filesCount: number;
+  recordsCount: number;
+  sizeBytes: number;
+}
+
+export interface BackupInventory {
+  filesCount: number;
+  recordsCount: number;
+  databaseSizeBytes: number;
+  attachmentsSizeBytes: number;
+  totalSizeBytes: number;
+  localBackupsCount: number;
+  localBackupsSizeBytes: number;
+  categories: BackupInventoryCategory[];
+}
+
+export interface BackupRemoteS3Public {
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  accessKeyId: string;
+  hasSecretAccessKey: boolean;
+  forcePathStyle: boolean;
+}
+
+export interface BackupRemoteWebDavPublic {
+  url: string;
+  username: string;
+  hasPassword: boolean;
+}
+
+export interface BackupRemoteFolderPublic {
+  path: string;
+}
+
+export interface BackupRemoteHttpPublic {
+  url: string;
+  method: 'PUT' | 'POST';
+  hasBearerToken: boolean;
+}
+
+export interface BackupRemoteConfigPublic {
+  type: BackupRemoteType;
+  retentionCount: number;
+  s3: BackupRemoteS3Public;
+  webdav: BackupRemoteWebDavPublic;
+  folder: BackupRemoteFolderPublic;
+  http: BackupRemoteHttpPublic;
+  updatedAt: string | null;
+}
+
+export interface UpdateBackupRemoteConfigPayload {
+  type: BackupRemoteType;
+  retentionCount?: number;
+  s3?: {
+    endpoint?: string;
+    region?: string;
+    bucket?: string;
+    prefix?: string;
+    accessKeyId?: string;
+    secretAccessKey?: string;
+    clearSecretAccessKey?: boolean;
+    forcePathStyle?: boolean;
+  };
+  webdav?: {
+    url?: string;
+    username?: string;
+    password?: string;
+    clearPassword?: boolean;
+  };
+  folder?: {
+    path?: string;
+  };
+  http?: {
+    url?: string;
+    method?: 'PUT' | 'POST';
+    bearerToken?: string;
+    clearBearerToken?: boolean;
+  };
+}
+
+export interface BackupScheduleConfigPublic {
+  enabled: boolean;
+  frequency: BackupScheduleFrequency;
+  timeOfDay: string;
+  weekdays: number[];
+  intervalHours: number;
+  keepLocalCount: number;
+  encryptByDefault: boolean;
+  hasDefaultPassword: boolean;
+  uploadToRemote: boolean;
+  localBackupDir: string;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface UpdateBackupSchedulePayload {
+  enabled?: boolean;
+  frequency?: BackupScheduleFrequency;
+  timeOfDay?: string;
+  weekdays?: number[];
+  intervalHours?: number;
+  keepLocalCount?: number;
+  encryptByDefault?: boolean;
+  defaultPassword?: string;
+  clearDefaultPassword?: boolean;
+  uploadToRemote?: boolean;
+}
+
+export interface LocalBackupCopy {
+  id: string;
+  filename: string;
+  sizeBytes: number;
+  encrypted: boolean;
+  createdAt: string;
+  trigger: BackupTriggerSource;
+  sha256: string | null;
+}
+
+export interface BackupHistoryEntry {
+  id: string;
+  timestamp: string;
+  trigger: BackupTriggerSource;
+  action: BackupHistoryAction;
+  filename: string | null;
+  sizeBytes: number | null;
+  durationMs: number;
+  destination: string;
+  encrypted: boolean;
+  status: 'success' | 'error';
+  message: string;
+}
+
+export interface BackupOverviewResponse {
+  inventory: BackupInventory;
+  remote: BackupRemoteConfigPublic;
+  schedule: BackupScheduleConfigPublic;
+  localCopies: LocalBackupCopy[];
+  history: BackupHistoryEntry[];
+  chunkSizeBytes: number;
+}
+
+export interface BackupDownloadTicketPayload {
+  mode: 'live' | 'local';
+  localBackupId?: string;
+  encryptionMode?: BackupEncryptionMode;
+  password?: string;
+}
+
+export interface BackupDownloadTicketResponse {
+  ticket: string;
+  filename: string;
+  expiresInSeconds: number;
+  encrypted: boolean;
+}
+
+export interface BackupRestoreUploadInitResponse {
+  uploadId: string;
+  chunkSizeBytes: number;
+}
+
+export interface BackupRestoreUploadCompleteResponse {
+  uploadId: string;
+  filename: string;
+  sizeBytes: number;
+  encrypted: boolean;
+  ready: boolean;
+}
+
+export interface BackupRestoreExecutePayload {
+  uploadId?: string;
+  localBackupId?: string;
+  password?: string;
+  restoreUsers: boolean;
+}
+
+export interface BackupRestoreResult {
+  restoredFiles: number;
+  restoredRecords: number;
+  usersRestored: boolean;
+  preservedCurrentAdmin: boolean;
+  manifestVersion: string;
+  warnings: string[];
+  durationMs: number;
+}
+
+export type ContainerBackupKind = 'lxc' | 'docker';
+
+export interface ContainerSummaryForBackup {
+  kind: ContainerBackupKind;
+  name: string;
+  state: string;
+  image: string;
+  ipv4: string | null;
+  detail: string;
+}
+
+export interface ContainerBackupItem {
+  id: string;
+  kind: ContainerBackupKind;
+  containerName: string;
+  filename: string;
+  sizeBytes: number;
+  encrypted: boolean;
+  createdAt: string;
+  sha256: string | null;
+  image: string | null;
+  includesVolumes: boolean;
+  backingStore: string | null;
+  driverMode: string;
+}
+
+export interface ContainerBackupOverviewResponse {
+  containers: ContainerSummaryForBackup[];
+  backups: ContainerBackupItem[];
+  backupDir: string;
+  totalBackupsSizeBytes: number;
+  hasRemoteDestination: boolean;
+  remoteType: BackupRemoteType;
+  hasDefaultPassword: boolean;
+  chunkSizeBytes: number;
+}
+
+export interface CloneContainerPayload {
+  kind: ContainerBackupKind;
+  sourceName: string;
+  targetName: string;
+  newIpv4Cidr?: string;
+  copyData?: boolean;
+  omitHostPorts?: boolean;
+  stopTemporarily?: boolean;
+  startAfterClone?: boolean;
+}
+
+export interface CloneContainerResult {
+  kind: ContainerBackupKind;
+  sourceName: string;
+  targetName: string;
+  started: boolean;
+  durationMs: number;
+  message: string;
+}
+
+export interface CreateContainerBackupPayload {
+  kind: ContainerBackupKind;
+  containerName: string;
+  encryptionMode: BackupEncryptionMode;
+  password?: string;
+  stopTemporarily?: boolean;
+  includeVolumes?: boolean;
+}
+
+export interface ContainerBackupDownloadTicketPayload {
+  mode: 'stored' | 'live';
+  backupId?: string;
+  kind?: ContainerBackupKind;
+  containerName?: string;
+  encryptionMode?: BackupEncryptionMode;
+  password?: string;
+  stopTemporarily?: boolean;
+  includeVolumes?: boolean;
+}
+
+export interface RestoreContainerBackupPayload {
+  backupId?: string;
+  uploadId?: string;
+  targetName?: string;
+  overwriteExisting?: boolean;
+  newIpv4Cidr?: string;
+  omitHostPorts?: boolean;
+  restoreVolumes?: boolean;
+  startAfterRestore?: boolean;
+  password?: string;
+}
+
+export interface RestoreContainerBackupResult {
+  kind: ContainerBackupKind;
+  sourceName: string;
+  targetName: string;
+  overwritten: boolean;
+  started: boolean;
+  volumesRestored: boolean;
+  durationMs: number;
+  warnings: string[];
 }
 
 

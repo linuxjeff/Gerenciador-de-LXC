@@ -6,6 +6,15 @@ import net from 'node:net';
 import path from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { AuthError, authService, canAccessContainer } from './src/server/authService.ts';
+import {
+  BackupCryptoError,
+  BackupRemoteError,
+  BackupValidationError,
+  BackupWrongPasswordError,
+  backupService,
+} from './src/server/backupService.ts';
+import { containerBackupService } from './src/server/containerBackupService.ts';
+import { dockerCatalogService } from './src/server/dockerCatalogService.ts';
 import { DockerValidationError, dockerService } from './src/server/dockerService.ts';
 import { FileTransferError, fileService } from './src/server/fileService.ts';
 import { FirewallValidationError, firewallService } from './src/server/firewallService.ts';
@@ -379,7 +388,7 @@ async function startServer() {
             ? 'firewall'
             : urlPath.startsWith('/api/files')
               ? 'files'
-              : urlPath.startsWith('/api/security')
+              : urlPath.startsWith('/api/security') || urlPath.startsWith('/api/backup')
                 ? 'security'
                 : urlPath.startsWith('/api/auth') || urlPath.startsWith('/api/users')
                   ? 'auth'
@@ -2038,6 +2047,71 @@ async function startServer() {
     }
   );
 
+  app.get(
+    '/api/docker/catalog/featured',
+    requireAuth,
+    requirePermission('dockerView'),
+    (req: AuthenticatedRequest, res) => {
+      const category =
+        typeof req.query.category === 'string' ? req.query.category.trim() : 'all';
+      const validCategories = new Set([
+        'all',
+        'media',
+        'web',
+        'database',
+        'automation',
+        'network',
+        'cloud',
+        'devtools',
+      ]);
+      const safeCategory = (validCategories.has(category) ? category : 'all') as
+        | 'all'
+        | 'media'
+        | 'web'
+        | 'database'
+        | 'automation'
+        | 'network'
+        | 'cloud'
+        | 'devtools';
+      res.json(dockerCatalogService.getFeatured(safeCategory));
+    }
+  );
+
+  app.get(
+    '/api/docker/catalog/search',
+    requireAuth,
+    requirePermission('dockerView'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const q = typeof req.query.q === 'string' ? req.query.q : '';
+        const data = await dockerCatalogService.searchRepositories(q);
+        res.json(data);
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao pesquisar no catálogo Docker Hub.';
+        res.status(400).json({ error: message });
+      }
+    }
+  );
+
+  app.get(
+    '/api/docker/catalog/tags',
+    requireAuth,
+    requirePermission('dockerView'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const repo = typeof req.query.repo === 'string' ? req.query.repo : '';
+        const filter = typeof req.query.q === 'string' ? req.query.q : '';
+        const data = await dockerCatalogService.listRepositoryTags(repo, filter);
+        res.json(data);
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao listar versões (tags) da imagem.';
+        res.status(400).json({ error: message });
+      }
+    }
+  );
+
   app.post(
     '/api/docker/images/pull',
     requireAuth,
@@ -3171,6 +3245,338 @@ async function startServer() {
     }
   );
 
+  // -------------------------------------------------------------------------
+  // Backup & Restore (Streaming ZIP64, AES-256-GCM, Cloud & 24/7 Scheduler)
+  // -------------------------------------------------------------------------
+
+  const sendBackupError = (res: express.Response, error: unknown, fallbackMessage: string) => {
+    if (error instanceof BackupWrongPasswordError) {
+      res.status(error.statusCode).json({ error: error.message, code: error.code });
+      return;
+    }
+    if (
+      error instanceof BackupValidationError ||
+      error instanceof BackupCryptoError ||
+      error instanceof BackupRemoteError
+    ) {
+      res.status(error.statusCode).json({ error: error.message });
+      return;
+    }
+    const message = error instanceof Error ? error.message : fallbackMessage;
+    res.status(500).json({ error: message });
+  };
+
+  app.get('/api/backup/overview', requireAuth, requireGlobalAdmin, (_req, res) => {
+    try {
+      res.json(backupService.getOverview());
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao carregar visão geral de backups.');
+    }
+  });
+
+  app.post('/api/backup/download-ticket', requireAuth, requireGlobalAdmin, (req, res) => {
+    try {
+      const result = backupService.issueDownloadTicket(req.body ?? {});
+      res.json(result);
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao emitir ticket temporário de download.');
+    }
+  });
+
+  // One-time 60s ticket download route (no session token in URL)
+  app.get('/api/backup/download/:ticket', async (req, res) => {
+    const entry = backupService.consumeDownloadTicket(req.params.ticket || '');
+    if (!entry) {
+      res.status(401).json({
+        error: 'Ticket de download inválido, já utilizado ou expirado. Gere um novo download.',
+      });
+      return;
+    }
+
+    const safeFilename = path
+      .basename(entry.filename)
+      .replace(/["\\\r\n]/g, '_');
+
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    try {
+      await backupService.streamTicketDownload(entry, res);
+    } catch (error) {
+      if (!res.headersSent) {
+        sendBackupError(res, error, 'Erro ao transmitir backup em streaming.');
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    }
+  });
+
+  app.post('/api/backup/local', requireAuth, requireGlobalAdmin, async (req, res) => {
+    try {
+      const copy = await backupService.createLocalCopy(req.body ?? {});
+      res.status(201).json({ copy, overview: backupService.getOverview() });
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao salvar cópia local de backup.');
+    }
+  });
+
+  app.delete('/api/backup/local/:id', requireAuth, requireGlobalAdmin, (req, res) => {
+    try {
+      backupService.deleteLocalCopy(req.params.id);
+      res.json({ deleted: true, overview: backupService.getOverview() });
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao excluir cópia local de backup.');
+    }
+  });
+
+  app.post('/api/backup/restore/init', requireAuth, requireGlobalAdmin, (req, res) => {
+    try {
+      const result = backupService.initRestoreUpload(req.body?.filename, req.body?.totalBytes);
+      res.status(201).json(result);
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao iniciar envio de restauração.');
+    }
+  });
+
+  app.put(
+    '/api/backup/restore/chunk/:uploadId',
+    requireAuth,
+    requireGlobalAdmin,
+    async (req, res) => {
+      try {
+        const offset = Number(req.query.offset);
+        const result = await backupService.writeRestoreChunk(req.params.uploadId, offset, req);
+        res.json(result);
+      } catch (error) {
+        sendBackupError(res, error, 'Erro ao receber bloco do arquivo de backup.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/backup/restore/complete/:uploadId',
+    requireAuth,
+    requireGlobalAdmin,
+    async (req, res) => {
+      try {
+        const result = await backupService.completeRestoreUpload(req.params.uploadId);
+        res.json(result);
+      } catch (error) {
+        sendBackupError(res, error, 'Erro ao finalizar envio do arquivo de backup.');
+      }
+    }
+  );
+
+  app.delete('/api/backup/restore/upload/:uploadId', requireAuth, requireGlobalAdmin, (req, res) => {
+    try {
+      backupService.cancelRestoreUpload(req.params.uploadId);
+      res.json({ canceled: true });
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao cancelar envio temporário.');
+    }
+  });
+
+  app.post(
+    '/api/backup/restore/execute',
+    requireAuth,
+    requireGlobalAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const result = await backupService.executeRestore(
+          req.body ?? {},
+          req.authUser!,
+          req.authSessionJti
+        );
+        res.json({ result, overview: backupService.getOverview() });
+      } catch (error) {
+        sendBackupError(res, error, 'Erro ao restaurar backup.');
+      }
+    }
+  );
+
+  app.put('/api/backup/remote', requireAuth, requireGlobalAdmin, async (req, res) => {
+    try {
+      const remote = await backupService.updateRemoteConfig(req.body ?? {});
+      res.json({ remote, overview: backupService.getOverview() });
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao salvar destino remoto de backup.');
+    }
+  });
+
+  app.post('/api/backup/remote/test', requireAuth, requireGlobalAdmin, async (req, res) => {
+    try {
+      const hasOverride = req.body && typeof req.body === 'object' && 'type' in req.body;
+      const message = await backupService.testRemoteConfig(hasOverride ? req.body : undefined);
+      res.json({ ok: true, message, overview: backupService.getOverview() });
+    } catch (error) {
+      sendBackupError(res, error, 'Falha ao testar conexão com o destino remoto.');
+    }
+  });
+
+  app.post('/api/backup/remote/upload-now', requireAuth, requireGlobalAdmin, async (_req, res) => {
+    try {
+      const upload = await backupService.uploadBackupNow();
+      res.json({ upload, overview: backupService.getOverview() });
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao enviar backup para o destino remoto.');
+    }
+  });
+
+  app.put('/api/backup/schedule', requireAuth, requireGlobalAdmin, (req, res) => {
+    try {
+      const schedule = backupService.updateScheduleConfig(req.body ?? {});
+      res.json({ schedule, overview: backupService.getOverview() });
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao salvar agendamento de backup.');
+    }
+  });
+
+  app.post('/api/backup/schedule/run-now', requireAuth, requireGlobalAdmin, async (_req, res) => {
+    try {
+      const run = await backupService.runScheduleNow();
+      res.json({ ...run, overview: backupService.getOverview() });
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao executar backup programado agora.');
+    }
+  });
+
+  app.delete('/api/backup/history', requireAuth, requireGlobalAdmin, (_req, res) => {
+    try {
+      backupService.clearHistory();
+      res.json({ cleared: true, overview: backupService.getOverview() });
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao limpar histórico de backups.');
+    }
+  });
+
+  // Container Backup & Cloning (LXC & Docker)
+  app.get('/api/backup/containers/overview', requireAuth, requireGlobalAdmin, async (_req, res) => {
+    try {
+      const overview = await containerBackupService.getOverview();
+      res.json(overview);
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao carregar visão geral de backups de contêineres.');
+    }
+  });
+
+  app.post(
+    '/api/backup/containers/clone',
+    requireAuth,
+    requireGlobalAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const result = await containerBackupService.cloneContainer(req.body ?? {}, req.authUser!);
+        const overview = await containerBackupService.getOverview();
+        res.status(201).json({ result, overview });
+      } catch (error) {
+        sendBackupError(res, error, 'Erro ao clonar contêiner.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/backup/containers/backup',
+    requireAuth,
+    requireGlobalAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const backup = await containerBackupService.createStoredBackup(
+          req.body ?? {},
+          req.authUser!
+        );
+        const overview = await containerBackupService.getOverview();
+        res.status(201).json({ backup, overview });
+      } catch (error) {
+        sendBackupError(res, error, 'Erro ao criar backup do contêiner.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/backup/containers/download-ticket',
+    requireAuth,
+    requireGlobalAdmin,
+    (req, res) => {
+      try {
+        const ticket = containerBackupService.issueDownloadTicket(req.body ?? {});
+        res.json(ticket);
+      } catch (error) {
+        sendBackupError(res, error, 'Erro ao emitir ticket de download do contêiner.');
+      }
+    }
+  );
+
+  app.get('/api/backup/containers/download/:ticket', async (req, res) => {
+    const entry = containerBackupService.consumeDownloadTicket(req.params.ticket || '');
+    if (!entry) {
+      res.status(401).json({
+        error: 'Ticket de download inválido, já utilizado ou expirado. Gere um novo download.',
+      });
+      return;
+    }
+
+    const safeFilename = path.basename(entry.filename).replace(/["\\\r\n]/g, '_');
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    try {
+      await containerBackupService.streamTicketDownload(entry, res);
+    } catch (error) {
+      if (!res.headersSent) {
+        sendBackupError(res, error, 'Erro ao transmitir backup do contêiner.');
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    }
+  });
+
+  app.post(
+    '/api/backup/containers/restore',
+    requireAuth,
+    requireGlobalAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const result = await containerBackupService.restoreContainerBackup(
+          req.body ?? {},
+          req.authUser!
+        );
+        const overview = await containerBackupService.getOverview();
+        res.json({ result, overview });
+      } catch (error) {
+        sendBackupError(res, error, 'Erro ao restaurar backup do contêiner.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/backup/containers/:id/upload-remote',
+    requireAuth,
+    requireGlobalAdmin,
+    async (req, res) => {
+      try {
+        const upload = await containerBackupService.uploadStoredBackupToRemote(req.params.id);
+        const overview = await containerBackupService.getOverview();
+        res.json({ upload, overview });
+      } catch (error) {
+        sendBackupError(res, error, 'Erro ao enviar backup do contêiner para o destino remoto.');
+      }
+    }
+  );
+
+  app.delete('/api/backup/containers/:id', requireAuth, requireGlobalAdmin, async (req, res) => {
+    try {
+      containerBackupService.deleteStoredBackup(req.params.id);
+      const overview = await containerBackupService.getOverview();
+      res.json({ deleted: true, overview });
+    } catch (error) {
+      sendBackupError(res, error, 'Erro ao excluir backup do contêiner.');
+    }
+  });
+
   const initialTlsCreds = LIVE_TLS_SWITCH ? tlsService.getActiveCredentials() : null;
 
   if (process.env.NODE_ENV !== 'production') {
@@ -3219,6 +3625,7 @@ async function startServer() {
   void lxcService.ensureHostLoopSupport();
   void firewallService.syncAll();
   lxcCatalogService.startScheduler();
+  backupService.startScheduler();
   const mdns = mdnsService.getStatus();
   console.log(
     `Gerenciador de LXC em execução em ${initialProtocol.toUpperCase()} na porta ${activePort} (mDNS: ${mdns.url})${
@@ -3247,6 +3654,7 @@ async function startServer() {
     unsubscribeSessionTerminated();
     unsubscribePolicyUpdated();
     lxcCatalogService.stopScheduler();
+    backupService.stopScheduler();
     mdnsService.stop();
     void closeServerGracefully(activeServer).then(() => {
       process.exit(0);

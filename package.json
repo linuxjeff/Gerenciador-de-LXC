@@ -15,11 +15,14 @@
   "dependencies": {
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/archiver": "^8.0.0",
     "@types/qrcode": "^1.5.6",
     "@types/ws": "^8.18.2",
+    "@types/yauzl": "^3.4.0",
     "@vitejs/plugin-react": "^6.1.1",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
+    "archiver": "^8.0.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
@@ -28,7 +31,8 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0",
-    "ws": "^8.23.1"
+    "ws": "^8.23.1",
+    "yauzl": "^3.4.0"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",

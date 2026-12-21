@@ -29,6 +29,7 @@ import type {
   UpdateDockerContainerPayload,
   UpdateDockerDaemonConfigPayload,
 } from '../types/lxc.ts';
+import { suggestCuratedRepositoriesForMissing } from './dockerCatalogService.ts';
 import { logService } from './logService.ts';
 import { lxcService } from './lxcService.ts';
 import { systemLogService } from './systemLogService.ts';
@@ -3837,8 +3838,29 @@ export const dockerService = {
     if (env.driver === 'docker-cli') {
       const res = await execCmd('docker', ['pull', imageRef], 240000);
       if (!res.ok) {
+        const stderr = res.stderr.trim();
+        const lower = stderr.toLowerCase();
+        const repoPart = imageRef.includes(':')
+          ? imageRef.slice(0, imageRef.lastIndexOf(':'))
+          : imageRef;
+        let hint = '';
+
+        if (
+          lower.includes('pull access denied') ||
+          lower.includes('repository does not exist')
+        ) {
+          const suggestions = suggestCuratedRepositoriesForMissing(repoPart);
+          if (suggestions.length > 0) {
+            hint = ` Dica: "${repoPart}" precisa do prefixo do autor no Docker Hub. Tente usar "${suggestions[0]}" ou busque no Catálogo Docker Hub.`;
+          } else if (!repoPart.includes('/')) {
+            hint = ` Dica: "${repoPart}" não é uma imagem oficial raiz do Docker Hub. Imagens da comunidade usam o formato "autor/imagem:tag" (ex.: "jellyfin/jellyfin:latest"). Use a busca do Catálogo Docker Hub.`;
+          }
+        } else if (lower.includes('manifest unknown') || lower.includes('manifest for')) {
+          hint = ` Dica: a tag/versão informada não existe para "${repoPart}". Abra o Catálogo Docker Hub e escolha uma tag válida (como "latest").`;
+        }
+
         throw new DockerValidationError(
-          `Erro ao baixar imagem "${imageRef}": ${res.stderr.trim()}`,
+          `Erro ao baixar imagem "${imageRef}": ${stderr}${hint}`,
           400
         );
       }
