@@ -1196,7 +1196,9 @@ async function extractZipStreamingToDir(zipPath: string, extractDir: string): Pr
 
       const extractedPaths: string[] = [];
       let entryCount = 0;
+      let totalExtractedBytes = 0;
       const MAX_ENTRIES = 10_000;
+      const MAX_EXTRACTED_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB ceiling against ZIP bombs
       let failed = false;
 
       const fail = (err: Error) => {
@@ -1264,9 +1266,23 @@ async function extractZipStreamingToDir(zipPath: string, extractDir: string): Pr
             highWaterMark: BACKUP_STREAM_CHUNK_SIZE,
           });
 
+          readStream.on('data', (chunk: Buffer) => {
+            totalExtractedBytes += chunk.length;
+            if (totalExtractedBytes > MAX_EXTRACTED_BYTES) {
+              readStream.destroy();
+              writeStream.destroy();
+              fail(
+                new BackupValidationError(
+                  'O conteúdo descompactado do backup excedeu o limite seguro de tamanho (proteção contra ZIP bomb).',
+                  400
+                )
+              );
+            }
+          });
           readStream.on('error', fail);
           writeStream.on('error', fail);
           writeStream.on('finish', () => {
+            if (failed) return;
             extractedPaths.push(safeRel);
             zipfile.readEntry();
           });
@@ -1294,7 +1310,15 @@ function validateTlsAttachmentSignature(filePath: string, relPath: string): void
     validateJsonFileContent(filePath, relPath);
     return;
   }
-  const head = fs.readFileSync(filePath, 'utf-8').slice(0, 128);
+  const headBuf = Buffer.alloc(256);
+  const fd = fs.openSync(filePath, 'r');
+  let bytesRead = 0;
+  try {
+    bytesRead = fs.readSync(fd, headBuf, 0, headBuf.length, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const head = headBuf.subarray(0, bytesRead).toString('utf-8');
   if (lower.endsWith('.crt') || lower.endsWith('.pem')) {
     if (!head.includes('-----BEGIN ')) {
       throw new BackupValidationError(`Assinatura PEM inválida no certificado "${relPath}".`, 400);
@@ -1766,12 +1790,20 @@ export const backupService = {
 
   initRestoreUpload(rawFilename: unknown, rawTotalBytes: unknown): BackupRestoreUploadInitResponse {
     pruneTransientState();
+    const MAX_ACTIVE_UPLOAD_SESSIONS = 8;
+    const MAX_DECLARED_RESTORE_BYTES = 256 * 1024 * 1024 * 1024; // 256 GiB practical upper safety ceiling
+    if (restoreUploads.size >= MAX_ACTIVE_UPLOAD_SESSIONS) {
+      throw new BackupValidationError(
+        'Muitas sessões de restauração simultâneas em andamento. Aguarde ou cancele uma sessão anterior.',
+        429
+      );
+    }
     const filename =
       typeof rawFilename === 'string' && rawFilename.trim()
         ? path.basename(rawFilename.trim()).slice(0, 200)
         : 'backup.zip';
     const totalBytes = Number(rawTotalBytes);
-    if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+    if (!Number.isSafeInteger(totalBytes) || totalBytes <= 0 || totalBytes > MAX_DECLARED_RESTORE_BYTES) {
       throw new BackupValidationError('Informe um arquivo de backup válido para restaurar.', 400);
     }
 
@@ -1811,11 +1843,14 @@ export const backupService = {
         404
       );
     }
-    if (!Number.isInteger(rawOffset) || rawOffset < 0 || rawOffset > session.totalBytes) {
+    if (!Number.isSafeInteger(rawOffset) || rawOffset < 0 || rawOffset >= session.totalBytes) {
       throw new BackupValidationError('Deslocamento (offset) de bloco inválido.', 400);
     }
 
-    const maxAllowedChunk = RESTORE_CHUNK_SIZE_BYTES + 1024 * 1024;
+    const maxAllowedChunk = Math.min(
+      RESTORE_CHUNK_SIZE_BYTES + 1024 * 1024,
+      session.totalBytes - rawOffset
+    );
     let chunkBytes = 0;
 
     await new Promise<void>((resolve, reject) => {
@@ -1840,8 +1875,14 @@ export const backupService = {
       inputStream.on('data', (chunk: Buffer) => {
         chunkBytes += chunk.length;
         if (chunkBytes > maxAllowedChunk) {
-          inputStream.destroy();
-          done(new BackupValidationError('Bloco excede o limite de 16 MB por requisição.', 413));
+          inputStream.unpipe(ws);
+          inputStream.resume();
+          done(
+            new BackupValidationError(
+              'Bloco excede o tamanho máximo permitido ou ultrapassa o tamanho total declarado.',
+              413
+            )
+          );
         }
       });
       inputStream.on('error', (err) => done(err));

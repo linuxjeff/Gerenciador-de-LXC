@@ -171,6 +171,19 @@ const pendingTwoFactorLogins = new Map<string, PendingTwoFactorLogin>();
 const pendingTwoFactorSetups = new Map<string, PendingTwoFactorSetup>();
 let sweeperTimer: NodeJS.Timeout | null = null;
 
+// Stat-validated in-memory cache for auth.json (avoids synchronous disk reads on every API call
+// while staying 100% consistent if auth.json is restored or modified externally on disk)
+let authStoreCache: {
+  filePath: string;
+  mtimeMs: number;
+  size: number;
+  store: StoredAuthFileV6;
+} | null = null;
+
+// Fixed dummy salt/hash used to equalize scrypt timing when username does not exist
+const DUMMY_LOGIN_SALT = '00112233445566778899aabbccddeeff';
+const DUMMY_LOGIN_HASH = crypto.scryptSync('dummy-timing-equalizer', DUMMY_LOGIN_SALT, 64).toString('hex');
+
 export class AuthError extends Error {
   statusCode: number;
 
@@ -435,11 +448,22 @@ function writeStoreAtomic(store: StoredAuthFileV6, exclusive = false): void {
   const content = JSON.stringify(store, null, 2) + '\n';
   if (exclusive) {
     fs.writeFileSync(filePath, content, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
-    return;
+  } else {
+    const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf-8', mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
   }
-  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, content, { encoding: 'utf-8', mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
+  try {
+    const stat = fs.statSync(filePath);
+    authStoreCache = {
+      filePath,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      store: structuredClone(store),
+    };
+  } catch {
+    authStoreCache = null;
+  }
 }
 
 function sanitizeStoredUser(
@@ -589,8 +613,20 @@ function sanitizeStoredUser(
  */
 function readAuthStore(): StoredAuthFileV6 | null {
   const filePath = resolveAuthFilePath();
-  if (!fs.existsSync(filePath)) {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    authStoreCache = null;
     return null;
+  }
+  if (
+    authStoreCache &&
+    authStoreCache.filePath === filePath &&
+    authStoreCache.mtimeMs === stat.mtimeMs &&
+    authStoreCache.size === stat.size
+  ) {
+    return structuredClone(authStoreCache.store);
   }
   try {
     const raw = fs.readFileSync(filePath, 'utf-8');
@@ -617,6 +653,7 @@ function readAuthStore(): StoredAuthFileV6 | null {
         .filter((u): u is StoredUserRecord => u !== null);
       const sessionPolicy = sanitizeStoredSessionPolicy(parsed.sessionPolicy);
       if (users.length === 0 && !getEnvCredentials()) {
+        authStoreCache = null;
         return null;
       }
       const store: StoredAuthFileV6 = { schemaVersion: 6, sessionPolicy, users };
@@ -626,6 +663,13 @@ function readAuthStore(): StoredAuthFileV6 | null {
         } catch {
           // Keep migrated data in-memory even if directory is momentarily read-only
         }
+      } else {
+        authStoreCache = {
+          filePath,
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          store: structuredClone(store),
+        };
       }
       return store;
     }
@@ -1347,6 +1391,15 @@ export const authService = {
     );
 
     if (!matched) {
+      // Equalize scrypt verification time to prevent username timing enumeration
+      verifyScryptPassword(password, DUMMY_LOGIN_SALT, DUMMY_LOGIN_HASH);
+      recordFailure(clientKey);
+      throw new AuthError('Usuário ou senha inválidos.', 401);
+    }
+
+    // Verify password BEFORE checking account-disabled state so unauthenticated callers
+    // cannot probe which usernames exist or are disabled
+    if (!verifyScryptPassword(password, matched.salt, matched.passwordHash)) {
       recordFailure(clientKey);
       throw new AuthError('Usuário ou senha inválidos.', 401);
     }
@@ -1354,11 +1407,6 @@ export const authService = {
     if (!matched.enabled) {
       recordFailure(clientKey);
       throw new AuthError('Esta conta está desativada. Contate um administrador.', 403);
-    }
-
-    if (!verifyScryptPassword(password, matched.salt, matched.passwordHash)) {
-      recordFailure(clientKey);
-      throw new AuthError('Usuário ou senha inválidos.', 401);
     }
 
     // If 2FA is enabled, issue a short-lived challenge token instead of a session token

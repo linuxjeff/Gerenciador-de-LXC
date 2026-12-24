@@ -706,9 +706,21 @@ export default function App() {
     if (hostPollMs <= 0) return;
 
     const timer = setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       void loadHostMetrics(true);
     }, hostPollMs);
-    return () => clearInterval(timer);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void loadHostMetrics(true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authUserId, authPasswordChangeRequired, activeSection, canViewHostMetrics, hostPollMs, loadHostMetrics]);
 
@@ -1088,9 +1100,12 @@ export default function App() {
                   if (authUser.allowedContainers !== null) {
                     setFileTarget('container');
                     setFileContainerName(authUser.allowedContainers[0] ?? null);
-                  } else {
+                  } else if (authUser.permissions.hostTerminal || authUser.permissions.usersManage) {
                     setFileTarget('host');
                     setFileContainerName(null);
+                  } else {
+                    setFileTarget('container');
+                    setFileContainerName(containers[0]?.name ?? null);
                   }
                   setActiveSection('files');
                 }}
@@ -1105,6 +1120,10 @@ export default function App() {
                 allowedContainers={authUser.allowedContainers}
                 target={fileTarget}
                 selectedContainer={fileContainerName}
+                canAccessHost={Boolean(
+                  authUser.allowedContainers === null &&
+                    (authUser.permissions.hostTerminal || authUser.permissions.usersManage)
+                )}
                 canWrite={authUser.permissions.filesWrite}
                 canPowerContainers={authUser.permissions.containersPower}
                 onChangeDestination={(nextTarget, nextContainer) => {

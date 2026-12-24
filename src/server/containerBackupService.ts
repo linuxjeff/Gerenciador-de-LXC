@@ -362,6 +362,33 @@ async function verifyTarGzSafeAndExtract(tarGzPath: string, extractDir: string):
   return entries;
 }
 
+function assertConfinedDirectPath(baseDir: string, childName: string, label: string): string {
+  const absBase = path.resolve(baseDir);
+  const resolved = path.resolve(absBase, childName);
+  if (resolved === absBase || !resolved.startsWith(absBase + path.sep)) {
+    throw new BackupValidationError(`Caminho inválido ou fora do escopo permitido em ${label}.`, 400);
+  }
+  return resolved;
+}
+
+function assertExtractedNonSymlink(extractDir: string, entryPath: string, label: string): void {
+  const absExtract = fs.realpathSync(path.resolve(extractDir));
+  const stat = fs.lstatSync(entryPath);
+  if (stat.isSymbolicLink()) {
+    throw new BackupValidationError(
+      `Link simbólico inesperado detectado no backup em "${label}".`,
+      400
+    );
+  }
+  const realTarget = fs.realpathSync(entryPath);
+  if (realTarget !== absExtract && !realTarget.startsWith(absExtract + path.sep)) {
+    throw new BackupValidationError(
+      `Conteúdo do backup em "${label}" aponta para fora da área isolada.`,
+      400
+    );
+  }
+}
+
 function rewriteLxcConfigForTarget(
   configContent: string,
   oldName: string,
@@ -1433,13 +1460,14 @@ export const containerBackupService = {
 
       await verifyTarGzSafeAndExtract(tarGzPath, extractDir);
 
-      const metaPath = path.join(extractDir, 'container-backup.json');
+      const metaPath = assertConfinedDirectPath(extractDir, 'container-backup.json', 'metadados');
       if (!fs.existsSync(metaPath)) {
         throw new BackupValidationError(
           'Arquivo inválido: metadados "container-backup.json" não encontrados. Use a aba "Manual" para restaurar backups do painel inteiro.',
           400
         );
       }
+      assertExtractedNonSymlink(extractDir, metaPath, 'container-backup.json');
 
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as ContainerBackupMetadataFile;
       if (meta.formatVersion !== 1 || (meta.kind !== 'lxc' && meta.kind !== 'docker')) {
@@ -1447,7 +1475,11 @@ export const containerBackupService = {
       }
 
       const kind = meta.kind;
-      const sourceName = meta.containerName;
+      const sourceName = validateContainerNameForKind(
+        meta.containerName,
+        kind,
+        'Nome do contêiner nos metadados do backup'
+      );
       const targetName = payload?.targetName?.trim()
         ? validateContainerNameForKind(payload.targetName, kind, 'Nome de destino')
         : sourceName;
@@ -1469,15 +1501,16 @@ export const containerBackupService = {
 
         if (lxcList.driver === 'lxc-legacy-cli') {
           const lxcBaseDir = resolveLxcBaseDir();
-          const extractedCtDir = path.join(extractDir, sourceName);
+          const extractedCtDir = assertConfinedDirectPath(extractDir, sourceName, 'contêiner LXC extraído');
           if (!fs.existsSync(extractedCtDir)) {
             throw new BackupValidationError(
               `Diretório do contêiner LXC "${sourceName}" não foi encontrado dentro do arquivo de backup.`,
               400
             );
           }
+          assertExtractedNonSymlink(extractDir, extractedCtDir, sourceName);
 
-          const destDir = path.join(lxcBaseDir, targetName);
+          const destDir = assertConfinedDirectPath(lxcBaseDir, targetName, 'diretório LXC de destino');
           const rollbackDir = path.join(workDir, 'rollback-ct');
 
           if (existing) {
@@ -1577,9 +1610,11 @@ export const containerBackupService = {
           }
           writeLxcSandboxRecordsAtomic(records);
 
-          const extractedFiles = path.join(extractDir, sourceName);
+          const extractedFiles = assertConfinedDirectPath(extractDir, sourceName, 'arquivos LXC extraídos');
           if (fs.existsSync(extractedFiles)) {
-            const dstFiles = path.resolve(process.cwd(), '.lxc-sandbox-files', 'containers', targetName);
+            assertExtractedNonSymlink(extractDir, extractedFiles, sourceName);
+            const sandboxContainersBase = path.resolve(process.cwd(), '.lxc-sandbox-files', 'containers');
+            const dstFiles = assertConfinedDirectPath(sandboxContainersBase, targetName, 'sandbox de destino');
             fs.mkdirSync(path.dirname(dstFiles), { recursive: true, mode: 0o700 });
             fs.cpSync(extractedFiles, dstFiles, { recursive: true, dereference: false });
           }
@@ -1599,14 +1634,16 @@ export const containerBackupService = {
         }
 
         if (dockerOv.driver === 'docker-cli') {
-          const imageTarPath = path.join(extractDir, 'image.tar');
-          const inspectPath = path.join(extractDir, 'inspect.json');
+          const imageTarPath = assertConfinedDirectPath(extractDir, 'image.tar', 'image.tar');
+          const inspectPath = assertConfinedDirectPath(extractDir, 'inspect.json', 'inspect.json');
           if (!fs.existsSync(imageTarPath) || !fs.existsSync(inspectPath)) {
             throw new BackupValidationError(
               'Este backup Docker foi gerado em modo sandbox e não contém imagem OCI ("image.tar") para restauração no daemon Docker real.',
               400
             );
           }
+          assertExtractedNonSymlink(extractDir, imageTarPath, 'image.tar');
+          assertExtractedNonSymlink(extractDir, inspectPath, 'inspect.json');
 
           const loadRes = await execFileAsync('docker', ['load', '-i', imageTarPath], {
             timeout: 600_000,
@@ -1623,10 +1660,11 @@ export const containerBackupService = {
           const inspectArr = JSON.parse(fs.readFileSync(inspectPath, 'utf-8')) as Array<Record<string, any>>;
           const spec = inspectArr[0];
           const baseDir = dockerOv.daemonConfig?.defaultDataBaseDir || '/srv/docker-data';
-          const newDataPath = path.join(baseDir, targetName);
-          const volTarPath = path.join(extractDir, 'volumes.tar.gz');
+          const newDataPath = assertConfinedDirectPath(baseDir, targetName, 'volume de dados Docker');
+          const volTarPath = assertConfinedDirectPath(extractDir, 'volumes.tar.gz', 'volumes.tar.gz');
 
           if (restoreVolumes && fs.existsSync(volTarPath)) {
+            assertExtractedNonSymlink(extractDir, volTarPath, 'volumes.tar.gz');
             fs.mkdirSync(newDataPath, { recursive: true, mode: 0o755 });
             await verifyTarGzSafeAndExtract(volTarPath, newDataPath);
             volumesRestored = true;

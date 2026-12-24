@@ -21,6 +21,22 @@ export const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
 const SANDBOX_FILES_ROOT = path.resolve(process.cwd(), '.lxc-sandbox-files');
 const LXC_BASE_DIR = '/var/lib/lxc';
 const BLOCKED_SYSTEM_PREFIXES = ['/proc', '/sys', '/dev'];
+const PROTECTED_HOST_PREFIXES = [
+  '/etc/gerenciador-lxc',
+  '/opt/gerenciador-lxc',
+  '/var/backups/gerenciador-lxc',
+  '/etc/shadow',
+  '/etc/gshadow',
+  '/etc/sudoers',
+  '/etc/sudoers.d',
+];
+const PROTECTED_LOCAL_SECRET_FILES = new Set([
+  '.lxc-auth.json',
+  '.lxc-sessions.json',
+  '.lxc-backup-master.key',
+  '.lxc-backup-config.json',
+  '.lxc-tls',
+]);
 
 export class FileTransferError extends Error {
   statusCode: number;
@@ -68,6 +84,46 @@ function assertNotKernelPseudoFs(virtualPath: string): void {
         `Operação não permitida em diretório virtual do sistema (${prefix}).`,
         403
       );
+    }
+  }
+}
+
+function assertNotProtectedHostPath(diskPath: string): void {
+  const checkCandidate = (candidate: string) => {
+    const resolved = path.posix.resolve('/', candidate);
+    for (const prefix of PROTECTED_HOST_PREFIXES) {
+      if (resolved === prefix || resolved.startsWith(`${prefix}/`)) {
+        throw new FileTransferError(
+          `Acesso bloqueado por segurança ao caminho protegido do servidor (${prefix}).`,
+          403
+        );
+      }
+    }
+    const cwd = path.resolve(process.cwd());
+    if (resolved.startsWith(cwd + path.sep)) {
+      const relFirst = resolved.slice(cwd.length + 1).split(path.sep)[0] ?? '';
+      if (PROTECTED_LOCAL_SECRET_FILES.has(relFirst)) {
+        throw new FileTransferError(
+          'Acesso bloqueado por segurança aos arquivos internos de credenciais do painel.',
+          403
+        );
+      }
+    }
+  };
+
+  checkCandidate(diskPath);
+
+  // Also resolve symlinks on existing target or nearest ancestor to prevent symlink bypasses
+  let probe = diskPath;
+  while (!fs.existsSync(probe) && probe !== path.dirname(probe)) {
+    probe = path.dirname(probe);
+  }
+  if (fs.existsSync(probe)) {
+    try {
+      const realProbe = fs.realpathSync(probe);
+      checkCandidate(realProbe);
+    } catch {
+      // ignore unresolvable probe
     }
   }
 }
@@ -423,6 +479,7 @@ export const fileService = {
 
     if (target === 'host') {
       const hostDiskDir = path.resolve('/', virtualDir.replace(/^\/+/, ''));
+      assertNotProtectedHostPath(hostDiskDir);
       const entries = listLocalFilesystemDir(hostDiskDir, virtualDir);
       return {
         target: 'host',
@@ -552,6 +609,7 @@ export const fileService = {
 
     if (target === 'host') {
       const hostTargetPath = path.resolve('/', virtualFilePath.replace(/^\/+/, ''));
+      assertNotProtectedHostPath(hostTargetPath);
       const sizeBytes = await writeToLocalFile(hostTargetPath);
       return {
         uploaded: true,
@@ -687,6 +745,7 @@ export const fileService = {
 
     if (target === 'host') {
       const hostDiskPath = path.resolve('/', fullPath.replace(/^\/+/, ''));
+      assertNotProtectedHostPath(hostDiskPath);
       fs.mkdirSync(hostDiskPath, { recursive: true });
       return { path: fullPath };
     }
@@ -750,6 +809,7 @@ export const fileService = {
 
     if (target === 'host') {
       const hostDiskPath = path.resolve('/', virtualPath.replace(/^\/+/, ''));
+      assertNotProtectedHostPath(hostDiskPath);
       if (!fs.existsSync(hostDiskPath)) {
         throw new FileTransferError('Arquivo ou pasta não encontrado.', 404);
       }
@@ -820,6 +880,7 @@ export const fileService = {
 
     if (target === 'host') {
       const hostDiskPath = path.resolve('/', virtualPath.replace(/^\/+/, ''));
+      assertNotProtectedHostPath(hostDiskPath);
       return openLocal(hostDiskPath);
     }
 

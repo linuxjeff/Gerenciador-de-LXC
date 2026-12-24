@@ -4,6 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { AuthError, authService, canAccessContainer } from './src/server/authService.ts';
@@ -220,13 +221,16 @@ function enforceFileScope(
     res.status(401).json({ error: 'Sessão expirada ou não autenticada.' });
     return false;
   }
-  if (user.allowedContainers !== null) {
-    if (target === 'host') {
+  if (target === 'host') {
+    if (user.allowedContainers !== null || (!user.permissions.hostTerminal && !user.permissions.usersManage)) {
       res.status(403).json({
-        error: 'Contas restritas a um contêiner específico não podem acessar arquivos do servidor host.',
+        error: 'Apenas administradores globais ou contas com acesso administrativo ao host podem acessar arquivos do servidor host.',
       });
       return false;
     }
+    return true;
+  }
+  if (user.allowedContainers !== null) {
     if (!containerName || !canAccessContainer(user, containerName)) {
       res.status(403).json({
         error: 'Sua conta só tem permissão para arquivos do contêiner autorizado.',
@@ -1437,8 +1441,14 @@ async function startServer() {
         });
         return;
       }
+      const allowHostPrivilegedConfig = Boolean(
+        req.authUser!.allowedContainers === null &&
+          (req.authUser!.permissions.usersManage || req.authUser!.permissions.hostTerminal)
+      );
       try {
-        const result = await lxcService.updateContainerConfig(req.params.name, req.body ?? {});
+        const result = await lxcService.updateContainerConfig(req.params.name, req.body ?? {}, {
+          allowHostPrivilegedConfig,
+        });
         if (result.container.name !== req.params.name) {
           authService.renameAllowedContainer(req.params.name, result.container.name);
           await firewallService.renameContainer(req.params.name, result.container.name);
@@ -3696,32 +3706,10 @@ async function startServer() {
     }
   });
 
-  // Final Express error middleware: never leak raw stack traces to API clients
-  app.use(
-    (
-      err: unknown,
-      req: express.Request,
-      res: express.Response,
-      _next: express.NextFunction
-    ) => {
-      if (res.headersSent) return;
-      const isApi = (req.path || '').startsWith('/api/');
-      systemLogService.record({
-        level: 'error',
-        category: 'system',
-        source: 'express.error',
-        message: `Erro não tratado em ${req.method} ${req.path || '/'}`,
-        details: {
-          error: err instanceof Error ? err.message : String(err),
-        },
-      });
-      if (isApi) {
-        res.status(500).json({ error: 'Erro interno ao processar a solicitação.' });
-      } else {
-        res.status(500).send('Erro interno do servidor.');
-      }
-    }
-  );
+  // Return clean JSON 404 for unknown /api/* routes instead of serving SPA index.html
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'Rota de API não encontrada.' });
+  });
 
   const initialTlsCreds = LIVE_TLS_SWITCH ? tlsService.getActiveCredentials() : null;
 
@@ -3741,7 +3729,11 @@ async function startServer() {
     app.use(vite.middlewares);
     attachTerminalUpgrades(devHttpServer);
   } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
+    const serverDir = path.dirname(fileURLToPath(import.meta.url));
+    const candidateDistFromModule = path.resolve(serverDir, 'dist');
+    const distPath = fs.existsSync(path.join(candidateDistFromModule, 'index.html'))
+      ? candidateDistFromModule
+      : path.resolve(process.cwd(), 'dist');
     const assetsPath = path.join(distPath, 'assets');
     app.use(
       '/assets',
@@ -3776,6 +3768,33 @@ async function startServer() {
       activePort = PORT;
     }
   }
+
+  // Final Express error middleware (registered last): never leak raw stack traces to clients
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      if (res.headersSent) return;
+      const isApi = (req.path || '').startsWith('/api/');
+      systemLogService.record({
+        level: 'error',
+        category: 'system',
+        source: 'express.error',
+        message: `Erro não tratado em ${req.method} ${req.path || '/'}`,
+        details: {
+          error: err instanceof Error ? err.message : String(err),
+        },
+      });
+      if (isApi) {
+        res.status(500).json({ error: 'Erro interno ao processar a solicitação.' });
+      } else {
+        res.status(500).send('Erro interno do servidor.');
+      }
+    }
+  );
 
   const initialProtocol: 'http' | 'https' = activeServer instanceof https.Server ? 'https' : 'http';
   tlsService.configureRuntime({

@@ -1112,7 +1112,83 @@ const MANAGED_LEGACY_KEYS = new Set([
   'lxc.environment',
 ]);
 
-const RESERVED_READONLY_KEYS = new Set(['lxc.include', 'lxc.rootfs.path']);
+const RESERVED_READONLY_KEYS = new Set([
+  'lxc.include',
+  'lxc.rootfs.path',
+  'lxc.rootfs.mount',
+  'lxc.init.cmd',
+  'lxc.mount.fstab',
+  'lxc.seccomp.profile',
+  'lxc.selinux.context',
+  'lxc.aa_profile',
+  'lxc.cap.keep',
+]);
+
+const FORBIDDEN_LXC_KEY_PREFIXES = [
+  'lxc.hook.',
+  'lxc.cgroup.devices.',
+  'lxc.cgroup2.devices.',
+  'lxc.namespace.share.',
+];
+
+const FORBIDDEN_LXC_MOUNT_EXACT = new Set([
+  '/',
+  '/bin',
+  '/boot',
+  '/dev',
+  '/etc',
+  '/lib',
+  '/lib64',
+  '/opt',
+  '/proc',
+  '/root',
+  '/run',
+  '/sbin',
+  '/sys',
+  '/usr',
+  '/var',
+]);
+
+const FORBIDDEN_LXC_MOUNT_PREFIXES = [
+  '/proc',
+  '/sys',
+  '/dev',
+  '/etc/gerenciador-lxc',
+  '/opt/gerenciador-lxc',
+  '/var/backups/gerenciador-lxc',
+  '/etc/shadow',
+  '/etc/gshadow',
+  '/etc/sudoers',
+  '/etc/sudoers.d',
+  '/root/.ssh',
+];
+
+function isBlockedLxcConfigKey(key: string): boolean {
+  return (
+    RESERVED_READONLY_KEYS.has(key) ||
+    FORBIDDEN_LXC_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))
+  );
+}
+
+function assertSafeLxcMountSource(source: string): void {
+  if (!source.startsWith('/') || source.includes('..') || /[\0\r\n]/.test(source)) {
+    throw new LxcValidationError(
+      `Origem de montagem inválida ("${source}"). Informe um caminho absoluto no host sem "..".`
+    );
+  }
+  const normalized = path.posix.normalize(source).replace(/\/+$/, '') || '/';
+  if (
+    FORBIDDEN_LXC_MOUNT_EXACT.has(normalized) ||
+    FORBIDDEN_LXC_MOUNT_PREFIXES.some(
+      (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`)
+    )
+  ) {
+    throw new LxcValidationError(
+      `Origem de montagem "${normalized}" bloqueada por segurança (diretório sensível do host).`,
+      403
+    );
+  }
+}
 
 function buildConfigPreview(config: Omit<LxcContainerConfig, 'rawPreview'>): string {
   const lines: string[] = [
@@ -1561,6 +1637,7 @@ function validateUpdateConfigPayload(
           `Montagem inválida ("${source}" -> "${target}"). O destino no contêiner deve ser relativo (ex.: mnt/dados) e sem espaços.`
         );
       }
+      assertSafeLxcMountSource(source);
       if (/\s/.test(fstype) || /\s/.test(options)) {
         throw new LxcValidationError('Tipo e opções de montagem não podem conter espaços.');
       }
@@ -1600,9 +1677,10 @@ function validateUpdateConfigPayload(
           `Chave LXC inválida ("${key}"). Deve iniciar com "lxc." e conter apenas letras, números, ponto, hífen ou sublinhado.`
         );
       }
-      if (key.startsWith('lxc.hook.') || RESERVED_READONLY_KEYS.has(key)) {
+      if (isBlockedLxcConfigKey(key)) {
         throw new LxcValidationError(
-          `A chave "${key}" é gerenciada diretamente pelo sistema ou bloqueada por segurança.`
+          `A chave "${key}" é gerenciada diretamente pelo sistema ou bloqueada por segurança.`,
+          403
         );
       }
       if (MANAGED_LEGACY_KEYS.has(key)) {
@@ -2177,6 +2255,14 @@ export const lxcService = {
       suggestedIpCidr: suggested.suggestedIpCidr,
       gateway: suggested.gateway ?? gateway,
       dns: suggested.dns ?? suggested.gateway ?? gateway,
+    };
+  },
+
+  getDriverInfo(): { driver: LxcDriverMode; driverLabel: string } {
+    const driver = detectDriver();
+    return {
+      driver,
+      driverLabel: getDriverLabel(driver),
     };
   },
 
@@ -3138,10 +3224,37 @@ export const lxcService = {
 
   async updateContainerConfig(
     rawName: string,
-    payload: UpdateContainerConfigPayload
+    payload: UpdateContainerConfigPayload,
+    options?: { allowHostPrivilegedConfig?: boolean }
   ): Promise<{ container: LxcContainer; config: LxcContainerConfig }> {
     const currentName = validateContainerName(rawName);
     const validated = validateUpdateConfigPayload(payload);
+
+    if (options?.allowHostPrivilegedConfig === false) {
+      const currentCfg = await this.getContainerConfig(currentName);
+      const normalizeMountsForCompare = (items: LxcMountEntry[]) =>
+        items.map((m) => `${m.source}|${m.target}|${m.fstype}|${m.options}`).sort().join('\n');
+      const normalizeCustomsForCompare = (items: LxcCustomParam[]) =>
+        items.map((c) => `${c.key}=${c.value}`).sort().join('\n');
+
+      const changedPrivileged =
+        validated.apparmorProfile !== currentCfg.apparmorProfile ||
+        validated.allowNesting !== currentCfg.allowNesting ||
+        validated.mountAuto !== currentCfg.mountAuto ||
+        validated.capDrop !== currentCfg.capDrop ||
+        validated.rootfsOptions !== currentCfg.rootfsOptions ||
+        normalizeMountsForCompare(validated.mountEntries) !==
+          normalizeMountsForCompare(currentCfg.mountEntries) ||
+        normalizeCustomsForCompare(validated.customParams) !==
+          normalizeCustomsForCompare(currentCfg.customParams);
+
+      if (changedPrivileged) {
+        throw new LxcValidationError(
+          'Apenas administradores globais podem alterar montagens do host, perfil AppArmor, capabilities ou parâmetros avançados de isolamento LXC.',
+          403
+        );
+      }
+    }
 
     if (
       validated.useStaticIp &&

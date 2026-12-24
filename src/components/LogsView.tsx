@@ -170,8 +170,19 @@ export function LogsView({ permissions }: LogsViewProps) {
 
     const controller = new AbortController();
     sseAbortRef.current = controller;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectDelay = 2000;
+
+    const scheduleReconnect = () => {
+      if (controller.signal.aborted) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectDelay = Math.min(reconnectDelay * 2, 10_000);
+        void connect();
+      }, reconnectDelay);
+    };
 
     const connect = async () => {
+      if (controller.signal.aborted) return;
       try {
         const token = getAccessToken();
         const headers: Record<string, string> = {};
@@ -181,8 +192,14 @@ export function LogsView({ permissions }: LogsViewProps) {
           headers,
           signal: controller.signal,
         });
-        if (!res.ok || !res.body) return;
+        if (!res.ok || !res.body) {
+          if (res.status !== 401 && res.status !== 403) {
+            scheduleReconnect();
+          }
+          return;
+        }
 
+        reconnectDelay = 2000;
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -211,13 +228,15 @@ export function LogsView({ permissions }: LogsViewProps) {
             }
           }
         }
+        scheduleReconnect();
       } catch {
-        // ignore abort / transient disconnect
+        scheduleReconnect();
       }
     };
 
     void connect();
     return () => {
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       controller.abort();
     };
   }, [liveEnabled]);

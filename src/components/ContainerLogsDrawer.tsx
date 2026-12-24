@@ -112,6 +112,10 @@ export function ContainerLogsDrawer({
         const parsed = JSON.parse(rawJson) as ContainerLogEntry;
         if (seenIds.has(parsed.id)) return;
         seenIds.add(parsed.id);
+        if (seenIds.size > MAX_CLIENT_BUFFER * 2) {
+          const oldestId = seenIds.values().next().value;
+          if (oldestId !== undefined) seenIds.delete(oldestId);
+        }
 
         setConnectionState('connected');
         setEntries((prev) => {

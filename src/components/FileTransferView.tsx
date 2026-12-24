@@ -27,6 +27,7 @@ interface FileTransferViewProps {
   allowedContainers: string[] | null;
   target: FileTargetKind;
   selectedContainer: string | null;
+  canAccessHost: boolean;
   canWrite: boolean;
   canPowerContainers: boolean;
   onChangeDestination: (target: FileTargetKind, containerName: string | null) => void;
@@ -79,12 +80,14 @@ export function FileTransferView({
   allowedContainers,
   target,
   selectedContainer,
+  canAccessHost,
   canWrite,
   canPowerContainers,
   onChangeDestination,
   onStartContainer,
 }: FileTransferViewProps) {
   const isContainerScoped = allowedContainers !== null;
+  const hostAllowed = !isContainerScoped && canAccessHost;
   const [currentPath, setCurrentPath] = useState('/root');
   const [pathInput, setPathInput] = useState('/root');
   const [entries, setEntries] = useState<FileEntry[]>([]);
@@ -102,12 +105,12 @@ export function FileTransferView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (!isContainerScoped) return;
-    const allowedName = allowedContainers?.[0] ?? containers[0]?.name ?? null;
-    if (target !== 'container' || (allowedName && selectedContainer !== allowedName)) {
+    if (hostAllowed) return;
+    const allowedName = allowedContainers?.[0] ?? selectedContainer ?? containers[0]?.name ?? null;
+    if (target !== 'container' || (isContainerScoped && allowedName && selectedContainer !== allowedName)) {
       onChangeDestination('container', allowedName);
     }
-  }, [isContainerScoped, allowedContainers, containers, target, selectedContainer, onChangeDestination]);
+  }, [hostAllowed, isContainerScoped, allowedContainers, containers, target, selectedContainer, onChangeDestination]);
 
   const activeContainer = useMemo(
     () =>
@@ -328,7 +331,7 @@ export function FileTransferView({
             aria-label="Tipo de destino"
             className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg self-start shrink-0"
           >
-            {!isContainerScoped && (
+            {hostAllowed && (
               <button
                 type="button"
                 onClick={() => onChangeDestination('host', null)}

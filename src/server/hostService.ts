@@ -26,19 +26,32 @@ interface NetCounters {
 let prevCpuCounters: CpuCounters | null = null;
 let prevNetSample: { timestampMs: number; counters: Map<string, NetCounters> } | null = null;
 
+// Process-lifetime static cache + short TTL caches for expensive subprocess queries
+let cachedOsPrettyName: string | null = null;
+let cachedDisks: { expiresAt: number; value: HostDiskInfo[] } | null = null;
+let cachedServices: { expiresAt: number; value: HostServiceStatus[] } | null = null;
+let cachedMetrics: { panelPort: number; expiresAt: number; value: HostMetricsResponse } | null = null;
+let inFlightMetrics: Promise<HostMetricsResponse> | null = null;
+
+const SUBPROCESS_CACHE_TTL_MS = 8_000;
+const METRICS_COALESCE_TTL_MS = 1_000;
+
 function readOsPrettyName(): string {
+  if (cachedOsPrettyName) return cachedOsPrettyName;
   try {
     if (fs.existsSync('/etc/os-release')) {
       const content = fs.readFileSync('/etc/os-release', 'utf-8');
       const match = content.match(/^PRETTY_NAME="?(.*?)"?$/m);
       if (match?.[1]) {
-        return match[1].trim();
+        cachedOsPrettyName = match[1].trim();
+        return cachedOsPrettyName;
       }
     }
   } catch {
     // Fallback below
   }
-  return `${os.type()} ${os.release()}`;
+  cachedOsPrettyName = `${os.type()} ${os.release()}`;
+  return cachedOsPrettyName;
 }
 
 function readProcStatCpu(): CpuCounters | null {
@@ -419,45 +432,87 @@ async function readServicesStatus(): Promise<HostServiceStatus[]> {
   );
 }
 
+async function readDiskPartitionsCached(): Promise<HostDiskInfo[]> {
+  const now = Date.now();
+  if (cachedDisks && cachedDisks.expiresAt > now) {
+    return cachedDisks.value;
+  }
+  const value = await readDiskPartitions();
+  cachedDisks = { expiresAt: Date.now() + SUBPROCESS_CACHE_TTL_MS, value };
+  return value;
+}
+
+async function readServicesStatusCached(): Promise<HostServiceStatus[]> {
+  const now = Date.now();
+  if (cachedServices && cachedServices.expiresAt > now) {
+    return cachedServices.value;
+  }
+  const value = await readServicesStatus();
+  cachedServices = { expiresAt: Date.now() + SUBPROCESS_CACHE_TTL_MS, value };
+  return value;
+}
+
 export const hostService = {
   async getHostMetrics(panelPort: number): Promise<HostMetricsResponse> {
-    const [cpuUsagePercent, disks, services, containersInfo] = await Promise.all([
-      sampleCpuUsagePercent(),
-      readDiskPartitions(),
-      readServicesStatus(),
-      lxcService.listContainers(),
-    ]);
+    const now = Date.now();
+    if (cachedMetrics && cachedMetrics.panelPort === panelPort && cachedMetrics.expiresAt > now) {
+      return cachedMetrics.value;
+    }
+    if (inFlightMetrics) {
+      return inFlightMetrics;
+    }
 
-    const { memory, swap } = readMemoryMetrics();
-    const { interfaces, primaryIp } = readNetworkInterfaces();
-    const cpus = os.cpus();
-    const [load1m, load5m, load15m] = os.loadavg();
+    inFlightMetrics = (async () => {
+      const [cpuUsagePercent, disks, services] = await Promise.all([
+        sampleCpuUsagePercent(),
+        readDiskPartitionsCached(),
+        readServicesStatusCached(),
+      ]);
 
-    return {
-      collectedAt: new Date().toISOString(),
-      hostname: os.hostname(),
-      osName: readOsPrettyName(),
-      kernel: os.release(),
-      arch: os.arch(),
-      uptimeSeconds: Math.floor(os.uptime()),
-      primaryIp,
-      panelPort,
-      driver: containersInfo.driver,
-      driverLabel: containersInfo.driverLabel,
-      mdns: mdnsService.getStatus(),
-      cpu: {
-        model: cpus[0]?.model?.trim() || 'CPU Linux',
-        cores: Math.max(1, cpus.length),
-        usagePercent: cpuUsagePercent,
-        load1m: Number(load1m.toFixed(2)),
-        load5m: Number(load5m.toFixed(2)),
-        load15m: Number(load15m.toFixed(2)),
-      },
-      memory,
-      swap,
-      disks,
-      network: interfaces,
-      services,
-    };
+      const driverInfo = lxcService.getDriverInfo();
+      const { memory, swap } = readMemoryMetrics();
+      const { interfaces, primaryIp } = readNetworkInterfaces();
+      const cpus = os.cpus();
+      const [load1m, load5m, load15m] = os.loadavg();
+
+      const result: HostMetricsResponse = {
+        collectedAt: new Date().toISOString(),
+        hostname: os.hostname(),
+        osName: readOsPrettyName(),
+        kernel: os.release(),
+        arch: os.arch(),
+        uptimeSeconds: Math.floor(os.uptime()),
+        primaryIp,
+        panelPort,
+        driver: driverInfo.driver,
+        driverLabel: driverInfo.driverLabel,
+        mdns: mdnsService.getStatus(),
+        cpu: {
+          model: cpus[0]?.model?.trim() || 'CPU Linux',
+          cores: Math.max(1, cpus.length),
+          usagePercent: cpuUsagePercent,
+          load1m: Number(load1m.toFixed(2)),
+          load5m: Number(load5m.toFixed(2)),
+          load15m: Number(load15m.toFixed(2)),
+        },
+        memory,
+        swap,
+        disks,
+        network: interfaces,
+        services,
+      };
+      cachedMetrics = {
+        panelPort,
+        expiresAt: Date.now() + METRICS_COALESCE_TTL_MS,
+        value: result,
+      };
+      return result;
+    })();
+
+    try {
+      return await inFlightMetrics;
+    } finally {
+      inFlightMetrics = null;
+    }
   },
 };

@@ -92,13 +92,30 @@ const FORBIDDEN_HOST_PATHS = new Set([
   '/etc/gerenciador-lxc',
   '/lib',
   '/lib64',
+  '/opt',
   '/proc',
+  '/root',
   '/root/.ssh',
   '/run',
   '/sbin',
   '/sys',
   '/usr',
+  '/var',
 ]);
+
+const FORBIDDEN_HOST_PREFIXES = [
+  '/proc',
+  '/sys',
+  '/dev',
+  '/etc/gerenciador-lxc',
+  '/opt/gerenciador-lxc',
+  '/var/backups/gerenciador-lxc',
+  '/etc/shadow',
+  '/etc/gshadow',
+  '/etc/sudoers',
+  '/etc/sudoers.d',
+  '/root/.ssh',
+];
 
 const DAEMON_JSON_PATH = '/etc/docker/daemon.json';
 
@@ -484,7 +501,12 @@ function validateHostPath(raw: unknown, label: string): string {
     );
   }
   const normalized = path.posix.normalize(input).replace(/\/+$/, '') || '/';
-  if (FORBIDDEN_HOST_PATHS.has(normalized) || normalized.startsWith('/etc/gerenciador-lxc/')) {
+  if (
+    FORBIDDEN_HOST_PATHS.has(normalized) ||
+    FORBIDDEN_HOST_PREFIXES.some(
+      (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`)
+    )
+  ) {
     throw new DockerValidationError(
       `${label} não pode apontar para o diretório protegido do sistema "${normalized}".`
     );
