@@ -908,6 +908,8 @@ function countActiveAdminManagers(users: StoredUserRecord[], excludeUserId?: str
   return count;
 }
 
+const MAX_TRACKED_RATE_LIMIT_KEYS = 10_000;
+
 function pruneTransientMaps(): void {
   const now = Date.now();
   for (const [jti, exp] of revokedJtis.entries()) {
@@ -921,6 +923,14 @@ function pruneTransientMaps(): void {
   }
   for (const [userId, entry] of pendingTwoFactorSetups.entries()) {
     if (entry.expiresAt <= now) pendingTwoFactorSetups.delete(userId);
+  }
+  for (const [key, timestamps] of loginFailures.entries()) {
+    const recent = timestamps.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
+    if (recent.length === 0) {
+      loginFailures.delete(key);
+    } else if (recent.length !== timestamps.length) {
+      loginFailures.set(key, recent);
+    }
   }
 }
 
@@ -981,11 +991,21 @@ function checkRateLimit(clientKey: string): void {
       429
     );
   }
-  loginFailures.set(clientKey, attempts);
+  if (attempts.length > 0) {
+    loginFailures.set(clientKey, attempts);
+  } else {
+    loginFailures.delete(clientKey);
+  }
 }
 
 function recordFailure(clientKey: string): void {
   const now = Date.now();
+  if (!loginFailures.has(clientKey) && loginFailures.size >= MAX_TRACKED_RATE_LIMIT_KEYS) {
+    const oldestKey = loginFailures.keys().next().value;
+    if (oldestKey !== undefined) {
+      loginFailures.delete(oldestKey);
+    }
+  }
   const attempts = (loginFailures.get(clientKey) ?? []).filter(
     (ts) => now - ts < RATE_LIMIT_WINDOW_MS
   );
@@ -1386,12 +1406,14 @@ export const authService = {
 
     const challengeToken = typeof challengeTokenRaw === 'string' ? challengeTokenRaw.trim() : '';
     if (!challengeToken) {
+      recordFailure(clientKey);
       throw new AuthError('Desafio de verificação 2FA ausente. Faça login novamente.', 401);
     }
 
     const challenge = pendingTwoFactorLogins.get(challengeToken);
     if (!challenge || challenge.expiresAt <= Date.now()) {
       pendingTwoFactorLogins.delete(challengeToken);
+      recordFailure(clientKey);
       throw new AuthError(
         'Sessão de verificação em dois fatores expirada. Faça login novamente.',
         401

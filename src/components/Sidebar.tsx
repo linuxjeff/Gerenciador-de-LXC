@@ -75,12 +75,19 @@ export function Sidebar({
   const [debStatus, setDebStatus] = useState<DebStatus | null>(null);
   const [isDownloadingDeb, setIsDownloadingDeb] = useState(false);
 
+  const canDownloadDeb =
+    allowedContainers === null && (permissions.hostView || permissions.usersManage);
+
   useEffect(() => {
+    if (!canDownloadDeb) {
+      setDebStatus(null);
+      return;
+    }
     lxcClient
       .getDebStatus()
       .then((data) => setDebStatus(data))
       .catch(() => setDebStatus(null));
-  }, []);
+  }, [canDownloadDeb]);
 
   const handleDownloadDeb = async () => {
     if (!debStatus?.available || isDownloadingDeb) return;
@@ -130,7 +137,12 @@ export function Sidebar({
         allowedContainers === null && (permissions.hostView || permissions.containersLogs),
     },
     { id: 'files', label: 'Arquivos', icon: FolderUp, visible: permissions.filesRead },
-    { id: 'users', label: 'Usuários', icon: Users, visible: permissions.usersManage },
+    {
+      id: 'users',
+      label: 'Usuários',
+      icon: Users,
+      visible: permissions.usersManage && allowedContainers === null,
+    },
     {
       id: 'security',
       label: 'HTTPS / TLS',

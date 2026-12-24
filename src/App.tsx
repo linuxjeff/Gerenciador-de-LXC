@@ -1,27 +1,70 @@
 import { Menu, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AuthScreen } from './components/AuthScreen.tsx';
-import { BackupView, type BackupContainerShortcut } from './components/BackupView.tsx';
-import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
-import { ContainerLogsDrawer } from './components/ContainerLogsDrawer.tsx';
-import { ContainerTerminalDrawer } from './components/ContainerTerminalDrawer.tsx';
-import { CreateContainerModal } from './components/CreateContainerModal.tsx';
-import { DockerView } from './components/DockerView.tsx';
-import { EditContainerModal } from './components/EditContainerModal.tsx';
-import { ExpandDiskModal } from './components/ExpandDiskModal.tsx';
-import { FileTransferView } from './components/FileTransferView.tsx';
-import { FirewallView } from './components/FirewallView.tsx';
+import type { BackupContainerShortcut } from './components/BackupView.tsx';
 import { ForcePasswordChangeScreen } from './components/ForcePasswordChangeScreen.tsx';
-import { HttpsSecurityView } from './components/HttpsSecurityView.tsx';
-import { ImagesView } from './components/ImagesView.tsx';
-import { LogsView } from './components/LogsView.tsx';
-import { LxcView, type LxcSubTab } from './components/LxcView.tsx';
-import { ServerMonitorView } from './components/ServerMonitorView.tsx';
+import type { LxcSubTab } from './components/LxcView.tsx';
 import { Sidebar, type NavSection } from './components/Sidebar.tsx';
-import { SystemManualView } from './components/SystemManualView.tsx';
-import { TwoFactorModal } from './components/TwoFactorModal.tsx';
 import { TwoFactorReminderBanner } from './components/TwoFactorReminderBanner.tsx';
-import { UsersConfigView } from './components/UsersConfigView.tsx';
+
+const BackupView = lazy(() =>
+  import('./components/BackupView.tsx').then((m) => ({ default: m.BackupView }))
+);
+const ChangePasswordModal = lazy(() =>
+  import('./components/ChangePasswordModal.tsx').then((m) => ({ default: m.ChangePasswordModal }))
+);
+const ContainerLogsDrawer = lazy(() =>
+  import('./components/ContainerLogsDrawer.tsx').then((m) => ({ default: m.ContainerLogsDrawer }))
+);
+const ContainerTerminalDrawer = lazy(() =>
+  import('./components/ContainerTerminalDrawer.tsx').then((m) => ({
+    default: m.ContainerTerminalDrawer,
+  }))
+);
+const CreateContainerModal = lazy(() =>
+  import('./components/CreateContainerModal.tsx').then((m) => ({
+    default: m.CreateContainerModal,
+  }))
+);
+const DockerView = lazy(() =>
+  import('./components/DockerView.tsx').then((m) => ({ default: m.DockerView }))
+);
+const EditContainerModal = lazy(() =>
+  import('./components/EditContainerModal.tsx').then((m) => ({ default: m.EditContainerModal }))
+);
+const ExpandDiskModal = lazy(() =>
+  import('./components/ExpandDiskModal.tsx').then((m) => ({ default: m.ExpandDiskModal }))
+);
+const FileTransferView = lazy(() =>
+  import('./components/FileTransferView.tsx').then((m) => ({ default: m.FileTransferView }))
+);
+const FirewallView = lazy(() =>
+  import('./components/FirewallView.tsx').then((m) => ({ default: m.FirewallView }))
+);
+const HttpsSecurityView = lazy(() =>
+  import('./components/HttpsSecurityView.tsx').then((m) => ({ default: m.HttpsSecurityView }))
+);
+const ImagesView = lazy(() =>
+  import('./components/ImagesView.tsx').then((m) => ({ default: m.ImagesView }))
+);
+const LogsView = lazy(() =>
+  import('./components/LogsView.tsx').then((m) => ({ default: m.LogsView }))
+);
+const LxcView = lazy(() =>
+  import('./components/LxcView.tsx').then((m) => ({ default: m.LxcView }))
+);
+const ServerMonitorView = lazy(() =>
+  import('./components/ServerMonitorView.tsx').then((m) => ({ default: m.ServerMonitorView }))
+);
+const SystemManualView = lazy(() =>
+  import('./components/SystemManualView.tsx').then((m) => ({ default: m.SystemManualView }))
+);
+const TwoFactorModal = lazy(() =>
+  import('./components/TwoFactorModal.tsx').then((m) => ({ default: m.TwoFactorModal }))
+);
+const UsersConfigView = lazy(() =>
+  import('./components/UsersConfigView.tsx').then((m) => ({ default: m.UsersConfigView }))
+);
 import {
   lxcClient,
   setAccessToken,
@@ -87,7 +130,7 @@ function isSectionAllowed(section: NavSection, user: AuthUser): boolean {
     case 'files':
       return user.permissions.filesRead;
     case 'users':
-      return user.permissions.usersManage;
+      return user.permissions.usersManage && user.allowedContainers === null;
     case 'security':
       return user.permissions.usersManage && user.allowedContainers === null;
     case 'backup':
@@ -103,7 +146,7 @@ function resolveFallbackSection(user: AuthUser): NavSection {
   if (user.permissions.firewallView) return 'firewall';
   if (user.permissions.hostView) return 'server';
   if (user.permissions.filesRead) return 'files';
-  if (user.permissions.usersManage) return 'users';
+  if (user.permissions.usersManage && user.allowedContainers === null) return 'users';
   return 'manual';
 }
 
@@ -941,278 +984,305 @@ export default function App() {
               onSnoozeThreeDays={() => void handleSnoozeTwoFactor()}
             />
           )}
-          {activeSection === 'manual' ? (
-            <SystemManualView />
-          ) : activeSection === 'images' &&
-            authUser.allowedContainers === null &&
-            (authUser.permissions.containersView || authUser.permissions.dockerView) ? (
-            <ImagesView
-              permissions={authUser.permissions}
-              distros={distros}
-              onCreateLxcWithImage={(imageRef) => {
-                openCreateContainerModal(imageRef);
-              }}
-              onCreateDockerWithImage={(imageRef) => {
-                setPendingDockerCreateImage(imageRef);
-                setActiveSection('docker');
-              }}
-              onImagesChanged={() => {
-                void loadEnvironmentOptions();
-                setLxcRefreshToken((prev) => prev + 1);
-              }}
-            />
-          ) : activeSection === 'docker' && authUser.permissions.dockerView ? (
-            <DockerView
-              permissions={authUser.permissions}
-              initialCreateImage={pendingDockerCreateImage}
-              onConsumeInitialCreateImage={() => setPendingDockerCreateImage(null)}
-              onOpenImagesTab={
-                authUser.allowedContainers === null ? () => setActiveSection('images') : undefined
-              }
-              onOpenContainerBackup={
-                authUser.permissions.usersManage && authUser.allowedContainers === null
-                  ? (containerName, action) => {
-                      setPendingBackupContainerTarget({
-                        kind: 'docker',
-                        name: containerName,
-                        action,
-                      });
-                      setActiveSection('backup');
-                    }
-                  : undefined
-              }
-            />
-          ) : activeSection === 'firewall' && authUser.permissions.firewallView ? (
-            <FirewallView
-              containers={containers}
-              canManage={authUser.permissions.firewallManage}
-              isGlobalAccess={authUser.allowedContainers === null}
-            />
-          ) : activeSection === 'users' && authUser.permissions.usersManage ? (
-            <UsersConfigView
-              currentUser={authUser}
-              containers={containers}
-              onSelfUpdated={async () => {
-                const status = await lxcClient.getAuthStatus();
-                if (status.authenticated && status.user) {
-                  setAuthUser(status.user);
+          <Suspense
+            fallback={
+              <div className="flex min-h-[260px] items-center justify-center rounded-xl border border-slate-200 bg-white p-8 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+                <RefreshCw className="mr-2.5 h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
+                Carregando módulo...
+              </div>
+            }
+          >
+            {activeSection === 'manual' ? (
+              <SystemManualView />
+            ) : activeSection === 'images' &&
+              authUser.allowedContainers === null &&
+              (authUser.permissions.containersView || authUser.permissions.dockerView) ? (
+              <ImagesView
+                permissions={authUser.permissions}
+                distros={distros}
+                onCreateLxcWithImage={(imageRef) => {
+                  openCreateContainerModal(imageRef);
+                }}
+                onCreateDockerWithImage={(imageRef) => {
+                  setPendingDockerCreateImage(imageRef);
+                  setActiveSection('docker');
+                }}
+                onImagesChanged={() => {
+                  void loadEnvironmentOptions();
+                  setLxcRefreshToken((prev) => prev + 1);
+                }}
+              />
+            ) : activeSection === 'docker' && authUser.permissions.dockerView ? (
+              <DockerView
+                permissions={authUser.permissions}
+                initialCreateImage={pendingDockerCreateImage}
+                onConsumeInitialCreateImage={() => setPendingDockerCreateImage(null)}
+                onOpenImagesTab={
+                  authUser.allowedContainers === null ? () => setActiveSection('images') : undefined
                 }
-              }}
-            />
-          ) : activeSection === 'security' &&
-            authUser.permissions.usersManage &&
-            authUser.allowedContainers === null ? (
-            <HttpsSecurityView />
-          ) : activeSection === 'backup' &&
-            authUser.permissions.usersManage &&
-            authUser.allowedContainers === null ? (
-            <BackupView
-              initialContainerTarget={pendingBackupContainerTarget}
-              onConsumeInitialTarget={() => setPendingBackupContainerTarget(null)}
-              onRestored={() => {
-                setLxcRefreshToken((prev) => prev + 1);
-                void lxcClient
-                  .getAuthStatus()
-                  .then((status) => {
-                    if (status.authenticated && status.user) {
-                      setAuthUser(status.user);
-                    }
-                  })
-                  .catch(() => {});
-              }}
-            />
-          ) : activeSection === 'server' && authUser.permissions.hostView ? (
-            <ServerMonitorView
-              metrics={hostMetrics}
-              isLoading={isLoadingHost}
-              errorMessage={hostError}
-              pollIntervalMs={hostPollMs}
-              canHostTerminal={authUser.permissions.hostTerminal}
-              canOpenFiles={authUser.permissions.filesRead}
-              onChangePollInterval={setHostPollMs}
-              onRefresh={() => void loadHostMetrics(false)}
-              onOpenHostFiles={() => {
-                if (authUser.allowedContainers !== null) {
+                onOpenContainerBackup={
+                  authUser.permissions.usersManage && authUser.allowedContainers === null
+                    ? (containerName, action) => {
+                        setPendingBackupContainerTarget({
+                          kind: 'docker',
+                          name: containerName,
+                          action,
+                        });
+                        setActiveSection('backup');
+                      }
+                    : undefined
+                }
+              />
+            ) : activeSection === 'firewall' && authUser.permissions.firewallView ? (
+              <FirewallView
+                containers={containers}
+                canManage={authUser.permissions.firewallManage}
+                isGlobalAccess={authUser.allowedContainers === null}
+              />
+            ) : activeSection === 'users' &&
+              authUser.permissions.usersManage &&
+              authUser.allowedContainers === null ? (
+              <UsersConfigView
+                currentUser={authUser}
+                containers={containers}
+                onSelfUpdated={async () => {
+                  const status = await lxcClient.getAuthStatus();
+                  if (status.authenticated && status.user) {
+                    setAuthUser(status.user);
+                  }
+                }}
+              />
+            ) : activeSection === 'security' &&
+              authUser.permissions.usersManage &&
+              authUser.allowedContainers === null ? (
+              <HttpsSecurityView />
+            ) : activeSection === 'backup' &&
+              authUser.permissions.usersManage &&
+              authUser.allowedContainers === null ? (
+              <BackupView
+                initialContainerTarget={pendingBackupContainerTarget}
+                onConsumeInitialTarget={() => setPendingBackupContainerTarget(null)}
+                onRestored={() => {
+                  setLxcRefreshToken((prev) => prev + 1);
+                  void lxcClient
+                    .getAuthStatus()
+                    .then((status) => {
+                      if (status.authenticated && status.user) {
+                        setAuthUser(status.user);
+                      }
+                    })
+                    .catch(() => {});
+                }}
+              />
+            ) : activeSection === 'server' && authUser.permissions.hostView ? (
+              <ServerMonitorView
+                metrics={hostMetrics}
+                isLoading={isLoadingHost}
+                errorMessage={hostError}
+                pollIntervalMs={hostPollMs}
+                canHostTerminal={authUser.permissions.hostTerminal}
+                canOpenFiles={authUser.permissions.filesRead}
+                onChangePollInterval={setHostPollMs}
+                onRefresh={() => void loadHostMetrics(false)}
+                onOpenHostFiles={() => {
+                  if (authUser.allowedContainers !== null) {
+                    setFileTarget('container');
+                    setFileContainerName(authUser.allowedContainers[0] ?? null);
+                  } else {
+                    setFileTarget('host');
+                    setFileContainerName(null);
+                  }
+                  setActiveSection('files');
+                }}
+              />
+            ) : activeSection === 'logs' &&
+              authUser.allowedContainers === null &&
+              (authUser.permissions.hostView || authUser.permissions.containersLogs) ? (
+              <LogsView permissions={authUser.permissions} />
+            ) : activeSection === 'files' && authUser.permissions.filesRead ? (
+              <FileTransferView
+                containers={containers}
+                allowedContainers={authUser.allowedContainers}
+                target={fileTarget}
+                selectedContainer={fileContainerName}
+                canWrite={authUser.permissions.filesWrite}
+                canPowerContainers={authUser.permissions.containersPower}
+                onChangeDestination={(nextTarget, nextContainer) => {
+                  setFileTarget(nextTarget);
+                  setFileContainerName(nextContainer);
+                }}
+                onStartContainer={handleSafeStartContainer}
+              />
+            ) : (
+              <LxcView
+                permissions={authUser.permissions}
+                allowedContainers={authUser.allowedContainers}
+                distros={distros}
+                networkDefaults={networkDefaults}
+                requestedSubTab={requestedLxcSubTab}
+                onConsumeRequestedSubTab={handleConsumeRequestedLxcSubTab}
+                onIpPoolsChanged={handleIpPoolsChanged}
+                refreshToken={lxcRefreshToken}
+                busyContainers={busyContainers}
+                activeLogsName={logsContainerName}
+                activeTerminalName={terminalContainerName}
+                onContainersSynced={setContainers}
+                onImagesSynced={setLxcCachedImages}
+                onStart={(name) => runContainerAction(name, 'start')}
+                onStop={(name) => runContainerAction(name, 'stop')}
+                onRestart={(name) => runContainerAction(name, 'restart')}
+                onDelete={(name) => runContainerAction(name, 'delete')}
+                onOpenTerminal={(container) => {
+                  setLogsContainerName(null);
+                  setTerminalContainerName(container.name);
+                }}
+                onOpenLogs={(container) => {
+                  setTerminalContainerName(null);
+                  setLogsContainerName(container.name);
+                }}
+                onOpenFiles={(container) => {
                   setFileTarget('container');
-                  setFileContainerName(authUser.allowedContainers[0] ?? null);
-                } else {
-                  setFileTarget('host');
-                  setFileContainerName(null);
+                  setFileContainerName(container.name);
+                  setActiveSection('files');
+                }}
+                onEditConfig={(container) => void openEditConfig(container.name)}
+                onExpandDisk={(container) => {
+                  setExpandError(null);
+                  setExpandTarget(container);
+                }}
+                onOpenCreate={() => openCreateContainerModal(null)}
+                onOpenCreateWithImage={(imageRef) => openCreateContainerModal(imageRef)}
+                onOpenContainerBackup={
+                  authUser.permissions.usersManage && authUser.allowedContainers === null
+                    ? (containerName, action) => {
+                        setPendingBackupContainerTarget({
+                          kind: 'lxc',
+                          name: containerName,
+                          action,
+                        });
+                        setActiveSection('backup');
+                      }
+                    : undefined
                 }
-                setActiveSection('files');
-              }}
-            />
-          ) : activeSection === 'logs' &&
-            authUser.allowedContainers === null &&
-            (authUser.permissions.hostView || authUser.permissions.containersLogs) ? (
-            <LogsView permissions={authUser.permissions} />
-          ) : activeSection === 'files' && authUser.permissions.filesRead ? (
-            <FileTransferView
-              containers={containers}
-              allowedContainers={authUser.allowedContainers}
-              target={fileTarget}
-              selectedContainer={fileContainerName}
-              canWrite={authUser.permissions.filesWrite}
-              canPowerContainers={authUser.permissions.containersPower}
-              onChangeDestination={(nextTarget, nextContainer) => {
-                setFileTarget(nextTarget);
-                setFileContainerName(nextContainer);
-              }}
-              onStartContainer={handleSafeStartContainer}
-            />
-          ) : (
-            <LxcView
-              permissions={authUser.permissions}
-              allowedContainers={authUser.allowedContainers}
-              distros={distros}
-              networkDefaults={networkDefaults}
-              requestedSubTab={requestedLxcSubTab}
-              onConsumeRequestedSubTab={handleConsumeRequestedLxcSubTab}
-              onIpPoolsChanged={handleIpPoolsChanged}
-              refreshToken={lxcRefreshToken}
-              busyContainers={busyContainers}
-              activeLogsName={logsContainerName}
-              activeTerminalName={terminalContainerName}
-              onContainersSynced={setContainers}
-              onImagesSynced={setLxcCachedImages}
-              onStart={(name) => runContainerAction(name, 'start')}
-              onStop={(name) => runContainerAction(name, 'stop')}
-              onRestart={(name) => runContainerAction(name, 'restart')}
-              onDelete={(name) => runContainerAction(name, 'delete')}
-              onOpenTerminal={(container) => {
-                setLogsContainerName(null);
-                setTerminalContainerName(container.name);
-              }}
-              onOpenLogs={(container) => {
-                setTerminalContainerName(null);
-                setLogsContainerName(container.name);
-              }}
-              onOpenFiles={(container) => {
-                setFileTarget('container');
-                setFileContainerName(container.name);
-                setActiveSection('files');
-              }}
-              onEditConfig={(container) => void openEditConfig(container.name)}
-              onExpandDisk={(container) => {
-                setExpandError(null);
-                setExpandTarget(container);
-              }}
-              onOpenCreate={() => openCreateContainerModal(null)}
-              onOpenCreateWithImage={(imageRef) => openCreateContainerModal(imageRef)}
-              onOpenContainerBackup={
-                authUser.permissions.usersManage && authUser.allowedContainers === null
-                  ? (containerName, action) => {
-                      setPendingBackupContainerTarget({
-                        kind: 'lxc',
-                        name: containerName,
-                        action,
-                      });
-                      setActiveSection('backup');
-                    }
-                  : undefined
-              }
-            />
-          )}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
 
-      <CreateContainerModal
-        isOpen={isCreateModalOpen}
-        isSubmitting={isCreating}
-        errorMessage={createError}
-        distros={distros}
-        cachedImages={lxcCachedImages}
-        initialImage={preselectedLxcImage}
-        networkDefaults={networkDefaults}
-        ipPoolOverview={ipPoolOverview}
-        onManageImages={
-          authUser.allowedContainers === null ? () => setActiveSection('images') : undefined
-        }
-        onManageIpPools={
-          authUser.allowedContainers === null
-            ? () => {
-                setActiveSection('containers');
-                setRequestedLxcSubTab('ip-pools');
-              }
-            : undefined
-        }
-        onManageNetworkDrivers={
-          authUser.allowedContainers === null
-            ? () => {
-                setActiveSection('containers');
-                setRequestedLxcSubTab('network-drivers');
-              }
-            : undefined
-        }
-        onClose={() => {
-          setIsCreateModalOpen(false);
-          setPreselectedLxcImage(null);
-        }}
-        onSubmit={handleCreateContainer}
-      />
+      <Suspense fallback={null}>
+        {isCreateModalOpen && (
+          <CreateContainerModal
+            isOpen={isCreateModalOpen}
+            isSubmitting={isCreating}
+            errorMessage={createError}
+            distros={distros}
+            cachedImages={lxcCachedImages}
+            initialImage={preselectedLxcImage}
+            networkDefaults={networkDefaults}
+            ipPoolOverview={ipPoolOverview}
+            onManageImages={
+              authUser.allowedContainers === null ? () => setActiveSection('images') : undefined
+            }
+            onManageIpPools={
+              authUser.allowedContainers === null
+                ? () => {
+                    setActiveSection('containers');
+                    setRequestedLxcSubTab('ip-pools');
+                  }
+                : undefined
+            }
+            onManageNetworkDrivers={
+              authUser.allowedContainers === null
+                ? () => {
+                    setActiveSection('containers');
+                    setRequestedLxcSubTab('network-drivers');
+                  }
+                : undefined
+            }
+            onClose={() => {
+              setIsCreateModalOpen(false);
+              setPreselectedLxcImage(null);
+            }}
+            onSubmit={handleCreateContainer}
+          />
+        )}
 
-      <ExpandDiskModal
-        container={expandTarget}
-        isSubmitting={isExpandingDisk}
-        errorMessage={expandError}
-        onClose={() => setExpandTarget(null)}
-        onSubmit={handleExpandDisk}
-      />
+        {expandTarget && (
+          <ExpandDiskModal
+            container={expandTarget}
+            isSubmitting={isExpandingDisk}
+            errorMessage={expandError}
+            onClose={() => setExpandTarget(null)}
+            onSubmit={handleExpandDisk}
+          />
+        )}
 
-      <EditContainerModal
-        isOpen={Boolean(editTargetName)}
-        containerName={editTargetName}
-        initialConfig={editConfig}
-        allowRename={authUser.allowedContainers === null}
-        isLoading={isLoadingEditConfig}
-        isSubmitting={isSavingEditConfig}
-        errorMessage={editConfigError}
-        onClose={() => {
-          setEditTargetName(null);
-          setEditConfig(null);
-          setEditConfigError(null);
-        }}
-        onRetryLoad={() => {
-          if (editTargetName) void openEditConfig(editTargetName);
-        }}
-        onSubmit={handleSaveContainerConfig}
-      />
+        {editTargetName && (
+          <EditContainerModal
+            isOpen={Boolean(editTargetName)}
+            containerName={editTargetName}
+            initialConfig={editConfig}
+            allowRename={authUser.allowedContainers === null}
+            isLoading={isLoadingEditConfig}
+            isSubmitting={isSavingEditConfig}
+            errorMessage={editConfigError}
+            onClose={() => {
+              setEditTargetName(null);
+              setEditConfig(null);
+              setEditConfigError(null);
+            }}
+            onRetryLoad={() => {
+              if (editTargetName) void openEditConfig(editTargetName);
+            }}
+            onSubmit={handleSaveContainerConfig}
+          />
+        )}
 
-      <ContainerLogsDrawer
-        container={logsContainer}
-        onClose={() => setLogsContainerName(null)}
-        onStartContainer={handleSafeStartContainer}
-      />
+        {logsContainer && (
+          <ContainerLogsDrawer
+            container={logsContainer}
+            onClose={() => setLogsContainerName(null)}
+            onStartContainer={handleSafeStartContainer}
+          />
+        )}
 
-      <ContainerTerminalDrawer
-        container={terminalContainer}
-        onClose={() => setTerminalContainerName(null)}
-        onStartContainer={handleSafeStartContainer}
-      />
+        {terminalContainer && (
+          <ContainerTerminalDrawer
+            container={terminalContainer}
+            onClose={() => setTerminalContainerName(null)}
+            onStartContainer={handleSafeStartContainer}
+          />
+        )}
 
-      <ChangePasswordModal
-        isOpen={isChangePasswordOpen}
-        username={authUser.username}
-        envManaged={authUser.envManaged}
-        passwordMaxAgeDays={authUser.passwordMaxAgeDays}
-        passwordExpiresAt={authUser.passwordExpiresAt}
-        onClose={() => setIsChangePasswordOpen(false)}
-        onPasswordChanged={(session) => {
-          setAccessToken(session.token);
-          setAuthUser(session.user);
-        }}
-      />
+        {isChangePasswordOpen && (
+          <ChangePasswordModal
+            isOpen={isChangePasswordOpen}
+            username={authUser.username}
+            envManaged={authUser.envManaged}
+            passwordMaxAgeDays={authUser.passwordMaxAgeDays}
+            passwordExpiresAt={authUser.passwordExpiresAt}
+            onClose={() => setIsChangePasswordOpen(false)}
+            onPasswordChanged={(session) => {
+              setAccessToken(session.token);
+              setAuthUser(session.user);
+            }}
+          />
+        )}
 
-      <TwoFactorModal
-        isOpen={isTwoFactorOpen}
-        user={authUser}
-        onClose={() => setIsTwoFactorOpen(false)}
-        onUserUpdated={(updatedUser) => setAuthUser(updatedUser)}
-        onSessionUpdated={(session) => {
-          setAccessToken(session.token);
-          setAuthUser(session.user);
-        }}
-      />
+        {isTwoFactorOpen && (
+          <TwoFactorModal
+            isOpen={isTwoFactorOpen}
+            user={authUser}
+            onClose={() => setIsTwoFactorOpen(false)}
+            onUserUpdated={(updatedUser) => setAuthUser(updatedUser)}
+            onSessionUpdated={(session) => {
+              setAccessToken(session.token);
+              setAuthUser(session.user);
+            }}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

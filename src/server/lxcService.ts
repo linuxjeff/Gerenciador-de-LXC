@@ -538,22 +538,38 @@ function validateNetworkFields(payload: CreateContainerPayload): {
   return { netType, macvlanMode: macvlanModeRaw, bridge, ipv4Cidr: rawIp, gateway: rawGw, dns };
 }
 
+let cachedDriverMode: LxcDriverMode | null = null;
+let cachedDriverAt = 0;
+const DRIVER_CACHE_TTL_MS = 60_000;
+
 function detectDriver(): LxcDriverMode {
-  try {
-    execFileSync('which', ['lxc-ls'], { stdio: 'ignore' });
-    return 'lxc-legacy-cli';
-  } catch {
-    // lxc-ls not available
+  const now = Date.now();
+  if (cachedDriverMode && now - cachedDriverAt < DRIVER_CACHE_TTL_MS) {
+    return cachedDriverMode;
   }
 
-  try {
-    execFileSync('which', ['lxc'], { stdio: 'ignore' });
-    return 'incus-lxd-cli';
-  } catch {
-    // lxc not available
+  let detected: LxcDriverMode = 'sandbox-store';
+  if (fs.existsSync('/usr/bin/lxc-ls') || fs.existsSync('/usr/local/bin/lxc-ls')) {
+    detected = 'lxc-legacy-cli';
+  } else if (fs.existsSync('/usr/bin/lxc') || fs.existsSync('/usr/local/bin/lxc')) {
+    detected = 'incus-lxd-cli';
+  } else {
+    try {
+      execFileSync('which', ['lxc-ls'], { stdio: 'ignore', timeout: 1500 });
+      detected = 'lxc-legacy-cli';
+    } catch {
+      try {
+        execFileSync('which', ['lxc'], { stdio: 'ignore', timeout: 1500 });
+        detected = 'incus-lxd-cli';
+      } catch {
+        detected = 'sandbox-store';
+      }
+    }
   }
 
-  return 'sandbox-store';
+  cachedDriverMode = detected;
+  cachedDriverAt = now;
+  return detected;
 }
 
 function getDriverLabel(driver: LxcDriverMode): string {
@@ -712,6 +728,8 @@ function extractLxdIpv4(entry: RawLxdEntry): string | null {
   return null;
 }
 
+const rootdevFsCache = new Map<string, { size: number; ctimeMs: number; fs: ContainerFilesystem }>();
+
 function inspectLegacyRootdev(containerName: string): {
   diskQuota: string;
   filesystem: ContainerFilesystem;
@@ -723,17 +741,31 @@ function inspectLegacyRootdev(containerName: string): {
     if (fs.existsSync(rootdevPath)) {
       const stat = fs.statSync(rootdevPath);
       const gb = Math.max(1, Math.round(stat.size / (1024 * 1024 * 1024)));
+      const cached = rootdevFsCache.get(rootdevPath);
       let detectedFs: ContainerFilesystem = 'ext4';
-      try {
-        const blkidOut = execFileSync('blkid', ['-o', 'value', '-s', 'TYPE', rootdevPath], {
-          encoding: 'utf-8',
-          timeout: 3000,
-        }).trim();
-        if (blkidOut === 'xfs' || blkidOut === 'btrfs' || blkidOut === 'ext4') {
-          detectedFs = blkidOut;
+      if (cached && cached.size === stat.size && cached.ctimeMs === stat.ctimeMs) {
+        detectedFs = cached.fs;
+      } else {
+        try {
+          const blkidOut = execFileSync('blkid', ['-o', 'value', '-s', 'TYPE', rootdevPath], {
+            encoding: 'utf-8',
+            timeout: 3000,
+          }).trim();
+          if (blkidOut === 'xfs' || blkidOut === 'btrfs' || blkidOut === 'ext4') {
+            detectedFs = blkidOut;
+          }
+        } catch {
+          // default to ext4
         }
-      } catch {
-        // default to ext4
+        rootdevFsCache.set(rootdevPath, {
+          size: stat.size,
+          ctimeMs: stat.ctimeMs,
+          fs: detectedFs,
+        });
+        if (rootdevFsCache.size > 256) {
+          const oldest = rootdevFsCache.keys().next().value;
+          if (oldest) rootdevFsCache.delete(oldest);
+        }
       }
       return {
         diskQuota: `${gb} GB`,
@@ -2963,11 +2995,12 @@ export const lxcService = {
 
         let fsType = 'ext4';
         try {
-          fsType =
-            execFileSync('blkid', ['-o', 'value', '-s', 'TYPE', imgPath], {
-              encoding: 'utf-8',
-              timeout: 3000,
-            }).trim() || 'ext4';
+          const { stdout: blkidOut } = await execFileAsync(
+            'blkid',
+            ['-o', 'value', '-s', 'TYPE', imgPath],
+            { timeout: 3000 }
+          );
+          fsType = blkidOut.trim() || 'ext4';
         } catch {
           fsType = 'ext4';
         }

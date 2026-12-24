@@ -14,6 +14,10 @@ coverage/
 .lxc-sandbox-files/
 .lxc-tls/
 .lxc-*.json
+.lxc-*.key
+.lxc-backups/
+.lxc-backup-tmp/
+.lxc-container-backups/
 .panel-logs.jsonl*
 .aistudio/
 release/

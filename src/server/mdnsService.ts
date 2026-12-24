@@ -43,9 +43,15 @@ function detectPrimaryLanIpv4(): string | null {
   return candidates[0].address;
 }
 
+let cachedAvahiBinary: string | null | undefined;
+
 function findAvahiPublishBinary(): string | null {
+  if (cachedAvahiBinary !== undefined) {
+    return cachedAvahiBinary;
+  }
   for (const candidate of ['/usr/bin/avahi-publish', '/usr/bin/avahi-publish-address']) {
     if (fs.existsSync(candidate)) {
+      cachedAvahiBinary = candidate;
       return candidate;
     }
   }
@@ -54,8 +60,10 @@ function findAvahiPublishBinary(): string | null {
       encoding: 'utf-8',
       timeout: 1500,
     }).trim();
-    return out || null;
+    cachedAvahiBinary = out || null;
+    return cachedAvahiBinary;
   } catch {
+    cachedAvahiBinary = null;
     return null;
   }
 }

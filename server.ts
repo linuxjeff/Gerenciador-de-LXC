@@ -4,6 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { AuthError, authService, canAccessContainer } from './src/server/authService.ts';
 import {
@@ -92,12 +93,30 @@ function isBackgroundSyncRequest(req: express.Request): boolean {
   return String(req.headers['x-background-sync'] ?? '').trim() === '1';
 }
 
-function getClientIpKey(req: express.Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return forwarded.split(',')[0].trim();
+const TRUST_PROXY_HEADERS = process.env.LXC_TRUST_PROXY === 'true';
+
+function isLoopbackRemoteAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  const normalized = addr.trim().toLowerCase();
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '::ffff:127.0.0.1'
+  );
+}
+
+export function getClientIpKey(req: express.Request): string {
+  const socketIp = req.socket?.remoteAddress || 'local';
+  if (TRUST_PROXY_HEADERS && isLoopbackRemoteAddress(socketIp)) {
+    const forwarded = req.headers['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.trim()) {
+      const candidate = forwarded.split(',')[0].trim();
+      if (net.isIP(candidate) !== 0) {
+        return candidate;
+      }
+    }
   }
-  return req.socket.remoteAddress || 'local';
+  return socketIp;
 }
 
 function extractClientMeta(req: express.Request): { ip: string; userAgent: string } {
@@ -331,9 +350,47 @@ async function startServer() {
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'same-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+    if (process.env.NODE_ENV === 'production') {
+      // Intentionally omits restrictive frame-ancestors so embedded panels/consoles remain compatible
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self'"
+      );
+    }
     if (req.secure || tlsService.getLiveProtocol() === 'https') {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
+    next();
+  });
+
+  // Lightweight gzip compression for JSON API payloads >= 1 KB
+  app.use((req, res, next) => {
+    const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
+    if (!/\bgzip\b/i.test(acceptEncoding) || !req.path.startsWith('/api/')) {
+      next();
+      return;
+    }
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (res.headersSent || res.getHeader('content-encoding')) {
+        return origJson(body);
+      }
+      try {
+        const serialized = JSON.stringify(body);
+        if (serialized && Buffer.byteLength(serialized, 'utf-8') >= 1024) {
+          const compressed = zlib.gzipSync(Buffer.from(serialized, 'utf-8'), { level: 6 });
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Content-Length', String(compressed.length));
+          return res.send(compressed);
+        }
+      } catch {
+        // Fallback to standard JSON response
+      }
+      return origJson(body);
+    }) as express.Response['json'];
     next();
   });
 
@@ -603,7 +660,7 @@ async function startServer() {
   app.get(
     '/api/users/session-policy',
     requireAuth,
-    requirePermission('usersManage'),
+    requireGlobalAdmin,
     (_req, res) => {
       res.json(authService.getSessionPolicyOverview());
     }
@@ -657,7 +714,7 @@ async function startServer() {
   app.get(
     '/api/users',
     requireAuth,
-    requirePermission('usersManage'),
+    requireGlobalAdmin,
     (_req, res) => {
       res.json({ users: authService.listUsers() });
     }
@@ -666,7 +723,7 @@ async function startServer() {
   app.post(
     '/api/users',
     requireAuth,
-    requirePermission('usersManage'),
+    requireGlobalAdmin,
     (req, res) => {
       try {
         const user = authService.createUser(req.body ?? {});
@@ -684,7 +741,7 @@ async function startServer() {
   app.put(
     '/api/users/:id',
     requireAuth,
-    requirePermission('usersManage'),
+    requireGlobalAdmin,
     (req, res) => {
       try {
         const user = authService.updateUser(req.params.id, req.body ?? {});
@@ -702,7 +759,7 @@ async function startServer() {
   app.post(
     '/api/users/:id/reset-password',
     requireAuth,
-    requirePermission('usersManage'),
+    requireGlobalAdmin,
     (req, res) => {
       try {
         const requireChangeOnNextLogin = req.body?.requireChangeOnNextLogin !== false;
@@ -725,7 +782,7 @@ async function startServer() {
   app.post(
     '/api/users/:id/reset-2fa',
     requireAuth,
-    requirePermission('usersManage'),
+    requireGlobalAdmin,
     (req, res) => {
       try {
         const user = authService.resetUserTwoFactor(req.params.id);
@@ -743,7 +800,7 @@ async function startServer() {
   app.delete(
     '/api/users/:id',
     requireAuth,
-    requirePermission('usersManage'),
+    requireGlobalAdmin,
     (req: AuthenticatedRequest, res) => {
       try {
         authService.deleteUser(req.params.id, req.authUser!.id);
@@ -1876,9 +1933,18 @@ async function startServer() {
     '/api/docker/overview',
     requireAuth,
     requirePermission('dockerView'),
-    async (_req, res) => {
+    async (req: AuthenticatedRequest, res) => {
       try {
         const overview = await dockerService.getOverview();
+        if (req.authUser!.allowedContainers !== null) {
+          res.json({
+            ...overview,
+            containers: overview.containers.filter((c) =>
+              canAccessContainer(req.authUser!, c.name)
+            ),
+          });
+          return;
+        }
         res.json(overview);
       } catch (error) {
         const message =
@@ -1892,7 +1958,13 @@ async function startServer() {
     '/api/docker/containers',
     requireAuth,
     requirePermission('dockerManage'),
-    async (req, res) => {
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem criar novos contêineres Docker.',
+        });
+        return;
+      }
       try {
         const container = await dockerService.createContainer(req.body ?? {});
         res.status(201).json({ container });
@@ -1913,6 +1985,7 @@ async function startServer() {
       `/api/docker/containers/:name/${action}`,
       requireAuth,
       requirePermission('dockerManage'),
+      requireContainerAccess((req) => req.params.name),
       async (req, res) => {
         try {
           const container = await dockerService.powerAction(req.params.name, action);
@@ -1934,7 +2007,20 @@ async function startServer() {
     '/api/docker/containers/:name',
     requireAuth,
     requirePermission('dockerManage'),
-    async (req, res) => {
+    requireContainerAccess((req) => req.params.name),
+    async (req: AuthenticatedRequest, res) => {
+      const requestedNewName =
+        typeof req.body?.newName === 'string' ? req.body.newName.trim() : '';
+      if (
+        req.authUser!.allowedContainers !== null &&
+        requestedNewName &&
+        requestedNewName !== req.params.name
+      ) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem renomear contêineres Docker.',
+        });
+        return;
+      }
       try {
         const container = await dockerService.updateContainer(req.params.name, req.body ?? {});
         res.json({ container });
@@ -1954,6 +2040,7 @@ async function startServer() {
     '/api/docker/containers/:name/expand-disk',
     requireAuth,
     requirePermission('dockerManage'),
+    requireContainerAccess((req) => req.params.name),
     async (req, res) => {
       try {
         const container = await dockerService.expandContainerDisk(
@@ -1977,6 +2064,7 @@ async function startServer() {
     '/api/docker/containers/:name',
     requireAuth,
     requirePermission('dockerManage'),
+    requireContainerAccess((req) => req.params.name),
     async (req, res) => {
       try {
         const removeData = req.query.removeData === 'true';
@@ -1998,6 +2086,7 @@ async function startServer() {
     '/api/docker/containers/:name/logs/stream',
     requireAuth,
     requirePermission('dockerView'),
+    requireContainerAccess((req) => req.params.name),
     async (req, res) => {
       try {
         const containerName = req.params.name;
@@ -2224,7 +2313,13 @@ async function startServer() {
     '/api/docker/daemon-config',
     requireAuth,
     requirePermission('dockerConfig'),
-    async (req, res) => {
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem alterar configurações globais do daemon Docker.',
+        });
+        return;
+      }
       try {
         const result = await dockerService.updateDaemonConfig(req.body ?? {});
         res.json(result);
@@ -2318,25 +2413,47 @@ async function startServer() {
     }
   );
 
-  app.get('/api/package/deb/status', requireAuth, (_req, res) => {
-    const latest = resolveLatestDebFile();
-    if (!latest) {
-      res.json({ available: false, filename: DEFAULT_DEB_FILENAME, sizeBytes: null });
-      return;
+  app.get(
+    '/api/package/deb/status',
+    requireAuth,
+    requireAnyPermission('hostView', 'usersManage'),
+    (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem consultar pacotes do servidor.',
+        });
+        return;
+      }
+      const latest = resolveLatestDebFile();
+      if (!latest) {
+        res.json({ available: false, filename: DEFAULT_DEB_FILENAME, sizeBytes: null });
+        return;
+      }
+      res.json({ available: true, filename: latest.filename, sizeBytes: latest.sizeBytes });
     }
-    res.json({ available: true, filename: latest.filename, sizeBytes: latest.sizeBytes });
-  });
+  );
 
-  app.get('/api/package/deb', requireAuth, (_req, res) => {
-    const latest = resolveLatestDebFile();
-    if (!latest) {
-      res.status(404).json({
-        error: 'Pacote .deb ainda não foi gerado. Execute "npm run build:deb" no projeto.',
-      });
-      return;
+  app.get(
+    '/api/package/deb',
+    requireAuth,
+    requireAnyPermission('hostView', 'usersManage'),
+    (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error: 'Contas restritas a contêineres específicos não podem baixar pacotes do servidor.',
+        });
+        return;
+      }
+      const latest = resolveLatestDebFile();
+      if (!latest) {
+        res.status(404).json({
+          error: 'Pacote .deb ainda não foi gerado. Execute "npm run build:deb" no projeto.',
+        });
+        return;
+      }
+      res.download(latest.filePath, latest.filename);
     }
-    res.download(latest.filePath, latest.filename);
-  });
+  );
 
   const parseTargetKind = (raw: unknown): FileTargetKind => {
     if (raw === 'container') return 'container';
@@ -2478,11 +2595,8 @@ async function startServer() {
           }
         };
 
-        res.on('close', () => {
-          if (!res.writableEnded) {
-            cleanupDownload();
-          }
-        });
+        res.on('finish', cleanupDownload);
+        res.on('close', cleanupDownload);
 
         opened.stream.on('error', () => {
           cleanupDownload();
@@ -2890,6 +3004,11 @@ async function startServer() {
           dockerName = decodeURIComponent(dockerMatch[1]);
         } catch {
           socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        if (!canAccessContainer(authedUser, dockerName)) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
           socket.destroy();
           return;
         }
@@ -3577,6 +3696,33 @@ async function startServer() {
     }
   });
 
+  // Final Express error middleware: never leak raw stack traces to API clients
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      if (res.headersSent) return;
+      const isApi = (req.path || '').startsWith('/api/');
+      systemLogService.record({
+        level: 'error',
+        category: 'system',
+        source: 'express.error',
+        message: `Erro não tratado em ${req.method} ${req.path || '/'}`,
+        details: {
+          error: err instanceof Error ? err.message : String(err),
+        },
+      });
+      if (isApi) {
+        res.status(500).json({ error: 'Erro interno ao processar a solicitação.' });
+      } else {
+        res.status(500).send('Erro interno do servidor.');
+      }
+    }
+  );
+
   const initialTlsCreds = LIVE_TLS_SWITCH ? tlsService.getActiveCredentials() : null;
 
   if (process.env.NODE_ENV !== 'production') {
@@ -3596,8 +3742,27 @@ async function startServer() {
     attachTerminalUpgrades(devHttpServer);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    const assetsPath = path.join(distPath, 'assets');
+    app.use(
+      '/assets',
+      express.static(assetsPath, {
+        maxAge: '1y',
+        immutable: true,
+        etag: true,
+      })
+    );
+    app.use(
+      express.static(distPath, {
+        etag: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
 

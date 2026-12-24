@@ -67,41 +67,147 @@ function isPrivateOrBlockedIpv4(ip: string): boolean {
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return true;
   }
-  const [a, b] = parts;
+  const [a, b, c] = parts;
   if (a === 0) return true; // 0.0.0.0/8
   if (a === 10) return true; // 10.0.0.0/8
   if (a === 127) return true; // 127.0.0.0/8 loopback
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24, 192.0.2.0/24
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
   if (a >= 224) return true; // multicast / reserved
   return false;
 }
 
+function expandIpv6Hextets(rawIp: string): number[] | null {
+  let ip = rawIp.toLowerCase().split('%')[0];
+  // Convert trailing embedded dotted IPv4 (e.g. ::ffff:127.0.0.1) into two 16-bit hex groups
+  const lastColon = ip.lastIndexOf(':');
+  if (lastColon !== -1 && ip.slice(lastColon + 1).includes('.')) {
+    const ipv4Part = ip.slice(lastColon + 1);
+    const octets = ipv4Part.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    ip = `${ip.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = ip.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseGroups = (segment: string): number[] | null => {
+    if (!segment) return [];
+    const tokens = segment.split(':');
+    const out: number[] = [];
+    for (const token of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+      out.push(parseInt(token, 16));
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 2) {
+    const left = parseGroups(doubleColonParts[0]);
+    const right = parseGroups(doubleColonParts[1]);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    return [...left, ...new Array<number>(missing).fill(0), ...right];
+  }
+
+  const all = parseGroups(ip);
+  if (!all || all.length !== 8) return null;
+  return all;
+}
+
+function hextetsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 function isPrivateOrBlockedIpv6(rawIp: string): boolean {
-  const ip = rawIp.toLowerCase().split('%')[0];
-  if (ip === '::' || ip === '::1') return true;
-  if (ip.startsWith('::ffff:')) {
-    const mapped = ip.slice(7);
-    if (net.isIPv4(mapped)) return isPrivateOrBlockedIpv4(mapped);
+  const groups = expandIpv6Hextets(rawIp);
+  if (!groups) return true; // Fail closed on unparseable IPv6
+
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+  const allZeroPrefix5 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+
+  // :: (unspecified) and ::1 (loopback)
+  if (allZeroPrefix5 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
+    return true;
   }
-  if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // fc00::/7 ULA
-  if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) {
-    return true; // fe80::/10 link-local
+
+  // ::ffff:0:0/96 (IPv4-mapped IPv6 — covers both ::ffff:127.0.0.1 and URL-normalized ::ffff:7f00:1)
+  if (allZeroPrefix5 && g5 === 0xffff) {
+    return isPrivateOrBlockedIpv4(hextetsToIpv4(g6, g7));
   }
-  if (ip.startsWith('ff')) return true; // multicast
+
+  // ::ffff:0:0:0/96 (IPv4-translated) and ::0:0/96 (IPv4-compatible)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && (g4 === 0xffff || g4 === 0) && g5 === 0) {
+    return isPrivateOrBlockedIpv4(hextetsToIpv4(g6, g7));
+  }
+
+  // 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64 embedded IPv4)
+  if (g0 === 0x0064 && g1 === 0xff9b) {
+    if (g2 === 0x0001) return true; // local-use NAT64
+    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+      return isPrivateOrBlockedIpv4(hextetsToIpv4(g6, g7));
+    }
+  }
+
+  // 2002::/16 (6to4 embedded IPv4 in g1:g2)
+  if (g0 === 0x2002) {
+    return isPrivateOrBlockedIpv4(hextetsToIpv4(g1, g2));
+  }
+
+  // 2001:0000::/32 (Teredo) and 2001:db8::/32 (documentation)
+  if (g0 === 0x2001 && (g1 === 0x0000 || g1 === 0x0db8)) return true;
+
+  // 100::/64 (discard-only)
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+
+  // fc00::/7 (Unique Local Address)
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+
+  // fe80::/10 (Link-local) and fec0::/10 (deprecated site-local)
+  if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0) return true;
+
+  // ff00::/8 (Multicast)
+  if ((g0 & 0xff00) === 0xff00) return true;
+
   return false;
 }
 
 function isBlockedIpAddress(ip: string): boolean {
-  const kind = net.isIP(ip);
-  if (kind === 4) return isPrivateOrBlockedIpv4(ip);
-  if (kind === 6) return isPrivateOrBlockedIpv6(ip);
+  const clean = ip.split('%')[0];
+  const kind = net.isIP(clean);
+  if (kind === 4) return isPrivateOrBlockedIpv4(clean);
+  if (kind === 6) return isPrivateOrBlockedIpv6(clean);
   return true;
 }
 
-export async function assertSafeExternalUrl(rawUrl: string, label: string): Promise<URL> {
+export interface ValidatedExternalTarget {
+  url: URL;
+  resolvedAddress: string;
+  resolvedFamily: 4 | 6;
+}
+
+function sanitizeHeaderValue(value: string, label: string): string {
+  if (/[\r\n\0]/.test(value)) {
+    throw new BackupRemoteError(`Caracteres inválidos detectados em ${label}.`, 400);
+  }
+  return value;
+}
+
+export async function assertSafeExternalTarget(
+  rawUrl: string,
+  label: string
+): Promise<ValidatedExternalTarget> {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
     throw new BackupRemoteError(`Informe o endereço (${label}).`, 400);
@@ -135,14 +241,19 @@ export async function assertSafeExternalUrl(rawUrl: string, label: string): Prom
     );
   }
 
-  if (net.isIP(hostname) !== 0) {
+  const ipKind = net.isIP(hostname);
+  if (ipKind !== 0) {
     if (isBlockedIpAddress(hostname)) {
       throw new BackupRemoteError(
         `Endereço IP local/privado ou de metadados bloqueado por segurança em ${label} (${hostname}).`,
         400
       );
     }
-    return parsed;
+    return {
+      url: parsed,
+      resolvedAddress: hostname,
+      resolvedFamily: ipKind === 6 ? 6 : 4,
+    };
   }
 
   try {
@@ -158,6 +269,12 @@ export async function assertSafeExternalUrl(rawUrl: string, label: string): Prom
         );
       }
     }
+    const primary = records[0];
+    return {
+      url: parsed,
+      resolvedAddress: primary.address,
+      resolvedFamily: primary.family === 6 ? 6 : 4,
+    };
   } catch (err) {
     if (err instanceof BackupRemoteError) throw err;
     throw new BackupRemoteError(
@@ -165,8 +282,11 @@ export async function assertSafeExternalUrl(rawUrl: string, label: string): Prom
       400
     );
   }
+}
 
-  return parsed;
+export async function assertSafeExternalUrl(rawUrl: string, label: string): Promise<URL> {
+  const target = await assertSafeExternalTarget(rawUrl, label);
+  return target.url;
 }
 
 export function validateRemoteFolderPath(rawPath: string): string {
@@ -203,7 +323,7 @@ export function validateRemoteFolderPath(rawPath: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Low-level streaming HTTP/HTTPS request helper
+// Low-level streaming HTTP/HTTPS request helper (DNS-pinned to prevent rebinding)
 // ---------------------------------------------------------------------------
 
 interface RawHttpResponse {
@@ -219,37 +339,74 @@ function sendStreamingHttpRequest(
     headers: Record<string, string>;
     body?: string | Buffer | fs.ReadStream;
     timeoutMs?: number;
+    pinnedTarget?: { address: string; family: 4 | 6 };
   }
 ): Promise<RawHttpResponse> {
   return new Promise((resolve, reject) => {
-    const client = url.protocol === 'https:' ? https : http;
-    const req = client.request(
-      url,
-      {
-        method: options.method,
-        headers: options.headers,
-        timeout: options.timeoutMs ?? 60_000,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        let total = 0;
-        const maxCapture = 256 * 1024;
-        res.on('data', (chunk: Buffer) => {
-          if (total < maxCapture) {
-            chunks.push(chunk);
-            total += chunk.length;
-          }
-        });
-        res.on('end', () => {
-          resolve({
-            statusCode: res.statusCode ?? 0,
-            headers: res.headers,
-            body: Buffer.concat(chunks).toString('utf-8'),
-          });
-        });
-        res.on('error', reject);
+    const cleanHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(options.headers)) {
+      if (/[\r\n\0]/.test(k) || /[\r\n\0]/.test(v)) {
+        reject(new BackupRemoteError('Cabeçalho HTTP inválido na requisição remota.', 400));
+        return;
       }
-    );
+      cleanHeaders[k] = v;
+    }
+
+    const isHttps = url.protocol === 'https:';
+    const pinned = options.pinnedTarget;
+    const pinnedLookup: http.RequestOptions['lookup'] = pinned
+      ? ((
+          _hostname: string,
+          lookupOpts: unknown,
+          cb?: (err: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: number }>, family?: number) => void
+        ) => {
+          if (typeof lookupOpts === 'function') {
+            (lookupOpts as (err: NodeJS.ErrnoException | null, address: string, family: number) => void)(
+              null,
+              pinned.address,
+              pinned.family
+            );
+            return;
+          }
+          if (lookupOpts && typeof lookupOpts === 'object' && (lookupOpts as { all?: boolean }).all) {
+            cb?.(null, [{ address: pinned.address, family: pinned.family }]);
+            return;
+          }
+          cb?.(null, pinned.address, pinned.family);
+        }) as http.RequestOptions['lookup']
+      : undefined;
+
+    const baseRequestOptions: https.RequestOptions = {
+      method: options.method,
+      headers: cleanHeaders,
+      timeout: options.timeoutMs ?? 60_000,
+      ...(pinnedLookup ? { lookup: pinnedLookup } : {}),
+      ...(isHttps ? { servername: url.hostname.replace(/^\[|\]$/g, '') } : {}),
+    };
+
+    const req = isHttps
+      ? https.request(url, baseRequestOptions, handleResponse)
+      : http.request(url, baseRequestOptions, handleResponse);
+
+    function handleResponse(res: http.IncomingMessage) {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const maxCapture = 256 * 1024;
+      res.on('data', (chunk: Buffer) => {
+        if (total < maxCapture) {
+          chunks.push(chunk);
+          total += chunk.length;
+        }
+      });
+      res.on('end', () => {
+        resolve({
+          statusCode: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString('utf-8'),
+        });
+      });
+      res.on('error', reject);
+    }
 
     req.on('timeout', () => {
       req.destroy(new Error('Tempo esgotado na comunicação com o servidor remoto.'));
@@ -420,9 +577,15 @@ async function testS3Connection(cfg: ResolvedRemoteConfig['s3']): Promise<string
     'max-keys': '1',
     ...(cfg.prefix.trim() ? { prefix: `${cfg.prefix.trim().replace(/^\/+|\/+$/g, '')}/` } : {}),
   });
-  await assertSafeExternalUrl(url.toString(), 'endpoint S3');
+  const validated = await assertSafeExternalTarget(url.toString(), 'endpoint S3');
+  const pinnedTarget = { address: validated.resolvedAddress, family: validated.resolvedFamily };
   const headers = signS3Request('GET', url, cfg, {}, sha256Hex(''));
-  const res = await sendStreamingHttpRequest(url, { method: 'GET', headers, timeoutMs: 20_000 });
+  const res = await sendStreamingHttpRequest(url, {
+    method: 'GET',
+    headers,
+    timeoutMs: 20_000,
+    pinnedTarget,
+  });
   if (res.statusCode < 200 || res.statusCode >= 300) {
     throw new BackupRemoteError(
       `Falha ao conectar ao bucket S3 "${cfg.bucket}" (HTTP ${res.statusCode}): ${res.body.slice(0, 220)}`,
@@ -442,7 +605,8 @@ async function uploadToS3(
   const stat = fs.statSync(filePath);
   const objectKey = buildS3ObjectKey(cfg.prefix, filename);
   const baseUrl = buildS3Url(cfg, objectKey);
-  await assertSafeExternalUrl(baseUrl.toString(), 'endpoint S3');
+  const validated = await assertSafeExternalTarget(baseUrl.toString(), 'endpoint S3');
+  const pinnedTarget = { address: validated.resolvedAddress, family: validated.resolvedFamily };
 
   if (stat.size < S3_MULTIPART_THRESHOLD) {
     const headers = signS3Request(
@@ -461,6 +625,7 @@ async function uploadToS3(
       headers,
       body: stream,
       timeoutMs: 120_000,
+      pinnedTarget,
     });
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw new BackupRemoteError(
@@ -482,6 +647,7 @@ async function uploadToS3(
       method: 'POST',
       headers: initHeaders,
       timeoutMs: 30_000,
+      pinnedTarget,
     });
     if (initRes.statusCode < 200 || initRes.statusCode >= 300) {
       throw new BackupRemoteError(
@@ -524,6 +690,7 @@ async function uploadToS3(
           headers: partHeaders,
           body: partStream,
           timeoutMs: 180_000,
+          pinnedTarget,
         });
         if (partRes.statusCode < 200 || partRes.statusCode >= 300) {
           throw new BackupRemoteError(
@@ -557,6 +724,7 @@ async function uploadToS3(
         headers: completeHeaders,
         body: xmlBody,
         timeoutMs: 60_000,
+        pinnedTarget,
       });
       if (completeRes.statusCode < 200 || completeRes.statusCode >= 300) {
         throw new BackupRemoteError(
@@ -573,6 +741,7 @@ async function uploadToS3(
           method: 'DELETE',
           headers: abortHeaders,
           timeoutMs: 15_000,
+          pinnedTarget,
         });
       } catch {
         // ignore abort error
@@ -595,6 +764,7 @@ async function uploadToS3(
         method: 'GET',
         headers: listHeaders,
         timeoutMs: 20_000,
+        pinnedTarget,
       });
       if (listRes.statusCode >= 200 && listRes.statusCode < 300) {
         const matches = Array.from(listRes.body.matchAll(/<Key>([^<]+)<\/Key>/g))
@@ -608,6 +778,7 @@ async function uploadToS3(
             method: 'DELETE',
             headers: delHeaders,
             timeoutMs: 15_000,
+            pinnedTarget,
           });
           if (delRes.statusCode >= 200 && delRes.statusCode < 300) {
             prunedCount += 1;
@@ -636,17 +807,25 @@ function buildWebDavAuthHeader(cfg: ResolvedRemoteConfig['webdav']): Record<stri
 }
 
 async function testWebDavConnection(cfg: ResolvedRemoteConfig['webdav']): Promise<string> {
-  const url = await assertSafeExternalUrl(cfg.url, 'URL WebDAV');
+  const validated = await assertSafeExternalTarget(cfg.url, 'URL WebDAV');
+  const url = validated.url;
+  const pinnedTarget = { address: validated.resolvedAddress, family: validated.resolvedFamily };
   const headers: Record<string, string> = {
     ...buildWebDavAuthHeader(cfg),
     Depth: '0',
   };
-  let res = await sendStreamingHttpRequest(url, { method: 'PROPFIND', headers, timeoutMs: 20_000 });
+  let res = await sendStreamingHttpRequest(url, {
+    method: 'PROPFIND',
+    headers,
+    timeoutMs: 20_000,
+    pinnedTarget,
+  });
   if (res.statusCode === 405) {
     res = await sendStreamingHttpRequest(url, {
       method: 'OPTIONS',
       headers: buildWebDavAuthHeader(cfg),
       timeoutMs: 20_000,
+      pinnedTarget,
     });
   }
   if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -664,7 +843,9 @@ async function uploadToWebDav(
   filename: string,
   retentionCount: number
 ): Promise<{ destination: string; prunedCount: number }> {
-  const baseUrl = await assertSafeExternalUrl(cfg.url, 'URL WebDAV');
+  const validated = await assertSafeExternalTarget(cfg.url, 'URL WebDAV');
+  const baseUrl = validated.url;
+  const pinnedTarget = { address: validated.resolvedAddress, family: validated.resolvedFamily };
   const baseStr = baseUrl.toString().replace(/\/+$/, '');
   const targetUrl = new URL(`${baseStr}/${encodeURIComponent(filename)}`);
   const stat = fs.statSync(filePath);
@@ -679,6 +860,7 @@ async function uploadToWebDav(
     },
     body: stream,
     timeoutMs: 300_000,
+    pinnedTarget,
   });
 
   if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -695,6 +877,7 @@ async function uploadToWebDav(
         method: 'PROPFIND',
         headers: { ...buildWebDavAuthHeader(cfg), Depth: '1' },
         timeoutMs: 20_000,
+        pinnedTarget,
       });
       if (listRes.statusCode >= 200 && listRes.statusCode < 300) {
         const names = Array.from(listRes.body.matchAll(/<[^>]*href[^>]*>([^<]+)<\/[^>]*href>/gi))
@@ -717,6 +900,7 @@ async function uploadToWebDav(
             method: 'DELETE',
             headers: buildWebDavAuthHeader(cfg),
             timeoutMs: 15_000,
+            pinnedTarget,
           });
           if (delRes.statusCode >= 200 && delRes.statusCode < 300) {
             prunedCount += 1;
@@ -826,14 +1010,32 @@ async function uploadToFolder(
 // ---------------------------------------------------------------------------
 
 async function testHttpConnection(cfg: ResolvedRemoteConfig['http']): Promise<string> {
-  const url = await assertSafeExternalUrl(cfg.url, 'URL HTTP/HTTPS');
+  const validated = await assertSafeExternalTarget(cfg.url, 'URL HTTP/HTTPS');
+  const url = validated.url;
+  const pinnedTarget = { address: validated.resolvedAddress, family: validated.resolvedFamily };
   const headers: Record<string, string> = {};
   if (cfg.bearerToken.trim()) {
-    headers.Authorization = `Bearer ${cfg.bearerToken.trim()}`;
+    headers.Authorization = `Bearer ${sanitizeHeaderValue(cfg.bearerToken.trim(), 'token Bearer')}`;
   }
-  let res = await sendStreamingHttpRequest(url, { method: 'HEAD', headers, timeoutMs: 20_000 });
+  let res = await sendStreamingHttpRequest(url, {
+    method: 'HEAD',
+    headers,
+    timeoutMs: 20_000,
+    pinnedTarget,
+  });
   if (res.statusCode === 405) {
-    res = await sendStreamingHttpRequest(url, { method: 'OPTIONS', headers, timeoutMs: 20_000 });
+    res = await sendStreamingHttpRequest(url, {
+      method: 'OPTIONS',
+      headers,
+      timeoutMs: 20_000,
+      pinnedTarget,
+    });
+  }
+  if (res.statusCode >= 300 && res.statusCode < 400) {
+    throw new BackupRemoteError(
+      `O servidor HTTP retornou redirecionamento (HTTP ${res.statusCode}). Informe diretamente a URL final.`,
+      400
+    );
   }
   if (res.statusCode === 401 || res.statusCode === 403) {
     throw new BackupRemoteError(
@@ -855,7 +1057,9 @@ async function uploadToHttp(
   filePath: string,
   filename: string
 ): Promise<{ destination: string; prunedCount: number }> {
-  const baseUrl = await assertSafeExternalUrl(cfg.url, 'URL HTTP/HTTPS');
+  const validated = await assertSafeExternalTarget(cfg.url, 'URL HTTP/HTTPS');
+  const baseUrl = validated.url;
+  const pinnedTarget = { address: validated.resolvedAddress, family: validated.resolvedFamily };
   const method = cfg.method === 'POST' ? 'POST' : 'PUT';
   const targetUrl =
     method === 'PUT' && baseUrl.pathname.endsWith('/')
@@ -863,13 +1067,14 @@ async function uploadToHttp(
       : baseUrl;
 
   const stat = fs.statSync(filePath);
+  const safeFilenameHeader = sanitizeHeaderValue(path.basename(filename), 'nome do arquivo');
   const headers: Record<string, string> = {
     'Content-Type': 'application/octet-stream',
     'Content-Length': String(stat.size),
-    'X-Backup-Filename': filename,
+    'X-Backup-Filename': safeFilenameHeader,
   };
   if (cfg.bearerToken.trim()) {
-    headers.Authorization = `Bearer ${cfg.bearerToken.trim()}`;
+    headers.Authorization = `Bearer ${sanitizeHeaderValue(cfg.bearerToken.trim(), 'token Bearer')}`;
   }
 
   const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
@@ -878,6 +1083,7 @@ async function uploadToHttp(
     headers,
     body: stream,
     timeoutMs: 300_000,
+    pinnedTarget,
   });
 
   if (res.statusCode < 200 || res.statusCode >= 300) {

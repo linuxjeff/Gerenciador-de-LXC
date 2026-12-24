@@ -301,18 +301,29 @@ export async function attachTerminalSession(
 
   if (driver === 'lxc-legacy-cli' || driver === 'incus-lxd-cli') {
     let child: ChildProcess | null = null;
+    let forceKillTimer: NodeJS.Timeout | null = null;
     let closed = false;
 
     const cleanup = () => {
       if (closed) return;
       closed = true;
-      if (child && !child.killed) {
-        child.kill('SIGTERM');
-        setTimeout(() => {
-          if (child && !child.killed) {
-            child.kill('SIGKILL');
+      if (child && child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // process already gone
+        }
+        forceKillTimer = setTimeout(() => {
+          forceKillTimer = null;
+          if (child && child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
           }
         }, 1200);
+        forceKillTimer.unref();
       }
     };
 
@@ -330,6 +341,10 @@ export async function attachTerminalSession(
           },
         }
       );
+
+      child.stdin?.on('error', () => {
+        // Ignore EPIPE if child exits concurrently with client input
+      });
 
       logService.recordLifecycleEvent(
         container.name,
@@ -354,6 +369,10 @@ export async function attachTerminalSession(
       });
 
       child.on('exit', (code) => {
+        if (forceKillTimer) {
+          clearTimeout(forceKillTimer);
+          forceKillTimer = null;
+        }
         if (!closed) {
           sendJson(ws, {
             type: 'exit',
@@ -648,18 +667,29 @@ export async function attachHostTerminalSession(
 
   if (driver === 'lxc-legacy-cli' || driver === 'incus-lxd-cli') {
     let child: ChildProcess | null = null;
+    let forceKillTimer: NodeJS.Timeout | null = null;
     let closed = false;
 
     const cleanup = () => {
       if (closed) return;
       closed = true;
-      if (child && !child.killed) {
-        child.kill('SIGTERM');
-        setTimeout(() => {
-          if (child && !child.killed) {
-            child.kill('SIGKILL');
+      if (child && child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // process already gone
+        }
+        forceKillTimer = setTimeout(() => {
+          forceKillTimer = null;
+          if (child && child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
           }
         }, 1200);
+        forceKillTimer.unref();
       }
     };
 
@@ -678,6 +708,10 @@ export async function attachHostTerminalSession(
         }
       );
 
+      child.stdin?.on('error', () => {
+        // Ignore EPIPE if child exits concurrently with client input
+      });
+
       sendJson(ws, {
         type: 'ready',
         driver,
@@ -694,6 +728,10 @@ export async function attachHostTerminalSession(
       });
 
       child.on('exit', (code) => {
+        if (forceKillTimer) {
+          clearTimeout(forceKillTimer);
+          forceKillTimer = null;
+        }
         if (!closed) {
           sendJson(ws, {
             type: 'exit',
@@ -975,18 +1013,29 @@ export async function attachDockerTerminalSession(
 
   if (driver === 'docker-cli') {
     let child: ChildProcess | null = null;
+    let forceKillTimer: NodeJS.Timeout | null = null;
     let closed = false;
 
     const cleanup = () => {
       if (closed) return;
       closed = true;
-      if (child && !child.killed) {
-        child.kill('SIGTERM');
-        setTimeout(() => {
-          if (child && !child.killed) {
-            child.kill('SIGKILL');
+      if (child && child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // process already gone
+        }
+        forceKillTimer = setTimeout(() => {
+          forceKillTimer = null;
+          if (child && child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
           }
         }, 1200);
+        forceKillTimer.unref();
       }
     };
 
@@ -1004,6 +1053,10 @@ export async function attachDockerTerminalSession(
           },
         }
       );
+
+      child.stdin?.on('error', () => {
+        // Ignore EPIPE if child exits concurrently with client input
+      });
 
       logService.recordDockerLifecycleEvent(
         container.name,
@@ -1028,6 +1081,10 @@ export async function attachDockerTerminalSession(
       });
 
       child.on('exit', (code) => {
+        if (forceKillTimer) {
+          clearTimeout(forceKillTimer);
+          forceKillTimer = null;
+        }
         if (!closed) {
           sendJson(ws, {
             type: 'exit',
