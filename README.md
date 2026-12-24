@@ -1,91 +1,151 @@
 # Gerenciador de LXC
 
-Painel web leve em **Express + React** para gerenciar contêineres **LXC** e **Docker** em servidores **Debian 13 (trixie)**, incluindo:
-
-- Criação, inicialização, reinício, remoção, expansão de disco e edição completa de parâmetros LXC (`/var/lib/lxc/<nome>/config` e cgroups v2).
-- Gestão completa de contêineres Docker: local de dados configurável por contêiner e global (`/etc/docker/daemon.json`), cota/tamanho de disco (volume `loop-volume` ext4 expansível ou `--storage-opt size=`), limites de CPU/RAM/swap/PIDs/BlkIO, portas, mounts, variáveis de ambiente, imagens, logs ao vivo e terminal interativo (`docker exec`).
-- Terminal interativo via WebSocket para contêineres LXC (`lxc-attach`), Docker (`docker exec`) e servidor host.
-- Monitoramento de recursos do host (CPU, RAM, swap, discos, interfaces de rede e serviços systemd).
-- Transferência de arquivos (upload por streaming com barra de progresso, download, criação de pastas e remoção) para o servidor host e para contêineres.
-- Firewall por contêiner (`iptables` em chains dedicadas `LXC_PANEL_FWD` e `LXC_PANEL_NAT`) com políticas padrão Entrada/Saída e redirecionamento de portas (DNAT).
-- Autenticação multiusuário com permissões customizáveis (LXC, Docker, Firewall, Arquivos, Host e Usuários), contas restritas a 1 contêiner LXC específico, senhas fortes (>= 8 caracteres), troca obrigatória no primeiro acesso e validade padrão de 30 dias ajustável por usuário.
-- Manual do sistema integrado diretamente no painel.
-- Anúncio mDNS na rede local como `http://gerenciado-lxc.local/`.
+Painel web completo em **Express + React + TypeScript** para administração de servidores **Debian 13 (trixie)** com contêineres **LXC** e **Docker**, firewall de dupla camada, backup criptografado em streaming, terminais web, transferência de arquivos, HTTPS/TLS e descoberta automática por mDNS.
 
 ---
 
-## Como gerar o pacote `.deb` pelo GitHub (com versionamento automático)
+## Principais Recursos
 
-O repositório já inclui o workflow `.github/workflows/build-deb.yml` (usando actions atualizadas para Node.js 24).
+### Contêineres LXC e Imagens
+- Criação, inicialização, parada, reinício, clonagem, remoção, expansão de disco virtual (`loop` ext4/xfs/btrfs) e edição completa de parâmetros (`/var/lib/lxc/<nome>/config` e cgroups v2).
+- Catálogo integrado de distribuições/imagens LXC com cache local e agendamento de atualização.
+- Gerenciamento de **Pools de IP** para alocação automática de IPv4 estático na rede local.
 
-### Opção 1 — Automático a cada `push` em `main` / `master`
-Basta enviar o commit para `main` ou `master`. O workflow analisa a última tag `vX.Y.Z` (iniciando de `1.3.0` se ainda não houver tags) e incrementa a versão automaticamente conforme o padrão da mensagem de commit:
-- **Patch (`1.3.1`, `1.3.2`...)** — padrão para qualquer commit (`fix:`, `chore:`, etc.).
-- **Minor (`1.4.0`)** — quando houver commit começando com `feat:`.
-- **Major (`2.0.0`)** — quando houver `BREAKING CHANGE:` ou `feat!:`.
+### Docker e Catálogo Docker Hub
+- Gestão completa de contêineres Docker: diretório de dados configurável por contêiner e global (`/etc/docker/daemon.json`), cota/tamanho de disco (`loop-volume` ext4 expansível ou `--storage-opt size=`), limites de CPU, RAM, swap, PIDs e BlkIO, mapeamento de portas, mounts, variáveis de ambiente e redes LAN (`bridge` / `macvlan`).
+- **Catálogo Docker Hub integrado**: busca ao vivo por nome, categorias populares, seleção visual de tags/versões e suporte a registries externos (`ghcr.io`, `lscr.io`, privados).
+- **Download de imagens em streaming em segundo plano**: sem timeout curto para imagens grandes, com barra de progresso por camadas em tempo real, cancelamento e retomada da visualização ao recarregar a página.
 
-Ao finalizar, o pacote `.deb` e o `SHA256SUMS.txt` são anexados nos **Artifacts** e publicados automaticamente como uma nova **Release** (com a tag `vX.Y.Z` criada automaticamente).
+### Firewall (Servidor UFW + Contêineres LXC)
+- **Firewall do Servidor (UFW)**: ativação segura (com proteção para SSH, portas do painel e encaminhamento LXC), políticas padrão, regras numeradas, modelos rápidos e nível de logs.
+- **Firewall por Contêiner em Dupla Camada (Host + NetNS)**:
+  - **Camada Host**: chains dedicadas (`LXC_PANEL_FWD`, `LXC_PANEL_IN`, `LXC_PANEL_OUT`, `LXC_PANEL_NAT`) sempre mantidas na posição `#1`, com habilitação automática de `br_netfilter` (`bridge-nf-call-iptables` e `bridge-nf-call-ip6tables`) e filtragem por `physdev` (`veth`) — cobrindo tráfego unicast, broadcast (NetBIOS) e multicast (mDNS) em bridges L2 (`br0`).
+  - **Camada Namespace do Contêiner (NetNS)**: aplicação automática via `nsenter` diretamente na pilha de rede do contêiner (IPv4 e IPv6), garantindo bloqueio real inclusive em interfaces `macvlan` e em tráfego host ↔ contêiner.
+  - **Reconciliação automática**: reaplica regras ao iniciar/reiniciar contêineres, ao recarregar o UFW e periodicamente em segundo plano.
+  - **Verificação real no kernel**: painel de diagnóstico com contadores ao vivo de pacotes bloqueados (`DROP`/`REJECT`) e ferramenta de **Teste de Porta (TCP/UDP)** que valida o bloqueio diretamente pelos contadores do kernel.
 
-### Opção 2 — Gerar manualmente (botão no GitHub)
-1. Abra a aba **Actions** → selecione **Build pacote .deb** → clique em **Run workflow**.
-2. Escolha o modo de versionamento (`auto`, `patch`, `minor`, `major` ou `custom` informando a versão manualmente) e se deseja publicar a Release.
-3. Baixe o `.deb` na aba **Releases** ou em **Artifacts**.
+### Backup e Restauração Profissional
+- **Backup do Painel em Streaming (ZIP / ZIP64)**: geração e download nativo via ticket temporário de uso único (60s) em blocos de 64 KB, sem limite de tamanho e com baixo uso de RAM.
+- **Criptografia Autenticada em Streaming (`.zip.enc`)**: **AES-256-GCM** em blocos de 64 KB com derivação de chave **scrypt**, protegendo contra adulteração, truncamento e reordenação. Backups sem senha removem automaticamente credenciais salvas de nuvem.
+- **Restauração sem limite de tamanho**: envio em *chunks* de 16 MB com progresso em tempo real, retomada automática, descompactação em *staging* isolado, validação de integridade (`manifest.json` + SHA-256 + assinatura de anexos) e troca atômica com reversão automática.
+- **Destinos Remotos e Agendador 24/7**: suporte a **S3** (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Wasabi, GCS com SigV4 e Multipart Upload), **WebDAV / NAS**, **Pasta de Rede / Disco Externo** e **HTTP/HTTPS (PUT/POST)**, com retenção automática, cópias locais no servidor, restauração em 1 clique e histórico de execuções.
+- **Backup e Clonagem de Contêineres (LXC e Docker)**: exportação, listagem, download, exclusão e restauração completa de contêineres LXC e Docker (incluindo imagem, metadados e volumes).
 
-### Opção 3 — Tag manual (`vX.Y.Z`)
-Se preferir fixar uma versão específica via git:
-
-```bash
-git tag v1.4.0
-git push origin v1.4.0
-```
-
-O GitHub Actions usa exatamente a versão da tag e publica `gerenciador-lxc_1.4.0_all.deb` e `SHA256SUMS.txt` na aba **Releases**.
+### Rede, Monitoramento, Acesso e Segurança
+- **Provisionamento de Rede do Host**: assistente para configurar placas físicas, bridges Linux (`br0`), `macvlan` (com shim opcional no host) e validação automatizada com rollback seguro (`gerenciador-lxc-network`).
+- **Monitoramento e Logs**: uso em tempo real de CPU, RAM, swap, discos, interfaces de rede, serviços `systemd`, logs ao vivo de contêineres e auditoria do sistema (SSE com reconexão automática).
+- **Terminal Web e Transferência de Arquivos**: terminais interativos via WebSocket (`xterm.js`) para LXC (`lxc-attach`), Docker (`docker exec`) e servidor host; gerenciador de arquivos com upload em streaming, download e proteção de diretórios sensíveis do sistema.
+- **Autenticação, RBAC e 2FA**: múltiplas contas com permissões granulares, contas restritas a contêineres específicos, autenticação em dois fatores (**TOTP + códigos de recuperação**), políticas de expiração de senha e gestão de sessões ativas.
+- **HTTPS / TLS e mDNS**: geração de certificado autoassinado ou importação de certificado próprio diretamente pela interface, além de anúncio mDNS na rede local (`gerenciado-lxc.local`).
 
 ---
 
-## Como instalar ou atualizar no servidor Debian 13
+## Documentação Completa
 
-Baixe o `.deb` da aba **Releases** (ou **Artifacts**) no seu servidor e execute:
+- **[Arquitetura e Referência Técnica](docs/ARQUITETURA.md)**: estrutura do código, serviços internos, arquivos persistidos no Debian 13, modelo de segurança e mapa completo das APIs REST/WebSocket.
+- **[Guia de Uso e Operação](docs/GUIA-DE-USO.md)**: passo a passo de primeiro acesso, gerenciamento de contêineres LXC/Docker, firewall, backup/restauração, rede, HTTPS/TLS e solução de problemas (*troubleshooting*).
+
+---
+
+## Instalação e Atualização no Debian 13 (`.deb`)
+
+### Requisitos do Servidor
+- **Debian 13 (trixie)** (ou derivado compatível) com acesso `root`/`sudo`.
+- **Node.js >= 20** (instalado automaticamente como dependência pelo `apt`).
+- **Docker opcional**: sugerido via `Suggests` (`docker.io | docker-ce`), sem impedir a instalação em servidores apenas LXC.
+
+### Instalar ou atualizar
+
+Baixe o arquivo `.deb` na aba **Releases** (ou **Artifacts**) do repositório e execute:
 
 ```bash
 sudo apt update
 sudo apt install ./gerenciador-lxc_1.3.0_all.deb
 ```
 
-Para reinstalar por cima da **mesma versão** já instalada, adicione `--reinstall`:
+Para reinstalar por cima da **mesma versão** já instalada:
 
 ```bash
 sudo apt install --reinstall ./gerenciador-lxc_1.3.0_all.deb
 ```
 
-### Compatibilidade ao atualizar por cima de versões anteriores
-- **Contêineres LXC (`/var/lib/lxc`)**: intactos, nunca alterados pelo pacote.
-- **Docker opcional (`Suggests`)**: o pacote sugere `docker.io | docker-ce` sem exigir como dependência obrigatória — servidores sem Docker atualizam sem nenhum erro, e a aba Docker exibe o comando pronto caso queira instalar depois.
-- **Configurações (`/etc/default/gerenciador-lxc` e Avahi)**: declarados como `conffiles` e preservados pelo `dpkg`.
-- **Usuários (`/etc/gerenciador-lxc/auth.json`)**: preservados e migrados automaticamente de `v1` (`1.0.0`), `v2` (`1.1.0`) ou `v3` (`1.2.0`) para `v4` (`1.3.0`) mantendo os logins e senhas existentes (sem quebrar senhas antigas), concedendo permissões Docker automaticamente apenas para administradores.
-- **Firewall (`/etc/gerenciador-lxc/firewall.json`) e Docker (`/etc/gerenciador-lxc/docker.json`)**: preservados entre atualizações com permissão `600`.
+Após a instalação, o serviço `gerenciador-lxc.service` inicia automaticamente na porta `80` (ou `443` se o HTTPS estiver ativado):
 
-Após instalar, o painel inicia automaticamente na porta `80`:
-
-- `http://gerenciado-lxc.local/` (mDNS na rede local)
+- `http://gerenciado-lxc.local/` (via mDNS na rede local)
 - `http://<IP-DO-SERVIDOR>/`
 
-### Personalização no servidor
+### Preservação de Dados em Atualizações
+Atualizar ou reinstalar o pacote por cima de uma versão anterior preserva integralmente:
+- **Contêineres LXC (`/var/lib/lxc`)** e **Docker (`/var/lib/docker`)** — nunca modificados pelo pacote.
+- **Configurações do serviço** (`/etc/default/gerenciador-lxc` e `/etc/avahi/services/gerenciador-lxc.service`) — declarados como `conffiles` do `dpkg`.
+- **Estado do painel** (`/etc/gerenciador-lxc/*.json` e `/etc/gerenciador-lxc/tls/`) — usuários (com migração automática de esquema), sessões, regras de firewall, pools de IP, configurações de rede, Docker e backup, mantidos com permissão `600`/`700`.
+- **Cópias de backup** (`/var/backups/gerenciador-lxc/`).
 
-Edite `/etc/default/gerenciador-lxc` para alterar porta, hostname mDNS, `LXC_SESSION_SECRET` ou definir credenciais fixas por variável de ambiente, e reinicie o serviço:
+---
+
+## Configuração do Servidor
+
+Edite `/etc/default/gerenciador-lxc` para ajustar portas, hostname mDNS ou chaves de segurança e reinicie o serviço:
 
 ```bash
 sudo nano /etc/default/gerenciador-lxc
 sudo systemctl restart gerenciador-lxc
 ```
 
+Principais variáveis suportadas:
+
+| Variável | Padrão | Descrição |
+| --- | --- | --- |
+| `LXC_PANEL_PORT` | `80` | Porta HTTP do painel em produção. |
+| `LXC_HTTPS_PORT` | `443` | Porta HTTPS quando TLS está habilitado. |
+| `LXC_TLS_DIR` | `/etc/gerenciador-lxc/tls` | Diretório dos certificados e configuração TLS. |
+| `LXC_MDNS_HOSTNAME` | `gerenciado-lxc.local` | Hostname anunciado via Avahi/mDNS na LAN. |
+| `LXC_BACKUP_DIR` | `/var/backups/gerenciador-lxc` | Pasta padrão das cópias locais e backups de contêineres. |
+| `LXC_BACKUP_KEY` | *(gerada automaticamente)* | Chave opcional (`>= 16` caracteres) para criptografar em repouso credenciais de nuvem e senha padrão de backup. |
+| `LXC_SESSION_SECRET` | *(gerada automaticamente)* | Chave opcional (`>= 16` caracteres) para manter sessões web válidas após reinicializações. |
+| `LXC_ADMIN_USER` / `LXC_ADMIN_PASSWORD` | *(configurado na 1ª tela)* | Credenciais opcionais fixas por variável de ambiente. |
+
 ---
 
-## Build local do `.deb`
+## Desenvolvimento Local e Build do `.deb`
+
+### Executar em modo desenvolvimento (preview/sandbox)
+
+Em máquinas sem `lxc`/`iptables` (ou sem `root`), o painel opera automaticamente em modo sandbox seguro para desenvolvimento da interface:
+
+```bash
+npm install
+npm run dev
+```
+
+O servidor inicia em `http://localhost:3000`.
+
+### Verificar tipagem e build de produção
+
+```bash
+npm run lint
+npm run build
+```
+
+### Gerar o pacote `.deb` localmente
 
 ```bash
 npm install --legacy-peer-deps
 PKG_VERSION=1.3.0 npm run build:deb
 ```
 
-O pacote gerado fica em `release/gerenciador-lxc_1.3.0_all.deb`.
+O script `packaging/deb/build-deb.mjs` compila o frontend (Vite), empacota o servidor Express em ESM (`server.mjs` via `esbuild`), copia apenas as dependências mínimas de produção, **executa um teste de inicialização isolada em `/tmp` validando `/api/health -> 200`** e gera `release/gerenciador-lxc_1.3.0_all.deb`.
+
+---
+
+## Geração Automática de Releases pelo GitHub Actions
+
+O workflow `.github/workflows/build-deb.yml` (Node.js 24) compila, testa a instalação em containers Debian/Ubuntu e publica o `.deb` + `SHA256SUMS.txt`:
+
+1. **Automático em `push` para `main` / `master`**: incrementa a versão com base na última tag `vX.Y.Z` (`fix:`/`chore:` → patch, `feat:` → minor, `feat!:`/`BREAKING CHANGE:` → major).
+2. **Manual (`Run workflow`)**: em **Actions → Build pacote .deb**, escolha `auto`, `patch`, `minor`, `major` ou `custom`.
+3. **Por tag Git**:
+   ```bash
+   git tag v1.4.0
+   git push origin v1.4.0
+   ```
