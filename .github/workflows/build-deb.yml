@@ -206,33 +206,41 @@ jobs:
           (cd release && sha256sum "${DEB_FILE}" > SHA256SUMS.txt)
           cat release/SHA256SUMS.txt
 
+          rm -rf /tmp/ci-opt-gerenciador-lxc
+          cp -r build/deb-staging/opt/gerenciador-lxc /tmp/ci-opt-gerenciador-lxc
+
           NODE_ENV=production \
           LXC_PANEL_PORT=18080 \
           LXC_HTTPS_PORT=18443 \
           LXC_TLS_DIR=/tmp/ci-tls \
           LXC_AUTH_FILE=/tmp/ci-auth.json \
+          LXC_SESSIONS_FILE=/tmp/ci-sessions.json \
           LXC_FIREWALL_FILE=/tmp/ci-firewall.json \
           LXC_UFW_SANDBOX_FILE=/tmp/ci-ufw.json \
           LXC_DOCKER_STATE_FILE=/tmp/ci-docker.json \
           LXC_DAEMON_CONFIG_FILE=/tmp/ci-lxc-daemon.json \
+          LXC_CATALOG_CACHE_FILE=/tmp/ci-lxc-catalog.json \
           LXC_IP_POOL_FILE=/tmp/ci-ip-pool.json \
           LXC_NETWORK_SETUP_FILE=/tmp/ci-net-setup.json \
           LXC_NETWORK_REPORT_FILE=/tmp/ci-net-report.json \
+          LXC_BACKUP_CONFIG_FILE=/tmp/ci-backup-config.json \
+          LXC_BACKUP_DIR=/tmp/ci-backups \
           LXC_SYSTEM_LOG_FILE=/tmp/ci-panel.jsonl \
           LXC_MDNS_ENABLED=false \
-            node build/deb-staging/opt/gerenciador-lxc/server.mjs &
+            node /tmp/ci-opt-gerenciador-lxc/server.mjs &
           SERVER_PID=$!
-          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; rm -rf /tmp/ci-opt-gerenciador-lxc' EXIT
           for i in $(seq 1 20); do
             if curl -fsS http://127.0.0.1:18080/api/health; then
               echo ""
-              echo "Smoke test OK"
+              echo "Smoke test isolado OK"
               break
             fi
             sleep 0.5
           done
           curl -fsS http://127.0.0.1:18080/api/health >/dev/null
           kill "$SERVER_PID" 2>/dev/null || true
+          rm -rf /tmp/ci-opt-gerenciador-lxc
           trap - EXIT
 
       - name: Anexar arquivos gerados nos Artifacts da execução

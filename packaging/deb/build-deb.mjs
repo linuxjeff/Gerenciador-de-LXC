@@ -1,6 +1,7 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
+import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 
 const PKG_NAME = 'gerenciador-lxc';
@@ -26,39 +27,160 @@ function runLocalBin(binName, args) {
   execFileSync(binPath, args, { cwd: rootDir, stdio: 'inherit' });
 }
 
-function collectRuntimePackages(entryPackages) {
-  const require = createRequire(path.join(rootDir, 'package.json'));
-  const resolvedDirs = new Map();
+function resolvePackageDir(pkgName, fromDir) {
+  let cur = path.resolve(fromDir);
+  while (true) {
+    const candidate = path.join(cur, 'node_modules', pkgName);
+    const pkgJson = path.join(candidate, 'package.json');
+    if (fs.existsSync(pkgJson)) {
+      return fs.realpathSync(candidate);
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function copyRuntimePackageTree(entryPackages, targetNodeModules) {
+  const topLevelCopied = new Map(); // pkgName -> realSrcDir
+  const visitedPairs = new Set(); // `${destRoot}::${pkgName}::${srcDir}`
   const queue = entryPackages.map((name) => ({
     name,
     fromDir: rootDir,
+    destNodeModules: targetNodeModules,
+    required: true,
   }));
 
   while (queue.length > 0) {
-    const { name, fromDir } = queue.shift();
-    let pkgJsonPath;
-    try {
-      const localRequire = createRequire(path.join(fromDir, 'package.json'));
-      pkgJsonPath = localRequire.resolve(`${name}/package.json`);
-    } catch {
-      try {
-        pkgJsonPath = require.resolve(`${name}/package.json`);
-      } catch {
-        continue;
+    const { name, fromDir, destNodeModules, required } = queue.shift();
+    const srcDir = resolvePackageDir(name, fromDir);
+    if (!srcDir) {
+      if (required) {
+        throw new Error(
+          `Dependência obrigatória "${name}" não encontrada ao empacotar o .deb (a partir de ${fromDir}).`
+        );
       }
+      continue;
     }
 
-    const pkgDir = path.dirname(pkgJsonPath);
-    if (resolvedDirs.has(name)) continue;
-    resolvedDirs.set(name, pkgDir);
+    // Place at top-level node_modules when compatible, or nest under parent if another version already occupies top-level
+    let effectiveDestModules = targetNodeModules;
+    const existingTop = topLevelCopied.get(name);
+    if (existingTop && existingTop !== srcDir) {
+      effectiveDestModules = destNodeModules;
+    } else if (!existingTop) {
+      topLevelCopied.set(name, srcDir);
+    }
 
-    const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf-8'));
+    const visitKey = `${effectiveDestModules}::${name}::${srcDir}`;
+    if (visitedPairs.has(visitKey)) continue;
+    visitedPairs.add(visitKey);
+
+    const destDir = path.join(effectiveDestModules, name);
+    fs.mkdirSync(path.dirname(destDir), { recursive: true });
+    fs.cpSync(srcDir, destDir, {
+      recursive: true,
+      dereference: true,
+      filter: (src) => {
+        // Avoid copying nested .bin symlinks that may break or point outside staging
+        const base = path.basename(src);
+        return base !== '.bin';
+      },
+    });
+
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(srcDir, 'package.json'), 'utf-8'));
+    const optionalSet = new Set(Object.keys(pkgJson.optionalDependencies ?? {}));
     for (const depName of Object.keys(pkgJson.dependencies ?? {})) {
-      queue.push({ name: depName, fromDir: pkgDir });
+      queue.push({
+        name: depName,
+        fromDir: srcDir,
+        destNodeModules: path.join(destDir, 'node_modules'),
+        required: !optionalSet.has(depName),
+      });
     }
   }
 
-  return resolvedDirs;
+  return topLevelCopied.size;
+}
+
+async function verifyIsolatedBoot(stagedAppDir) {
+  const isoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gerenciador-lxc-iso-'));
+  const isoAppDir = path.join(isoRoot, 'opt-gerenciador-lxc');
+  const testPort = 18147;
+
+  try {
+    fs.cpSync(stagedAppDir, isoAppDir, { recursive: true });
+    const child = spawn(process.execPath, [path.join(isoAppDir, 'server.mjs')], {
+      cwd: isoAppDir,
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        LXC_PANEL_PORT: String(testPort),
+        LXC_HTTPS_PORT: '18547',
+        LXC_TLS_DIR: path.join(isoRoot, 'tls'),
+        LXC_AUTH_FILE: path.join(isoRoot, 'auth.json'),
+        LXC_SESSIONS_FILE: path.join(isoRoot, 'sessions.json'),
+        LXC_FIREWALL_FILE: path.join(isoRoot, 'firewall.json'),
+        LXC_UFW_SANDBOX_FILE: path.join(isoRoot, 'ufw.json'),
+        LXC_DOCKER_STATE_FILE: path.join(isoRoot, 'docker.json'),
+        LXC_DAEMON_CONFIG_FILE: path.join(isoRoot, 'lxc-daemon.json'),
+        LXC_CATALOG_CACHE_FILE: path.join(isoRoot, 'lxc-catalog.json'),
+        LXC_IP_POOL_FILE: path.join(isoRoot, 'ip-pool.json'),
+        LXC_NETWORK_SETUP_FILE: path.join(isoRoot, 'net-setup.json'),
+        LXC_NETWORK_REPORT_FILE: path.join(isoRoot, 'net-report.json'),
+        LXC_BACKUP_CONFIG_FILE: path.join(isoRoot, 'backup-config.json'),
+        LXC_BACKUP_DIR: path.join(isoRoot, 'backups'),
+        LXC_SYSTEM_LOG_FILE: path.join(isoRoot, 'panel.jsonl'),
+        LXC_MDNS_ENABLED: 'false',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stderr = '';
+    child.stderr.on('data', (d) => {
+      stderr += d.toString('utf-8');
+    });
+
+    try {
+      let healthy = false;
+      for (let i = 0; i < 30; i++) {
+        if (child.exitCode !== null) {
+          throw new Error(
+            `server.mjs encerrou prematuramente em ambiente isolado (exit=${child.exitCode}):\n${stderr}`
+          );
+        }
+        const ok = await new Promise((resolve) => {
+          const req = http.get(`http://127.0.0.1:${testPort}/api/health`, (res) => {
+            res.resume();
+            resolve(res.statusCode === 200);
+          });
+          req.on('error', () => resolve(false));
+          req.setTimeout(500, () => {
+            req.destroy();
+            resolve(false);
+          });
+        });
+        if (ok) {
+          healthy = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+
+      if (!healthy) {
+        throw new Error(`server.mjs não respondeu em /api/health no teste isolado:\n${stderr}`);
+      }
+    } finally {
+      if (child.exitCode === null) {
+        child.kill('SIGTERM');
+        await new Promise((r) => setTimeout(r, 250));
+        if (child.exitCode === null) child.kill('SIGKILL');
+      }
+    }
+  } finally {
+    fs.rmSync(isoRoot, { recursive: true, force: true });
+  }
 }
 
 console.log('1/5 Gerando build de produção do frontend (Vite)...');
@@ -110,14 +232,13 @@ fs.writeFileSync(
   'utf-8'
 );
 
-const runtimeDeps = collectRuntimePackages(['express', 'dotenv', 'ws', 'archiver', 'yauzl']);
 const targetNodeModules = path.join(appInstallDir, 'node_modules');
 fs.mkdirSync(targetNodeModules, { recursive: true });
-for (const [depName, depDir] of runtimeDeps.entries()) {
-  const destDir = path.join(targetNodeModules, depName);
-  fs.mkdirSync(path.dirname(destDir), { recursive: true });
-  fs.cpSync(depDir, destDir, { recursive: true, dereference: true });
-}
+const copiedCount = copyRuntimePackageTree(
+  ['express', 'dotenv', 'ws', 'archiver', 'yauzl'],
+  targetNodeModules
+);
+console.log(`   Dependências de produção empacotadas: ${copiedCount} pacotes (incluindo archiver e yauzl).`);
 
 const networkScriptSrc = path.resolve(rootDir, 'packaging', 'deb', 'scripts', 'setup-network.py');
 const networkScriptDest = path.join(scriptsInstallDir, 'setup-network.py');
@@ -359,7 +480,11 @@ fs.writeFileSync(path.join(debianDir, 'postrm'), postrmContent, {
   mode: 0o755,
 });
 
-console.log(`5/5 Empacotando ${DEB_FILENAME} com dpkg-deb...`);
+console.log('5/6 Validando inicialização isolada de server.mjs em /tmp (sem node_modules do repositório)...');
+await verifyIsolatedBoot(appInstallDir);
+console.log('   Inicialização isolada OK (/api/health -> 200).');
+
+console.log(`6/6 Empacotando ${DEB_FILENAME} com dpkg-deb...`);
 const outputDebPath = path.join(releaseDir, DEB_FILENAME);
 execFileSync('dpkg-deb', ['-Zxz', '--build', '--root-owner-group', stagingDir, outputDebPath], {
   stdio: 'inherit',
