@@ -9,7 +9,7 @@ import type {
   HostServiceStatus,
 } from '../types/lxc.ts';
 import { lxcService } from './lxcService.ts';
-import { mdnsService } from './mdnsService.ts';
+import { detectPrimaryLanIpv4, mdnsService } from './mdnsService.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -343,7 +343,7 @@ function readNetworkInterfaces(): {
       // Keep inferred state
     }
 
-    if (!isLoopback && ipv4Entry?.address && (!primaryIp || isBridge)) {
+    if (!isLoopback && ipv4Entry?.address && !primaryIp) {
       primaryIp = ipv4Entry.address;
     }
 
@@ -381,7 +381,7 @@ function readNetworkInterfaces(): {
     return a.name.localeCompare(b.name);
   });
 
-  return { interfaces, primaryIp };
+  return { interfaces, primaryIp: detectPrimaryLanIpv4() ?? primaryIp };
 }
 
 async function checkSystemdUnit(

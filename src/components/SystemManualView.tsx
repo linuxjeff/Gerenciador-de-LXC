@@ -27,7 +27,7 @@ const MANUAL_SECTIONS: readonly ManualSection[] = [
       'Como o Gerenciador de LXC opera no servidor Debian 13 (trixie) com baixo consumo de memória e CPU.',
     paragraphs: [
       'O painel roda como serviço systemd nativo (gerenciador-lxc.service) em Node.js na porta 80, comunicando-se diretamente com os utilitários LXC do host sem banco de dados pesado ou agentes externos. Isso mantém o uso de memória na faixa de 60 a 120 MB — adequado para servidores compactos como AMD C-60 com 4 GB de RAM.',
-      'Após instalado pelo pacote .deb, o painel fica acessível na rede local pelo endereço mDNS http://gerenciado-lxc.local/ ou diretamente pelo IP do servidor.',
+      'Após instalado pelo pacote .deb, o painel fica acessível na rede local pelo endereço mDNS http://gerenciador-lxc.local/ ou diretamente pelo IP do servidor.',
     ],
     bulletPoints: [
       {
@@ -244,17 +244,17 @@ const MANUAL_SECTIONS: readonly ManualSection[] = [
   {
     id: 'mdns-rede',
     index: '08.',
-    title: 'Rede Local e mDNS (gerenciado-lxc.local)',
+    title: 'Rede Local e mDNS (gerenciador-lxc.local)',
     summary:
       'Acesso simplificado pelo nome local sem precisar memorizar o endereço IP do servidor.',
     paragraphs: [
-      'O pacote .deb instala e habilita avahi-daemon, avahi-utils e libnss-mdns, publicando o serviço HTTP em http://gerenciado-lxc.local/ automaticamente na mesma sub-rede local (UDP porta 5353).',
+      'O pacote .deb instala e habilita avahi-daemon, avahi-utils e libnss-mdns, publicando o serviço HTTP em http://gerenciador-lxc.local/ automaticamente na mesma sub-rede local (UDP porta 5353).',
       'Windows 10/11, macOS, Linux (com avahi/nss-mdns), iOS e Android modernos resolvem nomes .local nativamente. Se quiser personalizar o hostname mDNS, edite /etc/default/gerenciador-lxc e /etc/avahi/services/gerenciador-lxc.service.',
     ],
     commands: [
       {
         label: 'Testar resolução mDNS na rede local',
-        command: 'avahi-resolve -n gerenciado-lxc.local',
+        command: 'avahi-resolve -n gerenciador-lxc.local',
       },
       {
         label: 'Verificar se o serviço Avahi está ativo',

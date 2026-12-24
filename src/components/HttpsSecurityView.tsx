@@ -52,11 +52,11 @@ export function HttpsSecurityView() {
   const [customHttpsPort, setCustomHttpsPort] = useState('443');
 
   // Self-signed form state
-  const [commonName, setCommonName] = useState('gerenciado-lxc.local');
+  const [commonName, setCommonName] = useState('gerenciador-lxc.local');
   const [organization, setOrganization] = useState('Gerenciador de LXC');
   const [validityDays, setValidityDays] = useState('825');
   const [keyAlgorithm, setKeyAlgorithm] = useState<TlsKeyAlgorithm>('ecdsa-p256');
-  const [sansText, setSansText] = useState('gerenciado-lxc.local\nlocalhost\n127.0.0.1');
+  const [sansText, setSansText] = useState('gerenciador-lxc.local\nlocalhost\n127.0.0.1');
   const [selfSignedHttpsPort, setSelfSignedHttpsPort] = useState('443');
 
   // Action states
@@ -72,9 +72,9 @@ export function HttpsSecurityView() {
   const syncFormDefaultsFromStatus = useCallback((next: TlsStatusResponse) => {
     setCustomHttpsPort(String(next.httpsPort));
     setSelfSignedHttpsPort(String(next.httpsPort));
-    setCommonName((prev) => (prev === 'gerenciado-lxc.local' ? next.suggestedCommonName : prev));
+    setCommonName((prev) => (prev === 'gerenciador-lxc.local' ? next.suggestedCommonName : prev));
     setSansText((prev) => {
-      if (prev === 'gerenciado-lxc.local\nlocalhost\n127.0.0.1' && next.suggestedSans.length > 0) {
+      if (prev === 'gerenciador-lxc.local\nlocalhost\n127.0.0.1' && next.suggestedSans.length > 0) {
         return next.suggestedSans.join('\n');
       }
       return prev;
@@ -477,6 +477,18 @@ export function HttpsSecurityView() {
                   </span>
                 )}
               </div>
+              {status?.suggestedCommonName &&
+                cert.commonName.toLowerCase() !== status.suggestedCommonName.toLowerCase() &&
+                !cert.sans.some(
+                  (san) => san.toLowerCase() === status.suggestedCommonName.toLowerCase()
+                ) && (
+                  <p className="mt-2 flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      O endereço mDNS <code className="font-mono">{status.suggestedCommonName}</code> não consta nos SANs deste certificado. Regenere ou inclua-o para evitar erro de nome ao acessar via <code className="font-mono">https://{status.suggestedCommonName}</code>.
+                    </span>
+                  </p>
+                )}
             </div>
 
             <div className="md:col-span-2 lg:col-span-3">
@@ -696,7 +708,7 @@ export function HttpsSecurityView() {
                   required
                   value={commonName}
                   onChange={(e) => setCommonName(e.target.value)}
-                  placeholder="gerenciado-lxc.local"
+                  placeholder="gerenciador-lxc.local"
                   className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
                 />
               </div>
@@ -789,7 +801,7 @@ export function HttpsSecurityView() {
                 rows={4}
                 value={sansText}
                 onChange={(e) => setSansText(e.target.value)}
-                placeholder={'gerenciado-lxc.local\n192.168.1.10\nlocalhost'}
+                placeholder={'gerenciador-lxc.local\n192.168.1.10\nlocalhost'}
                 className="w-full font-mono text-xs p-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
               />
               <p className="text-[11px] text-slate-500 dark:text-slate-400">

@@ -14,6 +14,7 @@ import type {
   TlsKeyAlgorithm,
   TlsStatusResponse,
 } from '../types/lxc.ts';
+import { mdnsService } from './mdnsService.ts';
 import { systemLogService } from './systemLogService.ts';
 
 const execFileAsync = promisify(execFile);
@@ -90,18 +91,18 @@ function validatePort(raw: unknown, fallback: number): number {
   return num;
 }
 
-function ensureTlsDir(dir: string): void {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+function ensureDirWithMode(dir: string, dirMode: number): void {
+  fs.mkdirSync(dir, { recursive: true, mode: dirMode });
   try {
-    fs.chmodSync(dir, 0o700);
+    fs.chmodSync(dir, dirMode);
   } catch {
     // ignore chmod failure on non-POSIX filesystems
   }
 }
 
-function atomicWriteFile(filePath: string, content: string, mode: number): void {
+function atomicWriteFile(filePath: string, content: string, mode: number, dirMode = 0o700): void {
   const dir = path.dirname(filePath);
-  ensureTlsDir(dir);
+  ensureDirWithMode(dir, dirMode);
   const tmpPath = path.join(dir, `.${path.basename(filePath)}.${crypto.randomBytes(6).toString('hex')}.tmp`);
   fs.writeFileSync(tmpPath, content, { encoding: 'utf-8', mode });
   try {
@@ -317,7 +318,7 @@ function validatePemBundle(
 }
 
 function detectSuggestedSans(): { commonName: string; sans: string[] } {
-  const mdnsHost = (process.env.LXC_MDNS_HOSTNAME || 'gerenciado-lxc.local')
+  const mdnsHost = (process.env.LXC_MDNS_HOSTNAME || 'gerenciador-lxc.local')
     .trim()
     .toLowerCase();
   const hostName = os.hostname().trim().toLowerCase();
@@ -338,7 +339,7 @@ function detectSuggestedSans(): { commonName: string; sans: string[] } {
   }
 
   return {
-    commonName: HOSTNAME_REGEX.test(mdnsHost) ? mdnsHost : 'gerenciado-lxc.local',
+    commonName: HOSTNAME_REGEX.test(mdnsHost) ? mdnsHost : 'gerenciador-lxc.local',
     sans: Array.from(sans),
   };
 }
@@ -371,11 +372,26 @@ function sanitizeSanList(commonName: string, rawSans?: unknown): string[] {
 
 function syncAvahiServiceProtocol(httpsEnabled: boolean, activePort: number): void {
   if (!isRunningAsRoot()) return;
-  const avahiFile = '/etc/avahi/services/gerenciador-lxc.service';
-  if (!fs.existsSync(avahiFile)) return;
+  const avahiDir = '/etc/avahi';
+  const avahiServicesDir = '/etc/avahi/services';
+  const avahiFile = `${avahiServicesDir}/gerenciador-lxc.service`;
+  if (!fs.existsSync(avahiServicesDir)) return;
   try {
+    // Always guarantee /etc/avahi and /etc/avahi/services remain world-readable/traversable (0755)
+    // so the unprivileged `avahi` daemon user can load service XML definitions.
+    try {
+      fs.chmodSync(avahiDir, 0o755);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.chmodSync(avahiServicesDir, 0o755);
+    } catch {
+      // ignore
+    }
+
     const serviceType = httpsEnabled ? '_https._tcp' : '_http._tcp';
-    const mdnsHost = (process.env.LXC_MDNS_HOSTNAME || 'gerenciado-lxc.local').trim().toLowerCase();
+    const mdnsHost = (process.env.LXC_MDNS_HOSTNAME || 'gerenciador-lxc.local').trim().toLowerCase();
     const xml = `<?xml version="1.0" standalone='no'?><!--*-nxml-*-->
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
 <service-group>
@@ -388,10 +404,35 @@ function syncAvahiServiceProtocol(httpsEnabled: boolean, activePort: number): vo
   </service>
 </service-group>
 `;
-    atomicWriteFile(avahiFile, xml, 0o644);
-    void execFileAsync('systemctl', ['reload-or-restart', 'avahi-daemon.service'], {
-      timeout: 5000,
-    }).catch(() => {});
+    const previous = fs.existsSync(avahiFile) ? fs.readFileSync(avahiFile, 'utf-8') : null;
+    if (previous !== xml) {
+      atomicWriteFile(avahiFile, xml, 0o644, 0o755);
+    } else {
+      try {
+        fs.chmodSync(avahiFile, 0o644);
+      } catch {
+        // ignore
+      }
+    }
+
+    void (async () => {
+      try {
+        // Prefer SIGHUP reload (avoids dropping active D-Bus clients like avahi-publish)
+        await execFileAsync('systemctl', ['reload', 'avahi-daemon.service'], { timeout: 5000 });
+      } catch {
+        try {
+          await execFileAsync('systemctl', ['reload-or-restart', 'avahi-daemon.service'], {
+            timeout: 5000,
+          });
+        } catch {
+          // ignore if systemd/avahi is absent
+        }
+      } finally {
+        setTimeout(() => {
+          mdnsService.refresh();
+        }, 1200);
+      }
+    })();
   } catch {
     // ignore avahi update failures
   }
@@ -418,6 +459,10 @@ class TlsCertificateService {
 
   getLiveProtocol(): 'http' | 'https' {
     return this.liveProtocol;
+  }
+
+  syncAvahiRuntime(httpsEnabled: boolean, activePort: number): void {
+    syncAvahiServiceProtocol(httpsEnabled, activePort);
   }
 
   private getFilePaths(): {
@@ -596,7 +641,7 @@ class TlsCertificateService {
     const commonName = rawCn || detectSuggestedSans().commonName;
     if (net.isIP(commonName) === 0 && !HOSTNAME_REGEX.test(commonName)) {
       throw new TlsValidationError(
-        'Nome comum (CN) inválido. Informe um domínio (ex.: gerenciado-lxc.local) ou IPv4 válido.'
+        'Nome comum (CN) inválido. Informe um domínio (ex.: gerenciador-lxc.local) ou IPv4 válido.'
       );
     }
 

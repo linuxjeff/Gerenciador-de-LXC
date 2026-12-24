@@ -856,6 +856,16 @@ function getPresetRules(preset: ApplyUfwPresetPayload['preset']): Array<Omit<San
           interfaceName: '',
           comment: 'Painel Web HTTPS (Servidor)',
         },
+        {
+          action: 'allow',
+          direction: 'in',
+          protocol: 'udp',
+          port: '5353',
+          from: 'any',
+          to: 'any',
+          interfaceName: '',
+          comment: 'mDNS Avahi (gerenciador-lxc.local)',
+        },
       ];
       return list;
     }

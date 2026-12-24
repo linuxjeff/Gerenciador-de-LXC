@@ -3,11 +3,18 @@ import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
 import type { HostMdnsStatus } from '../types/lxc.ts';
+import { systemLogService } from './systemLogService.ts';
 
 const MDNS_MULTICAST_ADDR = '224.0.0.251';
 const MDNS_PORT = 5353;
-const DEFAULT_MDNS_HOSTNAME = 'gerenciado-lxc.local';
-const MDNS_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.local$/;
+const DEFAULT_MDNS_HOSTNAME = 'gerenciador-lxc.local';
+const MDNS_LABEL_REGEX =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.local$/;
+
+const VIRTUAL_IFACE_PATTERN =
+  /^(?:lo|docker\d*|br-[0-9a-f]{6,}|lxcbr\d*|virbr\d*|veth.*|cni\d*|flannel.*|podman\d*|cali.*|tun\d*|tap\d*|wg\d*|tailscale\d*|zt.*|kube.*|dummy\d*)$/i;
+
+const PHYSICAL_IFACE_PATTERN = /^(?:en[opsx]|eth|wl|bond|team)/i;
 
 function normalizeMdnsHostname(raw?: string): string {
   const cleaned = (raw || DEFAULT_MDNS_HOSTNAME).trim().toLowerCase().replace(/\.$/, '');
@@ -18,29 +25,122 @@ function normalizeMdnsHostname(raw?: string): string {
   return DEFAULT_MDNS_HOSTNAME;
 }
 
-function detectPrimaryLanIpv4(): string | null {
+function getSystemLocalHostname(): string {
+  const base = os.hostname().trim().toLowerCase().replace(/\.$/, '');
+  if (!base) return '';
+  return base.endsWith('.local') ? base : `${base}.local`;
+}
+
+function detectDefaultRouteInterface(): string | null {
+  try {
+    if (!fs.existsSync('/proc/net/route')) return null;
+    const content = fs.readFileSync('/proc/net/route', 'utf-8');
+    const lines = content.split('\n').slice(1);
+    const defaultRoutes: Array<{ iface: string; metric: number }> = [];
+
+    for (const line of lines) {
+      const cols = line.trim().split(/\s+/);
+      if (cols.length < 8) continue;
+      const iface = cols[0];
+      const destination = cols[1];
+      const flags = Number.parseInt(cols[3], 16);
+      const metric = Number.parseInt(cols[6], 10);
+
+      // Destination 00000000 = default route; flag 0x1 = RTF_UP
+      if (destination === '00000000' && Number.isFinite(flags) && (flags & 0x1) !== 0) {
+        defaultRoutes.push({
+          iface,
+          metric: Number.isFinite(metric) ? metric : 1000,
+        });
+      }
+    }
+
+    if (defaultRoutes.length === 0) return null;
+    defaultRoutes.sort((a, b) => a.metric - b.metric);
+    return defaultRoutes[0].iface;
+  } catch {
+    return null;
+  }
+}
+
+function isPrivateLanIpv4(ip: string): boolean {
+  if (ip.startsWith('192.168.') || ip.startsWith('10.')) return true;
+  if (ip.startsWith('172.')) {
+    const second = Number(ip.split('.')[1]);
+    return Number.isInteger(second) && second >= 16 && second <= 31;
+  }
+  return false;
+}
+
+export function detectPrimaryLanInterface(): { address: string; iface: string } | null {
   const ifaces = os.networkInterfaces();
-  const candidates: Array<{ name: string; address: string; isBridge: boolean }> = [];
+
+  const pickIpv4ForIface = (ifaceName: string): string | null => {
+    const entries = ifaces[ifaceName];
+    if (!entries) return null;
+    for (const entry of entries) {
+      if (entry.family === 'IPv4' && !entry.internal && !entry.address.startsWith('169.254.')) {
+        return entry.address;
+      }
+    }
+    return null;
+  };
+
+  // 1. Authoritative Linux default-route interface (matches the exact LAN IP clients use,
+  //    whether it is eth0, enp2s0, ens18, wlan0, or a host LAN bridge br0).
+  const defaultIface = detectDefaultRouteInterface();
+  if (defaultIface && !VIRTUAL_IFACE_PATTERN.test(defaultIface)) {
+    const defaultIp = pickIpv4ForIface(defaultIface);
+    if (defaultIp) {
+      return { address: defaultIp, iface: defaultIface };
+    }
+  }
+
+  // 2. Fallback ranking when no default route is present (isolated LAN / container sandbox)
+  const candidates: Array<{
+    name: string;
+    address: string;
+    rank: number;
+  }> = [];
 
   for (const [name, entries] of Object.entries(ifaces)) {
     if (!entries || name === 'lo') continue;
     for (const entry of entries) {
       if (entry.family !== 'IPv4' || entry.internal) continue;
       if (entry.address.startsWith('169.254.')) continue;
-      const isBridge =
-        fs.existsSync(`/sys/class/net/${name}/bridge`) || /^(br|lxcbr|virbr)\d*/.test(name);
-      candidates.push({ name, address: entry.address, isBridge });
+
+      const isVirtual = VIRTUAL_IFACE_PATTERN.test(name);
+      const isPhysical = PHYSICAL_IFACE_PATTERN.test(name);
+      const isHostBridge = name === 'br0';
+      const isPrivate = isPrivateLanIpv4(entry.address);
+
+      let rank = 50;
+      if (defaultIface && name === defaultIface) {
+        rank = 5;
+      } else if (isHostBridge) {
+        rank = 10;
+      } else if (isPhysical && !isVirtual) {
+        rank = isPrivate ? 15 : 20;
+      } else if (!isVirtual) {
+        rank = isPrivate ? 30 : 35;
+      } else {
+        rank = 90;
+      }
+
+      candidates.push({ name, address: entry.address, rank });
     }
   }
 
   if (candidates.length === 0) return null;
   candidates.sort((a, b) => {
-    if (a.name === 'br0' && b.name !== 'br0') return -1;
-    if (b.name === 'br0' && a.name !== 'br0') return 1;
-    if (a.isBridge !== b.isBridge) return a.isBridge ? -1 : 1;
+    if (a.rank !== b.rank) return a.rank - b.rank;
     return a.name.localeCompare(b.name);
   });
-  return candidates[0].address;
+  return { address: candidates[0].address, iface: candidates[0].name };
+}
+
+export function detectPrimaryLanIpv4(): string | null {
+  return detectPrimaryLanInterface()?.address ?? null;
 }
 
 let cachedAvahiBinary: string | null | undefined;
@@ -149,10 +249,13 @@ class MdnsResponderService {
   private mode: HostMdnsStatus['mode'] = 'standby';
   private active = false;
   private activeIp: string | null = null;
+  private activeIface: string | null = null;
   private detail = 'Aguardando inicialização mDNS.';
   private avahiProc: ChildProcess | null = null;
   private udpSocket: dgram.Socket | null = null;
   private monitorTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private consecutiveAvahiFailures = 0;
   private stopped = false;
 
   start(panelPort: number, protocol: 'http' | 'https' = 'http'): void {
@@ -160,53 +263,112 @@ class MdnsResponderService {
     this.panelPort = panelPort;
     this.protocol = protocol;
     this.hostname = normalizeMdnsHostname(process.env.LXC_MDNS_HOSTNAME);
+    this.consecutiveAvahiFailures = 0;
     this.startPublisher();
 
     if (this.monitorTimer) clearInterval(this.monitorTimer);
     this.monitorTimer = setInterval(() => {
       if (this.stopped) return;
-      const latestIp = detectPrimaryLanIpv4();
-      if (this.mode === 'avahi' && latestIp && latestIp !== this.activeIp) {
-        this.restartAvahi(latestIp);
-      } else if (!this.active && latestIp && isAvahiSocketAvailable() && findAvahiPublishBinary()) {
+      const latest = detectPrimaryLanInterface();
+      if (!latest) return;
+
+      if (latest.address !== this.activeIp || latest.iface !== this.activeIface) {
+        this.consecutiveAvahiFailures = 0;
+        this.startPublisher();
+        return;
+      }
+
+      if (!this.active) {
+        this.startPublisher();
+        return;
+      }
+
+      // If we fell back to native UDP while Avahi was temporarily down, retry Avahi cleanly
+      if (this.mode === 'native-mdns' && isAvahiSocketAvailable() && findAvahiPublishBinary()) {
+        this.consecutiveAvahiFailures = 0;
         this.startPublisher();
       }
-    }, 30000);
+    }, 20000);
+  }
+
+  refresh(): void {
+    if (this.stopped) return;
+    this.consecutiveAvahiFailures = 0;
+    this.startPublisher();
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleFastReconnect(reason?: string): void {
+    if (this.stopped) return;
+    this.clearReconnectTimer();
+
+    if (this.consecutiveAvahiFailures >= 3) {
+      const target = detectPrimaryLanInterface();
+      if (target) {
+        this.activeIp = target.address;
+        this.activeIface = target.iface;
+        systemLogService.record({
+          level: 'warn',
+          category: 'system',
+          source: 'mdnsService',
+          message: `avahi-publish falhou repetidamente (${reason || 'erro desconhecido'}); ativando mDNS nativo UDP 5353 para ${this.hostname} → ${target.address}.`,
+        });
+        this.launchNativeUdp(target.address, target.iface);
+        return;
+      }
+    }
+
+    const delayMs = Math.min(15000, 2000 * Math.max(1, this.consecutiveAvahiFailures));
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped) return;
+      this.startPublisher();
+    }, delayMs);
   }
 
   private startPublisher(): void {
+    this.clearReconnectTimer();
     this.stopProcessesOnly();
-    const ip = detectPrimaryLanIpv4();
-    this.activeIp = ip;
+    const detected = detectPrimaryLanInterface();
+    this.activeIp = detected?.address ?? null;
+    this.activeIface = detected?.iface ?? null;
 
-    if (!ip) {
+    if (!detected) {
       this.mode = 'standby';
       this.active = false;
       this.detail = 'Nenhum IPv4 de rede local detectado para anúncio mDNS.';
       return;
     }
 
-    const avahiBin = findAvahiPublishBinary();
-    if (avahiBin && isAvahiSocketAvailable()) {
-      this.launchAvahi(avahiBin, ip);
+    const avahiAvailable = isAvahiSocketAvailable();
+    const systemLocalHost = getSystemLocalHostname();
+
+    // If the host's own Linux hostname already matches the mDNS target, avahi-daemon
+    // publishes the A record natively — spawning avahi-publish -a would cause Local name collision.
+    if (avahiAvailable && systemLocalHost === this.hostname) {
+      this.mode = 'avahi';
+      this.active = true;
+      this.consecutiveAvahiFailures = 0;
+      this.detail = `Anunciado nativamente pelo avahi-daemon (${this.hostname} → ${detected.address} via ${detected.iface}).`;
       return;
     }
 
-    this.launchNativeUdp(ip);
-  }
-
-  private restartAvahi(newIp: string): void {
     const avahiBin = findAvahiPublishBinary();
-    if (!avahiBin || !isAvahiSocketAvailable()) {
-      this.startPublisher();
+    if (avahiBin && avahiAvailable) {
+      this.launchAvahi(avahiBin, detected.address, detected.iface);
       return;
     }
-    this.stopProcessesOnly();
-    this.activeIp = newIp;
-    this.launchAvahi(avahiBin, newIp);
+
+    this.launchNativeUdp(detected.address, detected.iface);
   }
 
-  private launchAvahi(avahiBin: string, ip: string): void {
+  private launchAvahi(avahiBin: string, ip: string, iface: string): void {
     try {
       const args = avahiBin.endsWith('avahi-publish-address')
         ? ['-R', this.hostname, ip]
@@ -220,32 +382,83 @@ class MdnsResponderService {
       this.avahiProc = proc;
       this.mode = 'avahi';
       this.active = true;
-      this.detail = `Anunciado via avahi-daemon (${this.hostname} → ${ip}).`;
+      this.detail = `Anunciado via avahi-daemon (${this.hostname} → ${ip} via ${iface}).`;
 
-      proc.on('exit', () => {
-        if (this.avahiProc === proc) {
-          this.avahiProc = null;
-        }
-        if (!this.stopped && this.mode === 'avahi') {
-          this.active = false;
-          this.detail = 'avahi-publish encerrado; aguardando reconexão.';
+      let lastStderr = '';
+      const startedAt = Date.now();
+
+      // Drain stdout/stderr so pipes never block and errors are captured for diagnostics
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        const text = chunk.toString('utf-8').trim();
+        if (text.includes('Established under name')) {
+          this.consecutiveAvahiFailures = 0;
         }
       });
 
-      proc.on('error', () => {
+      proc.stderr?.on('data', (chunk: Buffer) => {
+        const text = chunk.toString('utf-8').trim();
+        if (text) {
+          lastStderr = text.split('\n').pop()?.trim() || text;
+        }
+      });
+
+      proc.on('exit', (code, signal) => {
+        if (this.avahiProc !== proc) {
+          return;
+        }
+        this.avahiProc = null;
+        if (this.stopped) return;
+
+        // If Avahi reports Local name collision because the host already publishes this exact name,
+        // avoid tight crash loops and treat Avahi's native record as active when hostname matches.
+        if (/local name collision/i.test(lastStderr) && getSystemLocalHostname() === this.hostname) {
+          this.mode = 'avahi';
+          this.active = true;
+          this.consecutiveAvahiFailures = 0;
+          this.detail = `Anunciado nativamente pelo avahi-daemon (${this.hostname} → ${ip} via ${iface}).`;
+          return;
+        }
+
+        const ranForMs = Date.now() - startedAt;
+        if (ranForMs > 15_000) {
+          // Process ran healthy for a while (likely disconnected by avahi-daemon reload/restart)
+          this.consecutiveAvahiFailures = 1;
+        } else {
+          this.consecutiveAvahiFailures += 1;
+        }
+
+        this.active = false;
+        const reason = lastStderr || (signal ? `sinal ${signal}` : `código ${code ?? '?'}`);
+        this.detail = `avahi-publish encerrado (${reason}); reconectando automaticamente.`;
+        systemLogService.record({
+          level: 'warn',
+          category: 'system',
+          source: 'mdnsService.avahi',
+          message: `avahi-publish encerrado para ${this.hostname} (${ip}): ${reason}. Tentando reconectar.`,
+        });
+        this.scheduleFastReconnect(reason);
+      });
+
+      proc.on('error', (err) => {
         if (this.avahiProc === proc) {
           this.avahiProc = null;
         }
         if (!this.stopped) {
-          this.launchNativeUdp(ip);
+          systemLogService.record({
+            level: 'warn',
+            category: 'system',
+            source: 'mdnsService.avahi',
+            message: `Falha ao iniciar avahi-publish (${err.message}); usando mDNS nativo UDP 5353.`,
+          });
+          this.launchNativeUdp(ip, iface);
         }
       });
     } catch {
-      this.launchNativeUdp(ip);
+      this.launchNativeUdp(ip, iface);
     }
   }
 
-  private launchNativeUdp(ip: string): void {
+  private launchNativeUdp(ip: string, iface: string): void {
     try {
       const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
       this.udpSocket = socket;
@@ -280,9 +493,11 @@ class MdnsResponderService {
           offset = parsed.nextOffset + 4;
 
           if (parsed.name === this.hostname && (qtype === 1 || qtype === 255)) {
-            const currentIp = detectPrimaryLanIpv4() || this.activeIp;
+            const latest = detectPrimaryLanInterface();
+            const currentIp = latest?.address || this.activeIp;
             if (!currentIp) continue;
             this.activeIp = currentIp;
+            if (latest?.iface) this.activeIface = latest.iface;
             const packet = buildMdnsAResponse(this.hostname, currentIp);
             if (!packet) continue;
             const wantsUnicast = (qclass & 0x8000) !== 0;
@@ -297,12 +512,25 @@ class MdnsResponderService {
 
       socket.bind(MDNS_PORT, () => {
         try {
-          socket.addMembership(MDNS_MULTICAST_ADDR);
+          socket.addMembership(MDNS_MULTICAST_ADDR, ip);
+        } catch {
+          try {
+            socket.addMembership(MDNS_MULTICAST_ADDR);
+          } catch {
+            this.mode = 'standby';
+            this.active = false;
+            this.detail =
+              'Multicast mDNS indisponível neste ambiente. No Debian 13 o avahi-daemon assume automaticamente.';
+            return;
+          }
+        }
+
+        try {
           socket.setMulticastTTL(255);
           socket.setMulticastLoopback(true);
           this.mode = 'native-mdns';
           this.active = true;
-          this.detail = `Anunciado via mDNS nativo UDP 5353 (${this.hostname} → ${ip}).`;
+          this.detail = `Anunciado via mDNS nativo UDP 5353 (${this.hostname} → ${ip} via ${iface}).`;
 
           // Send unsolicited announcement packet
           const announce = buildMdnsAResponse(this.hostname, ip);
@@ -327,23 +555,26 @@ class MdnsResponderService {
   }
 
   private stopProcessesOnly(): void {
-    if (this.avahiProc && !this.avahiProc.killed) {
-      this.avahiProc.kill('SIGTERM');
-    }
+    const proc = this.avahiProc;
     this.avahiProc = null;
+    if (proc && !proc.killed) {
+      proc.kill('SIGTERM');
+    }
 
-    if (this.udpSocket) {
+    const sock = this.udpSocket;
+    this.udpSocket = null;
+    if (sock) {
       try {
-        this.udpSocket.close();
+        sock.close();
       } catch {
         // Ignore
       }
-      this.udpSocket = null;
     }
   }
 
   stop(): void {
     this.stopped = true;
+    this.clearReconnectTimer();
     if (this.monitorTimer) {
       clearInterval(this.monitorTimer);
       this.monitorTimer = null;
@@ -355,6 +586,9 @@ class MdnsResponderService {
   setEndpoint(protocol: 'http' | 'https', panelPort: number): void {
     this.protocol = protocol;
     this.panelPort = panelPort;
+    if (!this.stopped && !this.active) {
+      this.refresh();
+    }
   }
 
   getStatus(): HostMdnsStatus {

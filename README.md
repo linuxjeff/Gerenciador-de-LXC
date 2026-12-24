@@ -36,7 +36,7 @@ Painel web completo em **Express + React + TypeScript** para administração de 
 - **Monitoramento e Logs**: uso em tempo real de CPU, RAM, swap, discos, interfaces de rede, serviços `systemd`, logs ao vivo de contêineres e auditoria do sistema (SSE com reconexão automática).
 - **Terminal Web e Transferência de Arquivos**: terminais interativos via WebSocket (`xterm.js`) para LXC (`lxc-attach`), Docker (`docker exec`) e servidor host; gerenciador de arquivos com upload em streaming, download e proteção de diretórios sensíveis do sistema.
 - **Autenticação, RBAC e 2FA**: múltiplas contas com permissões granulares, contas restritas a contêineres específicos, autenticação em dois fatores (**TOTP + códigos de recuperação**), políticas de expiração de senha e gestão de sessões ativas.
-- **HTTPS / TLS e mDNS**: geração de certificado autoassinado ou importação de certificado próprio diretamente pela interface, além de anúncio mDNS na rede local (`gerenciado-lxc.local`).
+- **HTTPS / TLS e mDNS**: geração de certificado autoassinado ou importação de certificado próprio diretamente pela interface, além de anúncio mDNS na rede local (`gerenciador-lxc.local`).
 
 ---
 
@@ -71,7 +71,7 @@ sudo apt install --reinstall ./gerenciador-lxc_1.3.0_all.deb
 
 Após a instalação, o serviço `gerenciador-lxc.service` inicia automaticamente na porta `80` (ou `443` se o HTTPS estiver ativado):
 
-- `http://gerenciado-lxc.local/` (via mDNS na rede local)
+- `http://gerenciador-lxc.local/` (via mDNS na rede local)
 - `http://<IP-DO-SERVIDOR>/`
 
 ### Preservação de Dados em Atualizações
@@ -99,7 +99,7 @@ Principais variáveis suportadas:
 | `LXC_PANEL_PORT` | `80` | Porta HTTP do painel em produção. |
 | `LXC_HTTPS_PORT` | `443` | Porta HTTPS quando TLS está habilitado. |
 | `LXC_TLS_DIR` | `/etc/gerenciador-lxc/tls` | Diretório dos certificados e configuração TLS. |
-| `LXC_MDNS_HOSTNAME` | `gerenciado-lxc.local` | Hostname anunciado via Avahi/mDNS na LAN. |
+| `LXC_MDNS_HOSTNAME` | `gerenciador-lxc.local` | Hostname anunciado via Avahi/mDNS na LAN. |
 | `LXC_BACKUP_DIR` | `/var/backups/gerenciador-lxc` | Pasta padrão das cópias locais e backups de contêineres. |
 | `LXC_BACKUP_KEY` | *(gerada automaticamente)* | Chave opcional (`>= 16` caracteres) para criptografar em repouso credenciais de nuvem e senha padrão de backup. |
 | `LXC_SESSION_SECRET` | *(gerada automaticamente)* | Chave opcional (`>= 16` caracteres) para manter sessões web válidas após reinicializações. |

@@ -1,6 +1,6 @@
 /**
  * Reliable clipboard copy helper that works over both HTTPS (Clipboard API)
- * and plain HTTP LAN origins such as http://gerenciado-lxc.local/ (execCommand fallback).
+ * and plain HTTP LAN origins such as http://gerenciador-lxc.local/ (execCommand fallback).
  */
 export async function copyToClipboard(text: string): Promise<boolean> {
   if (!text) return false;

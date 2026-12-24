@@ -260,7 +260,7 @@ NODE_ENV=production
 LXC_PANEL_PORT=80
 LXC_HTTPS_PORT=443
 LXC_TLS_DIR=/etc/gerenciador-lxc/tls
-LXC_MDNS_HOSTNAME=gerenciado-lxc.local
+LXC_MDNS_HOSTNAME=gerenciador-lxc.local
 LXC_AUTH_FILE=/etc/gerenciador-lxc/auth.json
 LXC_SESSIONS_FILE=/etc/gerenciador-lxc/sessions.json
 LXC_FIREWALL_FILE=/etc/gerenciador-lxc/firewall.json
@@ -291,7 +291,7 @@ fs.writeFileSync(
   <name replace-wildcards="yes">Gerenciador de LXC</name>
   <service>
     <type>_http._tcp</type>
-    <host-name>gerenciado-lxc.local</host-name>
+    <host-name>gerenciador-lxc.local</host-name>
     <port>80</port>
     <txt-record>path=/</txt-record>
   </service>
@@ -348,7 +348,7 @@ Description: Gerenciador Web de Conteineres LXC e Docker para Debian 13
  transferir arquivos, gerenciar firewall (UFW e iptables), acessar via
  terminal interativo, monitorar recursos do host, logs em tempo real e
  expandir discos virtuais de conteineres LXC e Docker no Debian 13 com
- descoberta mDNS (gerenciado-lxc.local).
+ descoberta mDNS (gerenciador-lxc.local).
 `;
 fs.writeFileSync(path.join(debianDir, 'control'), controlContent, 'utf-8');
 
@@ -426,6 +426,19 @@ if [ "$1" = "configure" ]; then
     echo "Configurando e validando drivers de rede Bridge e Macvlan..."
     python3 /opt/gerenciador-lxc/scripts/setup-network.py --mode install --config /etc/gerenciador-lxc/network-setup.json --report /etc/gerenciador-lxc/network-validation.json || true
   fi
+  if [ -f /etc/default/gerenciador-lxc ] && grep -q '^LXC_MDNS_HOSTNAME=gerenciado-lxc\.local$' /etc/default/gerenciador-lxc; then
+    sed -i 's/^LXC_MDNS_HOSTNAME=gerenciado-lxc\.local$/LXC_MDNS_HOSTNAME=gerenciador-lxc.local/' /etc/default/gerenciador-lxc || true
+  fi
+  if [ -d /etc/avahi ]; then
+    chmod 755 /etc/avahi || true
+  fi
+  if [ -d /etc/avahi/services ]; then
+    chmod 755 /etc/avahi/services || true
+  fi
+  if [ -f /etc/avahi/services/gerenciador-lxc.service ]; then
+    sed -i 's|<host-name>gerenciado-lxc\.local</host-name>|<host-name>gerenciador-lxc.local</host-name>|g' /etc/avahi/services/gerenciador-lxc.service || true
+    chmod 644 /etc/avahi/services/gerenciador-lxc.service || true
+  fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
     systemctl enable avahi-daemon.service >/dev/null 2>&1 || true
@@ -436,7 +449,7 @@ if [ "$1" = "configure" ]; then
   fi
   echo ""
   echo "Gerenciador de LXC v${PKG_VERSION} instalado e em execucao:"
-  echo "  -> http://gerenciado-lxc.local/ (ou https://gerenciado-lxc.local/ se TLS estiver ativo)"
+  echo "  -> http://gerenciador-lxc.local/ (ou https://gerenciador-lxc.local/ se TLS estiver ativo)"
   echo "  -> http://<IP-DO-HOST>/ (ou https://<IP-DO-HOST>/ se TLS estiver ativo)"
   echo "Contas, certificados TLS, firewall e configuracoes preservados em /etc/gerenciador-lxc/."
   echo "Para alterar porta, mDNS ou credenciais fixas, edite /etc/default/gerenciador-lxc e reinicie o servico."

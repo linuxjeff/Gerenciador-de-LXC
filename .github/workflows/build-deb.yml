@@ -291,7 +291,7 @@ jobs:
           \`\`\`
 
           ### Acesso após instalação
-          - \`http://gerenciado-lxc.local/\` ou \`https://gerenciado-lxc.local/\` (mDNS)
+          - \`http://gerenciador-lxc.local/\` ou \`https://gerenciador-lxc.local/\` (mDNS)
           - \`http://<IP-DO-SERVIDOR>/\` ou \`https://<IP-DO-SERVIDOR>/\` (portas padrão: HTTP 80 / HTTPS 443)
 
           ### Alterações desta versão

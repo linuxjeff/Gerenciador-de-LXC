@@ -61,7 +61,7 @@ Em desenvolvimento (`npm run dev`), o `server.ts` monta o middleware do Vite na 
 | `hostService.ts` | Métricas do host (CPU, RAM, swap, partições, NICs, serviços systemd) com cache TTL curto e coalescência de requisições concorrentes. |
 | `logService.ts` / `systemLogService.ts` | Streams SSE de logs de contêineres e auditoria de eventos do servidor. |
 | `tlsService.ts` | Geração de certificados autoassinados (`openssl`), instalação de certificados customizados e troca HTTP/HTTPS em runtime. |
-| `mdnsService.ts` | Publicação e status do serviço Avahi/mDNS (`gerenciado-lxc.local`). |
+| `mdnsService.ts` | Publicação e status do serviço Avahi/mDNS (`gerenciador-lxc.local`). |
 
 ---
 

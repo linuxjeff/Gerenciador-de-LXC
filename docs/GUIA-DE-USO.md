@@ -6,7 +6,7 @@ Este guia prático cobre o uso diário do **Gerenciador de LXC** em produção n
 
 ## 1. Primeiro Acesso e Gestão de Usuários
 
-1. Após instalar o `.deb`, acesse `http://gerenciado-lxc.local/` ou `http://<IP-DO-SERVIDOR>/`.
+1. Após instalar o `.deb`, acesse `http://gerenciador-lxc.local/` ou `http://<IP-DO-SERVIDOR>/`.
 2. Na tela inicial, crie a conta de administrador principal (usuário e senha forte com no mínimo 8 caracteres).
 3. **Recomendado**: clique no seu perfil na barra lateral para ativar o **2FA (Autenticação em Dois Fatores)** com aplicativo autenticador e guarde os códigos de recuperação.
 4. Na aba **Usuários**, você pode criar operadores com permissões granulares (LXC, Docker, Firewall, Arquivos, Monitoramento, Terminal do Host) e, se desejar, **restringir uma conta a contêineres LXC específicos**.
@@ -90,7 +90,7 @@ Configure um destino persistido com **Testar conexão**, **Salvar destino**, **E
 ## 6. HTTPS / TLS e mDNS
 
 - Na aba **HTTPS / TLS**, você pode gerar um certificado autoassinado em 1 clique ou colar seu próprio certificado + chave privada (ex.: Let's Encrypt ou CA interna) e ativar o modo HTTPS na porta `443` (desativando HTTP comum automaticamente se desejar).
-- O endereço mDNS padrão `gerenciado-lxc.local` é anunciado pelo `avahi-daemon`. Para alterar o nome, edite `LXC_MDNS_HOSTNAME` em `/etc/default/gerenciador-lxc` e atualize `/etc/avahi/services/gerenciador-lxc.service`.
+- O endereço mDNS padrão `gerenciador-lxc.local` é anunciado pelo `avahi-daemon`. Para alterar o nome, edite `LXC_MDNS_HOSTNAME` em `/etc/default/gerenciador-lxc` e atualize `/etc/avahi/services/gerenciador-lxc.service`.
 
 ---
 
@@ -127,5 +127,5 @@ sudo nsenter -t "$PID" -n -- ip6tables -L LXC_PANEL_IN -n -v -x
 ### Verificar resolução mDNS na rede local
 ```bash
 sudo systemctl status avahi-daemon --no-pager
-avahi-resolve -n gerenciado-lxc.local
+avahi-resolve -n gerenciador-lxc.local
 ```

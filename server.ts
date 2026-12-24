@@ -269,7 +269,7 @@ function buildRedirectUrl(
   port: number
 ): string {
   const rawHost = (req.hostname || '').trim().replace(/^\[|\]$/g, '');
-  let host = 'gerenciado-lxc.local';
+  let host = 'gerenciador-lxc.local';
   if (rawHost && (net.isIP(rawHost) !== 0 || SAFE_REDIRECT_HOST_REGEX.test(rawHost))) {
     host = net.isIP(rawHost) === 6 ? `[${rawHost}]` : rawHost;
   }
@@ -3937,6 +3937,7 @@ async function startServer() {
   await listenServer(activeServer, activePort);
   authService.startSessionSweeper();
   mdnsService.start(activePort, initialProtocol);
+  tlsService.syncAvahiRuntime(initialProtocol === 'https', activePort);
   void lxcService.ensureHostLoopSupport();
   void firewallService.syncAll();
   firewallService.startReconciler();

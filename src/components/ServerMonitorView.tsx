@@ -438,7 +438,7 @@ export function ServerMonitorView({
     }
   };
 
-  const mdnsUrl = metrics?.mdns?.url || 'http://gerenciado-lxc.local';
+  const mdnsUrl = metrics?.mdns?.url || 'http://gerenciador-lxc.local';
 
   const handleCopyMdns = async () => {
     const ok = await copyToClipboard(mdnsUrl);
@@ -527,9 +527,12 @@ export function ServerMonitorView({
               <span className="font-medium text-slate-700 dark:text-slate-200">
                 Endereço mDNS na rede local:
               </span>
-              <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
+              <a
+                href={mdnsUrl}
+                className="font-mono font-semibold text-sky-700 dark:text-sky-400 hover:underline"
+              >
                 {mdnsUrl}
-              </span>
+              </a>
               <span aria-hidden="true" className="text-slate-400">
                 ·
               </span>
@@ -548,8 +551,11 @@ export function ServerMonitorView({
               </span>
             </div>
             {metrics?.mdns?.detail && (
-              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 break-words">
                 {metrics.mdns.detail}
+                {mdnsUrl.startsWith('https://')
+                  ? ' Com HTTPS ativo, acesse explicitamente com https:// (HTTP porta 80 desativado) e mantenha UDP 5353 liberado no UFW.'
+                  : ''}
               </p>
             )}
           </div>
