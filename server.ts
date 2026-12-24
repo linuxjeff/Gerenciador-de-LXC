@@ -2261,6 +2261,83 @@ async function startServer() {
     }
   );
 
+  app.get(
+    '/api/docker/images/pull-jobs',
+    requireAuth,
+    requirePermission('dockerView'),
+    (_req, res) => {
+      res.json({ jobs: dockerService.listPullJobs() });
+    }
+  );
+
+  app.post(
+    '/api/docker/images/pull-jobs',
+    requireAuth,
+    requirePermission('dockerManage'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error:
+            'Contas restritas a um contêiner específico não podem baixar imagens globais do Docker.',
+        });
+        return;
+      }
+      try {
+        const job = await dockerService.startPullJob(req.body?.image);
+        res.status(202).json({ job });
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao iniciar download de imagem Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.get(
+    '/api/docker/images/pull-jobs/:id',
+    requireAuth,
+    requirePermission('dockerView'),
+    (req, res) => {
+      const job = dockerService.getPullJob(req.params.id);
+      if (!job) {
+        res.status(404).json({ error: 'Tarefa de download de imagem não encontrada.' });
+        return;
+      }
+      res.json({ job });
+    }
+  );
+
+  app.delete(
+    '/api/docker/images/pull-jobs/:id',
+    requireAuth,
+    requirePermission('dockerManage'),
+    (req: AuthenticatedRequest, res) => {
+      if (req.authUser!.allowedContainers !== null) {
+        res.status(403).json({
+          error:
+            'Contas restritas a um contêiner específico não podem cancelar downloads globais do Docker.',
+        });
+        return;
+      }
+      try {
+        const job = dockerService.cancelPullJob(req.params.id);
+        res.json({ job });
+      } catch (error) {
+        if (error instanceof DockerValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao cancelar download de imagem Docker.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
   app.post(
     '/api/docker/images/pull',
     requireAuth,
@@ -2273,6 +2350,8 @@ async function startServer() {
         });
         return;
       }
+      req.setTimeout(0);
+      res.setTimeout(0);
       try {
         const image = await dockerService.pullImage(req.body?.image);
         res.status(201).json({ image });
@@ -2300,6 +2379,8 @@ async function startServer() {
         });
         return;
       }
+      req.setTimeout(0);
+      res.setTimeout(0);
       try {
         const result = await dockerService.updateImage(req.body?.image);
         res.json(result);

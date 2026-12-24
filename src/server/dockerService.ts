@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,6 +17,7 @@ import type {
   DockerEnvVar,
   DockerHostInterfaceOption,
   DockerImageInfo,
+  DockerImagePullJob,
   DockerImageUpdateResult,
   DockerLanDriver,
   DockerLanNetworkSuggestion,
@@ -918,6 +919,306 @@ async function execCmd(
       stderr: e.stderr || e.message || 'Comando falhou.',
     };
   }
+}
+
+const DOCKER_PULL_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 min without any output/activity
+const DOCKER_PULL_MAX_DURATION_MS = 60 * 60 * 1000; // 60 min absolute ceiling
+const PULL_JOB_RETENTION_MS = 30 * 60 * 1000;
+
+interface InternalDockerPullJob {
+  id: string;
+  imageRef: string;
+  status: DockerImagePullJob['status'];
+  progressPct: number | null;
+  layersTotal: number;
+  layersDone: number;
+  currentStage: string;
+  lastLine: string;
+  startedAtMs: number;
+  updatedAtMs: number;
+  finishedAtMs: number | null;
+  image: DockerImageInfo | null;
+  error: string | null;
+  child: ChildProcess | null;
+  cancelled: boolean;
+}
+
+const dockerPullJobs = new Map<string, InternalDockerPullJob>();
+
+function serializePullJob(job: InternalDockerPullJob): DockerImagePullJob {
+  const endMs = job.finishedAtMs ?? Date.now();
+  return {
+    id: job.id,
+    imageRef: job.imageRef,
+    status: job.status,
+    progressPct: job.progressPct,
+    layersTotal: job.layersTotal,
+    layersDone: job.layersDone,
+    currentStage: job.currentStage,
+    lastLine: job.lastLine,
+    startedAt: new Date(job.startedAtMs).toISOString(),
+    updatedAt: new Date(job.updatedAtMs).toISOString(),
+    finishedAt: job.finishedAtMs ? new Date(job.finishedAtMs).toISOString() : null,
+    elapsedMs: Math.max(0, endMs - job.startedAtMs),
+    image: job.image,
+    error: job.error,
+  };
+}
+
+function pruneOldPullJobs(): void {
+  const now = Date.now();
+  for (const [id, job] of dockerPullJobs.entries()) {
+    if (job.status !== 'running' && job.finishedAtMs && now - job.finishedAtMs > PULL_JOB_RETENTION_MS) {
+      dockerPullJobs.delete(id);
+    }
+  }
+}
+
+function formatDockerPullError(
+  imageRef: string,
+  rawDetail: string,
+  reason: 'failed' | 'idle-timeout' | 'max-timeout' | 'cancelled'
+): string {
+  if (reason === 'cancelled') {
+    return `Download da imagem "${imageRef}" cancelado pelo usuário.`;
+  }
+  if (reason === 'idle-timeout') {
+    return `Download de "${imageRef}" ficou sem progresso por mais de 10 minutos e foi interrompido. Verifique a conexão com a internet/Docker Hub e tente novamente (as camadas já baixadas são reaproveitadas pelo Docker).`;
+  }
+  if (reason === 'max-timeout') {
+    return `Download de "${imageRef}" excedeu o limite máximo de 60 minutos. Tente novamente para retomar a partir das camadas já salvas no cache do Docker.`;
+  }
+
+  const detail = rawDetail.trim() || 'falha desconhecida no daemon Docker.';
+  const lower = detail.toLowerCase();
+  const repoPart = imageRef.includes(':')
+    ? imageRef.slice(0, imageRef.lastIndexOf(':'))
+    : imageRef;
+  let hint = '';
+
+  if (lower.includes('no space left on device')) {
+    hint = ' Dica: o disco onde o Docker armazena imagens está sem espaço livre. Libere espaço ou mova o diretório de dados do Docker.';
+  } else if (lower.includes('toomanyrequests') || lower.includes('too many requests')) {
+    hint = ' Dica: limite de downloads anônimos do Docker Hub atingido neste IP. Aguarde alguns minutos ou faça login via "docker login" no servidor.';
+  } else if (
+    lower.includes('pull access denied') ||
+    lower.includes('repository does not exist')
+  ) {
+    const suggestions = suggestCuratedRepositoriesForMissing(repoPart);
+    if (suggestions.length > 0) {
+      hint = ` Dica: "${repoPart}" precisa do prefixo do autor no Docker Hub. Tente usar "${suggestions[0]}" ou busque no Catálogo Docker Hub.`;
+    } else if (!repoPart.includes('/')) {
+      hint = ` Dica: "${repoPart}" não é uma imagem oficial raiz do Docker Hub. Imagens da comunidade usam o formato "autor/imagem:tag" (ex.: "jellyfin/jellyfin:latest"). Use a busca do Catálogo Docker Hub.`;
+    }
+  } else if (lower.includes('manifest unknown') || lower.includes('manifest for')) {
+    hint = ` Dica: a tag/versão informada não existe para "${repoPart}". Abra o Catálogo Docker Hub e escolha uma tag válida (como "latest").`;
+  } else if (
+    lower.includes('i/o timeout') ||
+    lower.includes('tls handshake timeout') ||
+    lower.includes('no such host') ||
+    lower.includes('temporary failure in name resolution') ||
+    lower.includes('connection reset') ||
+    lower.includes('context deadline exceeded')
+  ) {
+    hint = ' Dica: houve oscilação de rede ou DNS ao conectar ao Docker Hub. Tente novamente (o Docker reaproveita as camadas já baixadas).';
+  }
+
+  return `Erro ao baixar imagem "${imageRef}": ${detail}${hint}`;
+}
+
+interface PullProgressUpdate {
+  layersTotal: number;
+  layersDone: number;
+  progressPct: number | null;
+  currentStage: string;
+  lastLine: string;
+}
+
+function runDockerPullStreaming(
+  imageRef: string,
+  options?: {
+    onSpawn?: (child: ChildProcess) => void;
+    onProgress?: (update: PullProgressUpdate) => void;
+    isCancelled?: () => boolean;
+  }
+): Promise<{
+  ok: boolean;
+  errorReason?: 'failed' | 'idle-timeout' | 'max-timeout' | 'cancelled';
+  stderr: string;
+}> {
+  return new Promise((resolve) => {
+    const child = spawn('docker', ['pull', imageRef], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, LC_ALL: 'C' },
+    });
+    options?.onSpawn?.(child);
+
+    let settled = false;
+    let errorReason: 'failed' | 'idle-timeout' | 'max-timeout' | 'cancelled' | undefined;
+    let stderrAcc = '';
+    let stdoutTail = '';
+    let lineBuffer = '';
+
+    // Track per-layer status from docker pull output
+    const layerState = new Map<string, 'pending' | 'downloading' | 'extracting' | 'done'>();
+
+    const emitProgress = (lastLine: string) => {
+      const total = layerState.size;
+      let done = 0;
+      let extracting = 0;
+      let downloading = 0;
+      let weighted = 0;
+      for (const st of layerState.values()) {
+        if (st === 'done') {
+          done += 1;
+          weighted += 1;
+        } else if (st === 'extracting') {
+          extracting += 1;
+          weighted += 0.7;
+        } else if (st === 'downloading') {
+          downloading += 1;
+          weighted += 0.35;
+        } else {
+          weighted += 0.05;
+        }
+      }
+
+      let currentStage = 'Conectando ao registry...';
+      if (lastLine.startsWith('Digest:') || lastLine.startsWith('Status:')) {
+        currentStage = 'Finalizando e validando imagem...';
+      } else if (total > 0) {
+        if (done === total) {
+          currentStage = `Camadas concluídas (${done}/${total}) — finalizando...`;
+        } else if (extracting > 0) {
+          currentStage = `Extraindo camadas (${done}/${total} concluídas)...`;
+        } else if (downloading > 0) {
+          currentStage = `Baixando camadas (${done}/${total} concluídas)...`;
+        } else {
+          currentStage = `Preparando camadas (${done}/${total})...`;
+        }
+      } else if (lastLine.includes('Pulling from')) {
+        currentStage = 'Consultando manifesto da imagem...';
+      }
+
+      const progressPct =
+        total > 0 ? Math.min(99, Math.max(2, Math.round((weighted / total) * 100))) : null;
+
+      options?.onProgress?.({
+        layersTotal: total,
+        layersDone: done,
+        progressPct,
+        currentStage,
+        lastLine: lastLine.slice(0, 180),
+      });
+    };
+
+    const processLine = (raw: string) => {
+      const cleaned = raw.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
+      if (!cleaned) return;
+
+      const layerMatch = cleaned.match(/^([a-f0-9]{6,20}):\s+(.+)$/i);
+      if (layerMatch) {
+        const id = layerMatch[1];
+        const msg = layerMatch[2];
+        const lower = msg.toLowerCase();
+        if (lower.startsWith('pull complete') || lower.startsWith('already exists')) {
+          layerState.set(id, 'done');
+        } else if (lower.startsWith('extracting') || lower.startsWith('verifying checksum') || lower.startsWith('download complete')) {
+          layerState.set(id, 'extracting');
+        } else if (lower.startsWith('downloading')) {
+          layerState.set(id, 'downloading');
+        } else if (!layerState.has(id)) {
+          layerState.set(id, 'pending');
+        }
+      }
+      emitProgress(cleaned);
+    };
+
+    const consumeChunk = (chunk: Buffer, isStderr: boolean) => {
+      resetIdleTimer();
+      const text = chunk.toString('utf-8');
+      if (isStderr) {
+        stderrAcc = (stderrAcc + text).slice(-8192);
+      } else {
+        stdoutTail = (stdoutTail + text).slice(-4096);
+      }
+
+      lineBuffer += text;
+      const parts = lineBuffer.split(/[\r\n]+/);
+      lineBuffer = parts.pop() ?? '';
+      for (const part of parts) {
+        processLine(part);
+      }
+    };
+
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (!settled) {
+          errorReason = 'idle-timeout';
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // ignore
+          }
+        }
+      }, DOCKER_PULL_IDLE_TIMEOUT_MS);
+    };
+
+    const maxTimer = setTimeout(() => {
+      if (!settled) {
+        errorReason = 'max-timeout';
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+    }, DOCKER_PULL_MAX_DURATION_MS);
+
+    resetIdleTimer();
+
+    const finish = (ok: boolean, detail: string) => {
+      if (settled) return;
+      settled = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      clearTimeout(maxTimer);
+      if (lineBuffer.trim()) {
+        processLine(lineBuffer);
+        lineBuffer = '';
+      }
+      resolve({
+        ok,
+        errorReason: ok ? undefined : errorReason ?? (options?.isCancelled?.() ? 'cancelled' : 'failed'),
+        stderr: detail,
+      });
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => consumeChunk(chunk, false));
+    child.stderr?.on('data', (chunk: Buffer) => consumeChunk(chunk, true));
+
+    child.once('error', (err) => {
+      finish(false, err.message || 'Falha ao iniciar processo docker pull.');
+    });
+
+    child.once('close', (code, signal) => {
+      if (code === 0) {
+        finish(true, '');
+        return;
+      }
+      if (options?.isCancelled?.()) {
+        errorReason = 'cancelled';
+        finish(false, 'Cancelado pelo usuário.');
+        return;
+      }
+      const combined = stderrAcc.trim() || stdoutTail.trim();
+      const fallback = signal
+        ? `Processo encerrado pelo sinal ${signal}.`
+        : `docker pull encerrou com código ${code ?? 'desconhecido'}.`;
+      finish(false, combined || fallback);
+    });
+  });
 }
 
 async function getDiskStatsForPath(targetPath: string): Promise<{
@@ -3847,6 +4148,193 @@ export const dockerService = {
     );
   },
 
+  listPullJobs(): DockerImagePullJob[] {
+    pruneOldPullJobs();
+    return Array.from(dockerPullJobs.values())
+      .sort((a, b) => b.startedAtMs - a.startedAtMs)
+      .slice(0, 10)
+      .map(serializePullJob);
+  },
+
+  getPullJob(id: string): DockerImagePullJob | null {
+    pruneOldPullJobs();
+    const job = dockerPullJobs.get(id);
+    return job ? serializePullJob(job) : null;
+  },
+
+  cancelPullJob(id: string): DockerImagePullJob {
+    const job = dockerPullJobs.get(id);
+    if (!job) {
+      throw new DockerValidationError('Tarefa de download de imagem não encontrada.', 404);
+    }
+    if (job.status === 'running') {
+      job.cancelled = true;
+      job.status = 'cancelled';
+      job.currentStage = 'Cancelando download...';
+      job.error = formatDockerPullError(job.imageRef, '', 'cancelled');
+      job.finishedAtMs = Date.now();
+      job.updatedAtMs = job.finishedAtMs;
+      if (job.child) {
+        try {
+          job.child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return serializePullJob(job);
+  },
+
+  async startPullJob(rawImage: unknown): Promise<DockerImagePullJob> {
+    pruneOldPullJobs();
+    const env = await detectDockerEnvironment();
+    if (env.driver === 'docker-unavailable') {
+      throw new DockerValidationError(
+        env.daemonMessage || 'Docker não está ativo neste servidor.',
+        503
+      );
+    }
+    const imageRef = validateImageRef(rawImage);
+
+    // Deduplicate if the same image is already being downloaded
+    for (const existing of dockerPullJobs.values()) {
+      if (existing.status === 'running' && existing.imageRef === imageRef) {
+        return serializePullJob(existing);
+      }
+    }
+
+    const nowMs = Date.now();
+    const job: InternalDockerPullJob = {
+      id: `dpull_${crypto.randomBytes(6).toString('hex')}`,
+      imageRef,
+      status: 'running',
+      progressPct: 0,
+      layersTotal: 0,
+      layersDone: 0,
+      currentStage: 'Iniciando download no Docker...',
+      lastLine: `docker pull ${imageRef}`,
+      startedAtMs: nowMs,
+      updatedAtMs: nowMs,
+      finishedAtMs: null,
+      image: null,
+      error: null,
+      child: null,
+      cancelled: false,
+    };
+    dockerPullJobs.set(job.id, job);
+
+    if (env.driver !== 'docker-cli') {
+      // Sandbox simulation
+      const state = readStateFile();
+      const [repository, tag] = imageRef.includes(':')
+        ? [imageRef.slice(0, imageRef.lastIndexOf(':')), imageRef.slice(imageRef.lastIndexOf(':') + 1)]
+        : [imageRef, 'latest'];
+      let img = state.sandboxImages.find((i) => i.repository === repository && i.tag === tag);
+      if (!img) {
+        img = {
+          id: `sha256:${crypto.randomBytes(6).toString('hex')}`,
+          repository,
+          tag,
+          sizeBytes: 96 * 1024 * 1024,
+          createdAt: new Date().toISOString(),
+          inUseCount: 0,
+        };
+        state.sandboxImages.push(img);
+        writeStateFileAtomic(state);
+      }
+      job.status = 'completed';
+      job.progressPct = 100;
+      job.layersTotal = 1;
+      job.layersDone = 1;
+      job.currentStage = 'Download concluído (sandbox).';
+      job.image = img;
+      job.finishedAtMs = Date.now();
+      job.updatedAtMs = job.finishedAtMs;
+      return serializePullJob(job);
+    }
+
+    // Run real streaming docker pull in background (no HTTP or 240s hard timeout!)
+    void (async () => {
+      try {
+        const res = await runDockerPullStreaming(imageRef, {
+          onSpawn: (child) => {
+            job.child = child;
+          },
+          onProgress: (upd) => {
+            if (job.status !== 'running') return;
+            job.layersTotal = upd.layersTotal;
+            job.layersDone = upd.layersDone;
+            job.progressPct = upd.progressPct;
+            job.currentStage = upd.currentStage;
+            job.lastLine = upd.lastLine;
+            job.updatedAtMs = Date.now();
+          },
+          isCancelled: () => job.cancelled,
+        });
+
+        job.child = null;
+
+        if (!res.ok) {
+          if (job.cancelled || res.errorReason === 'cancelled') {
+            job.status = 'cancelled';
+            job.error = formatDockerPullError(imageRef, res.stderr, 'cancelled');
+          } else {
+            job.status = 'failed';
+            job.error = formatDockerPullError(imageRef, res.stderr, res.errorReason ?? 'failed');
+          }
+          job.finishedAtMs = Date.now();
+          job.updatedAtMs = job.finishedAtMs;
+          systemLogService.record({
+            level: 'warn',
+            category: 'docker',
+            source: 'dockerService.startPullJob',
+            message: job.error,
+          });
+          return;
+        }
+
+        const overview = await this.getOverview();
+        const [repo, tag] = imageRef.includes(':')
+          ? [imageRef.slice(0, imageRef.lastIndexOf(':')), imageRef.slice(imageRef.lastIndexOf(':') + 1)]
+          : [imageRef, 'latest'];
+        const found = overview.images.find((i) => i.repository === repo && i.tag === tag);
+        job.image = found ?? {
+          id: `sha256:${crypto.randomBytes(6).toString('hex')}`,
+          repository: repo,
+          tag,
+          sizeBytes: 0,
+          createdAt: new Date().toISOString(),
+          inUseCount: 0,
+        };
+        job.status = 'completed';
+        job.progressPct = 100;
+        if (job.layersTotal > 0) {
+          job.layersDone = job.layersTotal;
+        }
+        job.currentStage = 'Imagem baixada e pronta para uso.';
+        job.finishedAtMs = Date.now();
+        job.updatedAtMs = job.finishedAtMs;
+        systemLogService.record({
+          level: 'info',
+          category: 'docker',
+          source: 'dockerService.startPullJob',
+          message: `Imagem Docker "${imageRef}" baixada com sucesso (${Math.round((job.finishedAtMs - job.startedAtMs) / 1000)}s).`,
+        });
+      } catch (err) {
+        job.child = null;
+        job.status = 'failed';
+        job.error =
+          err instanceof Error
+            ? `Erro ao baixar imagem "${imageRef}": ${err.message}`
+            : `Erro inesperado ao baixar imagem "${imageRef}".`;
+        job.finishedAtMs = Date.now();
+        job.updatedAtMs = job.finishedAtMs;
+      }
+    })();
+
+    return serializePullJob(job);
+  },
+
   async pullImage(rawImage: unknown): Promise<DockerImageInfo> {
     const env = await detectDockerEnvironment();
     if (env.driver === 'docker-unavailable') {
@@ -3858,31 +4346,10 @@ export const dockerService = {
     const imageRef = validateImageRef(rawImage);
 
     if (env.driver === 'docker-cli') {
-      const res = await execCmd('docker', ['pull', imageRef], 240000);
+      const res = await runDockerPullStreaming(imageRef);
       if (!res.ok) {
-        const stderr = res.stderr.trim();
-        const lower = stderr.toLowerCase();
-        const repoPart = imageRef.includes(':')
-          ? imageRef.slice(0, imageRef.lastIndexOf(':'))
-          : imageRef;
-        let hint = '';
-
-        if (
-          lower.includes('pull access denied') ||
-          lower.includes('repository does not exist')
-        ) {
-          const suggestions = suggestCuratedRepositoriesForMissing(repoPart);
-          if (suggestions.length > 0) {
-            hint = ` Dica: "${repoPart}" precisa do prefixo do autor no Docker Hub. Tente usar "${suggestions[0]}" ou busque no Catálogo Docker Hub.`;
-          } else if (!repoPart.includes('/')) {
-            hint = ` Dica: "${repoPart}" não é uma imagem oficial raiz do Docker Hub. Imagens da comunidade usam o formato "autor/imagem:tag" (ex.: "jellyfin/jellyfin:latest"). Use a busca do Catálogo Docker Hub.`;
-          }
-        } else if (lower.includes('manifest unknown') || lower.includes('manifest for')) {
-          hint = ` Dica: a tag/versão informada não existe para "${repoPart}". Abra o Catálogo Docker Hub e escolha uma tag válida (como "latest").`;
-        }
-
         throw new DockerValidationError(
-          `Erro ao baixar imagem "${imageRef}": ${stderr}${hint}`,
+          formatDockerPullError(imageRef, res.stderr, res.errorReason ?? 'failed'),
           400
         );
       }
@@ -3947,10 +4414,10 @@ export const dockerService = {
       );
       const prevId = beforeInspect.ok ? beforeInspect.stdout.trim() : '';
 
-      const res = await execCmd('docker', ['pull', imageRef], 240000);
+      const res = await runDockerPullStreaming(imageRef);
       if (!res.ok) {
         throw new DockerValidationError(
-          `Erro ao atualizar imagem "${imageRef}": ${res.stderr.trim()}`,
+          formatDockerPullError(imageRef, res.stderr, res.errorReason ?? 'failed'),
           400
         );
       }

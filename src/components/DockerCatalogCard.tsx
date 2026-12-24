@@ -21,6 +21,7 @@ import type {
   DockerCatalogItem,
   DockerCatalogTagInfo,
   DockerImageInfo,
+  DockerImagePullJob,
 } from '../types/lxc.ts';
 
 interface DockerCatalogCardProps {
@@ -73,6 +74,14 @@ function formatShortDate(iso: string | null | undefined): string {
   });
 }
 
+function formatElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (min > 0) return `${min}m ${String(sec).padStart(2, '0')}s`;
+  return `${sec}s`;
+}
+
 function normalizeLocalRepo(repo: string): string {
   return repo
     .trim()
@@ -108,6 +117,8 @@ export function DockerCatalogCard({
 
   // Pulling state
   const [pullingRef, setPullingRef] = useState<string | null>(null);
+  const [activePullJob, setActivePullJob] = useState<DockerImagePullJob | null>(null);
+  const [isCancellingPull, setIsCancellingPull] = useState(false);
   const [justPulledRef, setJustPulledRef] = useState<string | null>(null);
 
   // Manual registry pull toggle (for private registries / ghcr.io / custom refs)
@@ -116,6 +127,10 @@ export function DockerCatalogCard({
 
   const searchReqIdRef = useRef(0);
   const tagsReqIdRef = useRef(0);
+  const onImagePulledRef = useRef(onImagePulled);
+  const onErrorRef = useRef(onError);
+  onImagePulledRef.current = onImagePulled;
+  onErrorRef.current = onError;
 
   // Map of locally cached tags per normalized repository name
   const localTagsByRepo = useMemo(() => {
@@ -259,23 +274,113 @@ export function DockerCatalogCard({
     void loadTagsForRepo(item.repository, '', item.recommendedTag);
   };
 
+  // Resume any in-progress Docker pull job on mount
+  useEffect(() => {
+    let cancelled = false;
+    void lxcClient
+      .listDockerPullJobs()
+      .then((jobs) => {
+        if (cancelled) return;
+        const running = jobs.find((j) => j.status === 'running');
+        if (running) {
+          setActivePullJob(running);
+          setPullingRef(running.imageRef);
+        }
+      })
+      .catch(() => {
+        // Ignore if user only has partial view
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Poll active background pull job until it finishes
+  useEffect(() => {
+    if (!activePullJob || activePullJob.status !== 'running') return;
+    let stopped = false;
+    const jobId = activePullJob.id;
+
+    const poll = async () => {
+      try {
+        const latest = await lxcClient.getDockerPullJob(jobId);
+        if (stopped) return;
+        setActivePullJob(latest);
+
+        if (latest.status === 'completed') {
+          setPullingRef(null);
+          setIsCancellingPull(false);
+          if (latest.image) {
+            const finalRef =
+              latest.image.repository !== '<none>' && latest.image.tag !== '<none>'
+                ? `${latest.image.repository}:${latest.image.tag}`
+                : latest.imageRef;
+            setJustPulledRef(finalRef);
+            onImagePulledRef.current(latest.image);
+          }
+          setActivePullJob(null);
+        } else if (latest.status === 'failed' || latest.status === 'cancelled') {
+          setPullingRef(null);
+          setIsCancellingPull(false);
+          if (latest.error) {
+            onErrorRef.current?.(latest.error);
+          }
+          setActivePullJob(null);
+        }
+      } catch {
+        // Transient network hiccup — keep polling on next tick
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 1200);
+
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [activePullJob?.id, activePullJob?.status]);
+
   const executePull = async (imageRef: string) => {
     const trimmed = imageRef.trim();
     if (!trimmed || !canManage || pullingRef) return;
     setPullingRef(trimmed);
     setJustPulledRef(null);
+    setIsCancellingPull(false);
     try {
-      const pulled = await lxcClient.pullDockerImage(trimmed);
-      const finalRef =
-        pulled.repository !== '<none>' && pulled.tag !== '<none>'
-          ? `${pulled.repository}:${pulled.tag}`
-          : trimmed;
-      setJustPulledRef(finalRef);
-      onImagePulled(pulled);
+      const job = await lxcClient.startDockerPullJob(trimmed);
+      if (job.status === 'completed') {
+        setPullingRef(null);
+        if (job.image) {
+          const finalRef =
+            job.image.repository !== '<none>' && job.image.tag !== '<none>'
+              ? `${job.image.repository}:${job.image.tag}`
+              : trimmed;
+          setJustPulledRef(finalRef);
+          onImagePulled(job.image);
+        }
+        return;
+      }
+      if (job.status === 'failed') {
+        setPullingRef(null);
+        onError?.(job.error || `Erro ao baixar imagem "${trimmed}".`);
+        return;
+      }
+      setActivePullJob(job);
     } catch (err) {
-      onError?.(err instanceof Error ? err.message : `Erro ao baixar imagem "${trimmed}".`);
-    } finally {
       setPullingRef(null);
+      onError?.(err instanceof Error ? err.message : `Erro ao baixar imagem "${trimmed}".`);
+    }
+  };
+
+  const handleCancelActivePull = async () => {
+    if (!activePullJob || activePullJob.status !== 'running' || isCancellingPull) return;
+    setIsCancellingPull(true);
+    try {
+      await lxcClient.cancelDockerPullJob(activePullJob.id);
+    } catch {
+      // Polling will reconcile final state
     }
   };
 
@@ -355,6 +460,59 @@ export function DockerCatalogCard({
           <span>Buscar no Docker Hub</span>
         </button>
       </form>
+
+      {/* Active Streaming Pull Progress Banner */}
+      {activePullJob && activePullJob.status === 'running' && (
+        <div className="p-3.5 bg-sky-50/80 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800/80 rounded-lg space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Loader2 className="w-4 h-4 text-sky-600 dark:text-sky-400 animate-spin shrink-0" />
+              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                Baixando <span className="font-mono">{activePullJob.imageRef}</span>
+              </span>
+              {activePullJob.progressPct !== null && (
+                <span className="font-mono tabular-nums text-xs font-medium text-sky-700 dark:text-sky-300 shrink-0">
+                  {activePullJob.progressPct}%
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                {formatElapsed(activePullJob.elapsedMs)}
+              </span>
+              {canManage && (
+                <button
+                  type="button"
+                  disabled={isCancellingPull}
+                  onClick={() => void handleCancelActivePull()}
+                  className="px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/60 border border-rose-200 dark:border-rose-800 rounded transition-colors disabled:opacity-50"
+                >
+                  {isCancellingPull ? 'Cancelando...' : 'Cancelar'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="h-1.5 w-full bg-sky-100 dark:bg-slate-800 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-sky-600 dark:bg-sky-500 transition-all duration-300"
+              style={{
+                width: `${Math.max(4, activePullJob.progressPct ?? 12)}%`,
+              }}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+            <span>{activePullJob.currentStage}</span>
+            {activePullJob.lastLine && (
+              <span className="font-mono text-slate-500 dark:text-slate-400 truncate max-w-full sm:max-w-[60%]">
+                {activePullJob.lastLine}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Optional Manual Pull Bar (for ghcr.io, lscr.io, private registries) */}
       {isManualOpen && canManage && (

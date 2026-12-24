@@ -38,6 +38,7 @@ import type {
   DockerContainer,
   DockerDaemonConfig,
   DockerImageInfo,
+  DockerImagePullJob,
   DockerImageUpdateResult,
   DockerNetworkInfo,
   DockerOverviewResponse,
@@ -850,6 +851,37 @@ export const lxcClient = {
       body: JSON.stringify({ image }),
     });
     return data.image;
+  },
+
+  async startDockerPullJob(image: string): Promise<DockerImagePullJob> {
+    const data = await requestJson<{ job: DockerImagePullJob }>('/api/docker/images/pull-jobs', {
+      method: 'POST',
+      body: JSON.stringify({ image }),
+    });
+    return data.job;
+  },
+
+  async listDockerPullJobs(): Promise<DockerImagePullJob[]> {
+    const data = await requestJson<{ jobs: DockerImagePullJob[] }>('/api/docker/images/pull-jobs');
+    return data.jobs;
+  },
+
+  async getDockerPullJob(id: string): Promise<DockerImagePullJob> {
+    const data = await requestJson<{ job: DockerImagePullJob }>(
+      `/api/docker/images/pull-jobs/${encodeURIComponent(id)}`,
+      undefined,
+      false,
+      true
+    );
+    return data.job;
+  },
+
+  async cancelDockerPullJob(id: string): Promise<DockerImagePullJob> {
+    const data = await requestJson<{ job: DockerImagePullJob }>(
+      `/api/docker/images/pull-jobs/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    );
+    return data.job;
   },
 
   async removeDockerImage(id: string): Promise<void> {

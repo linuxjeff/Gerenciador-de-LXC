@@ -914,6 +914,25 @@ export interface DockerImageInfo {
   inUseCount: number;
 }
 
+export type DockerPullJobStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface DockerImagePullJob {
+  id: string;
+  imageRef: string;
+  status: DockerPullJobStatus;
+  progressPct: number | null;
+  layersTotal: number;
+  layersDone: number;
+  currentStage: string;
+  lastLine: string;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+  elapsedMs: number;
+  image: DockerImageInfo | null;
+  error: string | null;
+}
+
 export type DockerCatalogCategory =
   | 'all'
   | 'media'
