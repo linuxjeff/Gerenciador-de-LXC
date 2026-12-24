@@ -884,6 +884,7 @@ async function startServer() {
     async (req, res) => {
       try {
         const updated = await lxcService.startContainer(req.params.name);
+        firewallService.schedulePostStartSync(req.params.name);
         res.json({ container: updated });
       } catch (error) {
         if (error instanceof LxcValidationError) {
@@ -924,6 +925,7 @@ async function startServer() {
     async (req, res) => {
       try {
         const updated = await lxcService.restartContainer(req.params.name);
+        firewallService.schedulePostStartSync(req.params.name);
         res.json({ container: updated });
       } catch (error) {
         if (error instanceof LxcValidationError) {
@@ -1704,6 +1706,54 @@ async function startServer() {
       } catch (error) {
         const message =
           error instanceof Error ? error.message : 'Erro ao sincronizar regras com o iptables.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.get(
+    '/api/firewall/diagnostics',
+    requireAuth,
+    requirePermission('firewallView'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const diag = await firewallService.getDiagnostics(req.authUser!.allowedContainers);
+        res.json(diag);
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao consultar diagnóstico do firewall.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/firewall/probe',
+    requireAuth,
+    requirePermission('firewallView'),
+    async (req: AuthenticatedRequest, res) => {
+      const containerName =
+        typeof req.body?.containerName === 'string' ? req.body.containerName.trim() : '';
+      if (!containerName || !canAccessContainer(req.authUser!, containerName)) {
+        res.status(403).json({
+          error: 'Sua conta não tem permissão para testar o firewall deste contêiner.',
+        });
+        return;
+      }
+      try {
+        const result = await firewallService.probePort({
+          containerName,
+          protocol: req.body?.protocol,
+          port: Number(req.body?.port),
+        });
+        res.json(result);
+      } catch (error) {
+        if (error instanceof FirewallValidationError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao executar teste de bloqueio de porta.';
         res.status(500).json({ error: message });
       }
     }
@@ -3808,6 +3858,7 @@ async function startServer() {
   mdnsService.start(activePort, initialProtocol);
   void lxcService.ensureHostLoopSupport();
   void firewallService.syncAll();
+  firewallService.startReconciler();
   lxcCatalogService.startScheduler();
   backupService.startScheduler();
   const mdns = mdnsService.getStatus();
@@ -3837,6 +3888,7 @@ async function startServer() {
     authService.stopSessionSweeper();
     unsubscribeSessionTerminated();
     unsubscribePolicyUpdated();
+    firewallService.stopReconciler();
     lxcCatalogService.stopScheduler();
     backupService.stopScheduler();
     mdnsService.stop();

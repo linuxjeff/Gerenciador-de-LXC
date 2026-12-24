@@ -526,6 +526,80 @@ export interface UpdateFirewallRulePayload {
   enabled?: boolean;
 }
 
+export type FirewallEffectiveStatus =
+  | 'enforced'
+  | 'partial'
+  | 'inactive'
+  | 'stopped'
+  | 'sandbox';
+
+export interface FirewallContainerDiagnostic {
+  containerName: string;
+  state: string;
+  ipv4: string | null;
+  pid: number | null;
+  netType: string;
+  bridge: string | null;
+  vethInterface: string | null;
+  inboundPolicy: FirewallDefaultPolicy;
+  outboundPolicy: FirewallDefaultPolicy;
+  activeRulesCount: number;
+  hostFilterActive: boolean;
+  hostBlockedPackets: number;
+  hostBlockedBytes: number;
+  netnsIpv4Active: boolean;
+  netnsIpv6Active: boolean;
+  netnsBlockedPackets: number;
+  netnsBlockedBytes: number;
+  totalBlockedPackets: number;
+  effectiveStatus: FirewallEffectiveStatus;
+  warnings: string[];
+}
+
+export interface FirewallDiagnosticsResponse {
+  driver: LxcDriverMode;
+  iptablesAvailable: boolean;
+  ip6tablesAvailable: boolean;
+  nsenterAvailable: boolean;
+  brNetfilterLoaded: boolean;
+  bridgeNfCallIptables: boolean;
+  bridgeNfCallIp6tables: boolean;
+  ipForwardEnabled: boolean;
+  hostForwardChainAtTop: boolean;
+  hostInputChainHooked: boolean;
+  hostOutputChainHooked: boolean;
+  lastSyncAt: string | null;
+  lastSyncError: string | null;
+  containers: FirewallContainerDiagnostic[];
+}
+
+export interface FirewallProbePayload {
+  containerName: string;
+  protocol: 'tcp' | 'udp';
+  port: number;
+}
+
+export type FirewallProbeVerdict =
+  | 'blocked'
+  | 'allowed'
+  | 'closed_not_blocked'
+  | 'unreachable'
+  | 'sandbox';
+
+export interface FirewallProbeResult {
+  containerName: string;
+  targetIp: string | null;
+  protocol: 'tcp' | 'udp';
+  port: number;
+  verdict: FirewallProbeVerdict;
+  blockedPacketsDelta: number;
+  hostBlockedDelta: number;
+  netnsBlockedDelta: number;
+  durationMs: number;
+  summary: string;
+  detail: string;
+}
+
 export type UfwAction = 'allow' | 'deny' | 'reject' | 'limit';
 export type UfwDirection = 'in' | 'out' | 'route';
 export type UfwProtocol = 'any' | 'tcp' | 'udp';

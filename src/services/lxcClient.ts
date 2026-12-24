@@ -45,6 +45,9 @@ import type {
   FileTargetKind,
   FileUploadResult,
   FirewallDefaultPolicy,
+  FirewallDiagnosticsResponse,
+  FirewallProbePayload,
+  FirewallProbeResult,
   FirewallRule,
   FirewallStateResponse,
   GenerateSelfSignedTlsPayload,
@@ -415,6 +418,17 @@ export const lxcClient = {
   syncFirewall(): Promise<{ applied: boolean; error: string | null }> {
     return requestJson<{ applied: boolean; error: string | null }>('/api/firewall/sync', {
       method: 'POST',
+    });
+  },
+
+  getFirewallDiagnostics(): Promise<FirewallDiagnosticsResponse> {
+    return requestJson<FirewallDiagnosticsResponse>('/api/firewall/diagnostics');
+  },
+
+  probeFirewallPort(payload: FirewallProbePayload): Promise<FirewallProbeResult> {
+    return requestJson<FirewallProbeResult>('/api/firewall/probe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 

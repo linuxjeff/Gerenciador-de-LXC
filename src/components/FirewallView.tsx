@@ -1,4 +1,6 @@
 import {
+  Activity,
+  AlertTriangle,
   ArrowDownLeft,
   ArrowLeftRight,
   ArrowUpRight,
@@ -7,6 +9,7 @@ import {
   ChevronUp,
   Copy,
   Edit3,
+  Play,
   Plus,
   RefreshCw,
   Shield,
@@ -24,7 +27,9 @@ import type {
   ContainerFirewallPolicy,
   FirewallAction,
   FirewallDefaultPolicy,
+  FirewallDiagnosticsResponse,
   FirewallDirection,
+  FirewallProbeResult,
   FirewallProtocol,
   FirewallRule,
   FirewallStateResponse,
@@ -61,6 +66,7 @@ export function FirewallView({ containers, canManage, isGlobalAccess }: Firewall
     isGlobalAccess ? 'ufw' : 'containers'
   );
   const [fwState, setFwState] = useState<FirewallStateResponse | null>(null);
+  const [diagnostics, setDiagnostics] = useState<FirewallDiagnosticsResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -69,6 +75,13 @@ export function FirewallView({ containers, canManage, isGlobalAccess }: Firewall
   const [selectedContainer, setSelectedContainer] = useState<string>('');
   const [showPreview, setShowPreview] = useState(false);
   const [copiedPreview, setCopiedPreview] = useState(false);
+
+  // Active port probe state
+  const [probeProtocol, setProbeProtocol] = useState<'tcp' | 'udp'>('udp');
+  const [probePort, setProbePort] = useState('5353');
+  const [isProbing, setIsProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState<FirewallProbeResult | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
 
   // Rule modal state
   const [modalMode, setModalMode] = useState<'create' | 'edit' | null>(null);
@@ -94,8 +107,14 @@ export function FirewallView({ containers, canManage, isGlobalAccess }: Firewall
     setIsLoading(true);
     setErrorMessage(null);
     try {
-      const data = await lxcClient.getFirewallState();
+      const [data, diag] = await Promise.all([
+        lxcClient.getFirewallState(),
+        lxcClient.getFirewallDiagnostics().catch(() => null),
+      ]);
       setFwState(data);
+      if (diag) {
+        setDiagnostics(diag);
+      }
     } catch (error) {
       setErrorMessage(
         error instanceof Error ? error.message : 'Não foi possível carregar o firewall.'
@@ -160,6 +179,16 @@ export function FirewallView({ containers, canManage, isGlobalAccess }: Firewall
     if (!selectedContainer) return allRules;
     return allRules.filter((r) => r.containerName === selectedContainer);
   }, [fwState, selectedContainer]);
+
+  const activeContainerDiag = useMemo(
+    () => diagnostics?.containers.find((d) => d.containerName === selectedContainer) ?? null,
+    [diagnostics, selectedContainer]
+  );
+
+  useEffect(() => {
+    setProbeResult(null);
+    setProbeError(null);
+  }, [selectedContainer]);
 
   const openCreateModal = (preset?: {
     direction?: FirewallDirection;
@@ -360,6 +389,62 @@ export function FirewallView({ containers, canManage, isGlobalAccess }: Firewall
     if (ok) {
       setCopiedPreview(true);
       setTimeout(() => setCopiedPreview(false), 1800);
+    }
+  };
+
+  const handleRunPortProbe = async (event?: FormEvent<HTMLFormElement>) => {
+    event?.preventDefault();
+    if (!selectedContainer) return;
+    const parsedPort = Number(probePort.trim());
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      setProbeError('Informe uma porta válida entre 1 e 65535.');
+      return;
+    }
+
+    setIsProbing(true);
+    setProbeError(null);
+    setProbeResult(null);
+    try {
+      const result = await lxcClient.probeFirewallPort({
+        containerName: selectedContainer,
+        protocol: probeProtocol,
+        port: parsedPort,
+      });
+      setProbeResult(result);
+      const diag = await lxcClient.getFirewallDiagnostics().catch(() => null);
+      if (diag) setDiagnostics(diag);
+    } catch (error) {
+      setProbeError(
+        error instanceof Error ? error.message : 'Falha ao testar a porta do contêiner.'
+      );
+    } finally {
+      setIsProbing(false);
+    }
+  };
+
+  const handleBlockOutboundMdns = async () => {
+    if (!selectedContainer || !canManage) return;
+    setErrorMessage(null);
+    setFeedbackMessage(null);
+    try {
+      await lxcClient.createFirewallRule({
+        containerName: selectedContainer,
+        direction: 'OUT',
+        protocol: 'udp',
+        action: 'DROP',
+        port: '5353',
+        remoteCidr: '0.0.0.0/0',
+        comment: 'Bloquear anúncios mDNS (UDP 5353)',
+        enabled: true,
+      });
+      setFeedbackMessage(
+        `Saída UDP 5353 (mDNS) bloqueada em "${selectedContainer}". Anúncios e consultas mDNS estão barrados em IPv4 e IPv6.`
+      );
+      await loadFirewall();
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : 'Erro ao criar regra de bloqueio de saída mDNS.'
+      );
     }
   };
 
@@ -855,6 +940,261 @@ export function FirewallView({ containers, canManage, isGlobalAccess }: Firewall
               </div>
             )}
           </section>
+
+          {/* Kernel Verification & Live Port Block Test */}
+          {activeContainerObj && (
+            <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <Activity className="w-4 h-4 mt-0.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                  <div>
+                    <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Verificação real no kernel —{' '}
+                      <span className="font-mono">{activeContainerObj.name}</span>
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      Confere em tempo real o bloqueio na bridge (br_netfilter), no host e no namespace
+                      interno do contêiner (IPv4 + IPv6, inclusive multicast/mDNS).
+                    </p>
+                  </div>
+                </div>
+
+                {activeContainerDiag && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border shrink-0 ${
+                      activeContainerDiag.effectiveStatus === 'enforced'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                        : activeContainerDiag.effectiveStatus === 'partial'
+                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                          : 'bg-slate-100 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {activeContainerDiag.effectiveStatus === 'enforced'
+                      ? 'Bloqueio ativo (Host + NetNS)'
+                      : activeContainerDiag.effectiveStatus === 'partial'
+                        ? 'Aplicação parcial (sincronize)'
+                        : activeContainerDiag.effectiveStatus === 'stopped'
+                          ? 'Contêiner parado'
+                          : activeContainerDiag.effectiveStatus === 'sandbox'
+                            ? 'Modo preview (sandbox)'
+                            : 'Sem restrições ativas'}
+                  </span>
+                )}
+              </div>
+
+              {diagnostics && activeContainerDiag && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Bridge (br_netfilter)
+                    </div>
+                    <div className="mt-1 font-mono font-medium text-slate-900 dark:text-slate-100">
+                      {diagnostics.bridgeNfCallIptables ? 'Ativo (IPv4' : 'Inativo'}
+                      {diagnostics.bridgeNfCallIptables
+                        ? diagnostics.bridgeNfCallIp6tables
+                          ? ' + IPv6)'
+                          : ')'
+                        : ''}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {activeContainerDiag.netType}
+                      {activeContainerDiag.bridge ? ` · ${activeContainerDiag.bridge}` : ''}
+                      {activeContainerDiag.vethInterface
+                        ? ` (${activeContainerDiag.vethInterface})`
+                        : ''}
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Host (FORWARD / IN / OUT)
+                    </div>
+                    <div className="mt-1 font-mono font-medium text-slate-900 dark:text-slate-100">
+                      {diagnostics.hostForwardChainAtTop
+                        ? 'Posição #1 na FORWARD'
+                        : diagnostics.iptablesAvailable
+                          ? 'Fora do topo (sincronize)'
+                          : 'Indisponível'}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                      Host IN/OUT:{' '}
+                      {diagnostics.hostInputChainHooked && diagnostics.hostOutputChainHooked
+                        ? 'ativos'
+                        : 'inativos'}
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Namespace interno (NetNS)
+                    </div>
+                    <div className="mt-1 font-mono font-medium text-slate-900 dark:text-slate-100">
+                      {activeContainerDiag.netnsIpv4Active
+                        ? activeContainerDiag.netnsIpv6Active
+                          ? 'Ativo (IPv4 + IPv6)'
+                          : 'Ativo (IPv4)'
+                        : 'Inativo'}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                      PID: {activeContainerDiag.pid ?? '—'}
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Pacotes bloqueados (DROP/REJECT)
+                    </div>
+                    <div className="mt-1 font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                      {activeContainerDiag.totalBlockedPackets.toLocaleString('pt-BR')} pkts
+                    </div>
+                    <div className="mt-0.5 font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                      Host: {activeContainerDiag.hostBlockedPackets} · NetNS:{' '}
+                      {activeContainerDiag.netnsBlockedPackets}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeContainerDiag && activeContainerDiag.warnings.length > 0 && (
+                <div className="p-3 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/70 space-y-2">
+                  {activeContainerDiag.warnings.map((warn, idx) => (
+                    <div
+                      key={idx}
+                      className="flex items-start gap-2 text-xs text-amber-800 dark:text-amber-200"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                      <span>{warn}</span>
+                    </div>
+                  ))}
+                  {canManage &&
+                    activePolicy.inboundPolicy === 'DROP' &&
+                    activePolicy.outboundPolicy === 'ACCEPT' &&
+                    !containerRules.some(
+                      (r) =>
+                        r.enabled &&
+                        r.direction === 'OUT' &&
+                        r.protocol === 'udp' &&
+                        r.port === '5353' &&
+                        r.action !== 'ACCEPT'
+                    ) && (
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleBlockOutboundMdns()}
+                          className="px-2.5 py-1 text-xs font-medium text-amber-900 dark:text-amber-100 bg-amber-100 dark:bg-amber-900/60 hover:bg-amber-200 dark:hover:bg-amber-900 border border-amber-300 dark:border-amber-700 rounded-md transition-colors"
+                        >
+                          + Bloquear também anúncios mDNS de saída (OUT UDP 5353)
+                        </button>
+                      </div>
+                    )}
+                </div>
+              )}
+
+              {/* Active Port Probe Form */}
+              <form
+                onSubmit={(e) => void handleRunPortProbe(e)}
+                className="pt-3 border-t border-slate-100 dark:border-slate-800/80 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Testar bloqueio real de uma porta em{' '}
+                    <span className="font-mono">{activeContainerObj.name}</span>:
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProbeProtocol('udp');
+                        setProbePort('5353');
+                      }}
+                      className="px-2 py-0.5 font-mono text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded"
+                    >
+                      UDP 5353 (mDNS)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProbeProtocol('tcp');
+                        setProbePort('80');
+                      }}
+                      className="px-2 py-0.5 font-mono text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded"
+                    >
+                      TCP 80
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProbeProtocol('tcp');
+                        setProbePort('445');
+                      }}
+                      className="px-2 py-0.5 font-mono text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded"
+                    >
+                      TCP 445
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Protocolo do teste"
+                    value={probeProtocol}
+                    onChange={(e) => setProbeProtocol(e.target.value as 'tcp' | 'udp')}
+                    className="px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="udp">UDP</option>
+                    <option value="tcp">TCP</option>
+                  </select>
+
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    aria-label="Porta do teste"
+                    value={probePort}
+                    onChange={(e) => setProbePort(e.target.value)}
+                    placeholder="Porta (ex: 5353)"
+                    className="w-32 px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  />
+
+                  <button
+                    type="submit"
+                    disabled={isProbing || activeContainerObj.state !== 'RUNNING'}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors disabled:opacity-50"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>{isProbing ? 'Testando no kernel...' : 'Testar porta agora'}</span>
+                  </button>
+                </div>
+
+                {probeError && (
+                  <div className="px-3 py-2 text-xs text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 rounded-lg">
+                    {probeError}
+                  </div>
+                )}
+
+                {probeResult && (
+                  <div
+                    className={`p-3 rounded-lg border text-xs space-y-1 ${
+                      probeResult.verdict === 'blocked'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-100'
+                        : probeResult.verdict === 'allowed'
+                          ? 'bg-sky-50 dark:bg-sky-950/40 border-sky-200 dark:border-sky-800 text-sky-900 dark:text-sky-100'
+                          : probeResult.verdict === 'closed_not_blocked'
+                            ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-100'
+                            : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold">
+                      <span>{probeResult.summary}</span>
+                      <span className="font-mono text-[11px] opacity-80">
+                        {probeResult.durationMs} ms
+                      </span>
+                    </div>
+                    <p className="opacity-90 leading-relaxed">{probeResult.detail}</p>
+                  </div>
+                )}
+              </form>
+            </section>
+          )}
 
           {/* Collapsible iptables Preview */}
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">

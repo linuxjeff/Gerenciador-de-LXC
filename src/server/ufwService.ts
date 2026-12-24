@@ -16,6 +16,7 @@ import type {
   UfwRule,
   UfwStatusResponse,
 } from '../types/lxc.ts';
+import { firewallService } from './firewallService.ts';
 import { tlsService } from './tlsService.ts';
 
 const execFileAsync = promisify(execFile);
@@ -985,6 +986,7 @@ export const ufwService = {
       } else {
         await execUfw(['disable']);
       }
+      void firewallService.syncAll();
       return this.getStatus();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Falha ao alternar o estado do UFW.';
@@ -1160,6 +1162,7 @@ export const ufwService = {
 
     try {
       await execUfw(['reload']);
+      void firewallService.syncAll();
       return this.getStatus();
     } catch (err) {
       const e = err as { stderr?: string; stdout?: string; message?: string };
@@ -1188,6 +1191,7 @@ export const ufwService = {
 
     try {
       await execUfw(['--force', 'reset']);
+      void firewallService.syncAll();
       return this.getStatus();
     } catch (err) {
       const e = err as { stderr?: string; stdout?: string; message?: string };
