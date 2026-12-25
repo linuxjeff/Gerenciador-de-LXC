@@ -448,6 +448,19 @@ export const systemLogService = {
         '--format',
         '{{.ServerVersion}} | {{.DockerRootDir}}',
       ]),
+      runDiagCommand('Serviço Avahi (mDNS)', 'systemctl', ['is-active', 'avahi-daemon.service']),
+      runDiagCommand('Resolução mDNS (avahi-resolve)', 'avahi-resolve', [
+        '-4',
+        '-n',
+        (process.env.LXC_MDNS_HOSTNAME || 'gerenciador-lxc.local').trim().toLowerCase(),
+      ]),
+      runDiagCommand('Logs do Avahi (journalctl)', 'journalctl', [
+        '-u',
+        'avahi-daemon',
+        '-n',
+        '25',
+        '--no-pager',
+      ]),
     ];
 
     const commands = await Promise.all(commandsToRun);

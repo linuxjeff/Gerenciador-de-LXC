@@ -370,24 +370,31 @@ function sanitizeSanList(commonName: string, rawSans?: unknown): string[] {
   return Array.from(result);
 }
 
-function syncAvahiServiceProtocol(httpsEnabled: boolean, activePort: number): void {
+function syncAvahiServiceProtocol(
+  httpsEnabled: boolean,
+  activePort: number,
+  forceReload = true
+): void {
   if (!isRunningAsRoot()) return;
   const avahiDir = '/etc/avahi';
   const avahiServicesDir = '/etc/avahi/services';
   const avahiFile = `${avahiServicesDir}/gerenciador-lxc.service`;
   if (!fs.existsSync(avahiServicesDir)) return;
   try {
+    let changed = false;
+
     // Always guarantee /etc/avahi and /etc/avahi/services remain world-readable/traversable (0755)
     // so the unprivileged `avahi` daemon user can load service XML definitions.
-    try {
-      fs.chmodSync(avahiDir, 0o755);
-    } catch {
-      // ignore
-    }
-    try {
-      fs.chmodSync(avahiServicesDir, 0o755);
-    } catch {
-      // ignore
+    for (const dirPath of [avahiDir, avahiServicesDir]) {
+      try {
+        const mode = fs.statSync(dirPath).mode & 0o777;
+        if (mode !== 0o755) {
+          fs.chmodSync(dirPath, 0o755);
+          changed = true;
+        }
+      } catch {
+        // ignore
+      }
     }
 
     const serviceType = httpsEnabled ? '_https._tcp' : '_http._tcp';
@@ -407,12 +414,21 @@ function syncAvahiServiceProtocol(httpsEnabled: boolean, activePort: number): vo
     const previous = fs.existsSync(avahiFile) ? fs.readFileSync(avahiFile, 'utf-8') : null;
     if (previous !== xml) {
       atomicWriteFile(avahiFile, xml, 0o644, 0o755);
+      changed = true;
     } else {
       try {
-        fs.chmodSync(avahiFile, 0o644);
+        const fileMode = fs.statSync(avahiFile).mode & 0o777;
+        if (fileMode !== 0o644) {
+          fs.chmodSync(avahiFile, 0o644);
+          changed = true;
+        }
       } catch {
         // ignore
       }
+    }
+
+    if (!changed && !forceReload) {
+      return;
     }
 
     void (async () => {
@@ -461,8 +477,8 @@ class TlsCertificateService {
     return this.liveProtocol;
   }
 
-  syncAvahiRuntime(httpsEnabled: boolean, activePort: number): void {
-    syncAvahiServiceProtocol(httpsEnabled, activePort);
+  syncAvahiRuntime(httpsEnabled: boolean, activePort: number, forceReload = false): void {
+    syncAvahiServiceProtocol(httpsEnabled, activePort, forceReload);
   }
 
   private getFilePaths(): {

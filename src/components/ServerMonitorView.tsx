@@ -2,7 +2,9 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal as XTerm } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import {
+  AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
   Eraser,
   FolderUp,
@@ -11,12 +13,15 @@ import {
   Minimize2,
   Radio,
   RotateCw,
+  Stethoscope,
   Terminal as TerminalIcon,
   WifiOff,
+  Wrench,
+  XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
-import type { HostMetricsResponse } from '../types/lxc.ts';
+import type { HostMdnsDiagnosticsResponse, HostMetricsResponse } from '../types/lxc.ts';
 import { copyToClipboard } from '../utils/clipboard.ts';
 
 interface ServerMonitorViewProps {
@@ -26,6 +31,7 @@ interface ServerMonitorViewProps {
   pollIntervalMs: number;
   canHostTerminal: boolean;
   canOpenFiles: boolean;
+  canRepairMdns?: boolean;
   onChangePollInterval: (ms: number) => void;
   onRefresh: () => void;
   onOpenHostFiles: () => void;
@@ -196,6 +202,7 @@ export function ServerMonitorView({
   pollIntervalMs,
   canHostTerminal,
   canOpenFiles,
+  canRepairMdns = false,
   onChangePollInterval,
   onRefresh,
   onOpenHostFiles,
@@ -208,6 +215,11 @@ export function ServerMonitorView({
   const [isExpandedTerm, setIsExpandedTerm] = useState(false);
   const [copiedSsh, setCopiedSsh] = useState(false);
   const [copiedMdns, setCopiedMdns] = useState(false);
+  const [mdnsDiag, setMdnsDiag] = useState<HostMdnsDiagnosticsResponse | null>(null);
+  const [mdnsDiagLoading, setMdnsDiagLoading] = useState(false);
+  const [mdnsRepairLoading, setMdnsRepairLoading] = useState(false);
+  const [mdnsDiagError, setMdnsDiagError] = useState<string | null>(null);
+  const [copiedMdnsDiag, setCopiedMdnsDiag] = useState(false);
 
   const terminalContainerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<XTerm | null>(null);
@@ -448,6 +460,66 @@ export function ServerMonitorView({
     }
   };
 
+  const handleDiagnoseMdns = async () => {
+    setMdnsDiagLoading(true);
+    setMdnsDiagError(null);
+    try {
+      const result = await lxcClient.diagnoseMdns();
+      setMdnsDiag(result);
+    } catch (err) {
+      setMdnsDiagError(
+        err instanceof Error ? err.message : 'Falha ao executar diagnóstico mDNS.'
+      );
+    } finally {
+      setMdnsDiagLoading(false);
+    }
+  };
+
+  const handleRepairMdns = async () => {
+    setMdnsRepairLoading(true);
+    setMdnsDiagError(null);
+    try {
+      const result = await lxcClient.repairMdns();
+      setMdnsDiag(result);
+      onRefresh();
+    } catch (err) {
+      setMdnsDiagError(
+        err instanceof Error ? err.message : 'Falha ao reparar mDNS.'
+      );
+    } finally {
+      setMdnsRepairLoading(false);
+    }
+  };
+
+  const handleCopyMdnsDiag = async () => {
+    if (!mdnsDiag) return;
+    const lines = [
+      `=== DIAGNÓSTICO mDNS (${mdnsDiag.checkedAt}) ===`,
+      `URL: ${mdnsDiag.url} (protocolo=${mdnsDiag.protocol}, porta=${mdnsDiag.port})`,
+      `Host/IP LAN: ${mdnsDiag.detectedIp ?? 'n/a'} (${mdnsDiag.detectedIface ?? 'n/a'})`,
+      `Modo: ${mdnsDiag.mode} · ativo=${mdnsDiag.active} · confirmado=${mdnsDiag.established} · PID=${mdnsDiag.avahiPid ?? 'n/a'}`,
+      `avahi-daemon: ${mdnsDiag.avahiDaemonStatus}`,
+      `avahi-resolve: ${mdnsDiag.resolvedIp ?? 'falhou'} (${mdnsDiag.resolveOutput ?? '-'})`,
+      `UFW: ativo=${mdnsDiag.ufwActive ?? 'n/a'} · 5353/UDP=${mdnsDiag.ufwAllowsMdns ?? 'n/a'}`,
+      `TLS cobre mDNS: ${mdnsDiag.tlsCoversMdns ?? 'n/a'}`,
+      `Resumo: ${mdnsDiag.summary}`,
+      '',
+      '--- Verificações ---',
+      ...mdnsDiag.checks.map((c) => `[${c.status.toUpperCase()}] ${c.label}: ${c.detail}`),
+      ...(mdnsDiag.udp5353Listeners.length > 0
+        ? ['', '--- UDP 5353 ---', ...mdnsDiag.udp5353Listeners]
+        : []),
+      ...(mdnsDiag.avahiJournalTail.length > 0
+        ? ['', '--- Logs avahi-daemon ---', ...mdnsDiag.avahiJournalTail]
+        : []),
+    ];
+    const ok = await copyToClipboard(lines.join('\n'));
+    if (ok) {
+      setCopiedMdnsDiag(true);
+      setTimeout(() => setCopiedMdnsDiag(false), 1800);
+    }
+  };
+
   const rootDisk = metrics?.disks[0] ?? null;
 
   return (
@@ -519,56 +591,148 @@ export function ServerMonitorView({
       </div>
 
       {/* mDNS Access Strip */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-start sm:items-center gap-3 min-w-0">
-          <Globe className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0 mt-0.5 sm:mt-0" />
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
-              <span className="font-medium text-slate-700 dark:text-slate-200">
-                Endereço mDNS na rede local:
-              </span>
-              <a
-                href={mdnsUrl}
-                className="font-mono font-semibold text-sky-700 dark:text-sky-400 hover:underline"
-              >
-                {mdnsUrl}
-              </a>
-              <span aria-hidden="true" className="text-slate-400">
-                ·
-              </span>
-              <span
-                className={
-                  metrics?.mdns?.active
-                    ? 'font-medium text-emerald-700 dark:text-emerald-400'
-                    : 'text-slate-500 dark:text-slate-400'
-                }
-              >
-                {metrics?.mdns?.active
-                  ? metrics.mdns.mode === 'avahi'
-                    ? 'Ativo via Avahi'
-                    : 'Ativo via mDNS nativo'
-                  : 'Em espera (ativo no Debian 13)'}
-              </span>
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
+            <Globe className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0 mt-0.5 sm:mt-0" />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                <span className="font-medium text-slate-700 dark:text-slate-200">
+                  Endereço mDNS na rede local:
+                </span>
+                <a
+                  href={mdnsUrl}
+                  className="font-mono font-semibold text-sky-700 dark:text-sky-400 hover:underline"
+                >
+                  {mdnsUrl}
+                </a>
+                <span aria-hidden="true" className="text-slate-400">
+                  ·
+                </span>
+                <span
+                  className={
+                    metrics?.mdns?.active
+                      ? 'font-medium text-emerald-700 dark:text-emerald-400'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }
+                >
+                  {metrics?.mdns?.active
+                    ? metrics.mdns.mode === 'avahi'
+                      ? 'Ativo via Avahi'
+                      : 'Ativo via mDNS nativo'
+                    : 'Em espera (ativo no Debian 13)'}
+                </span>
+              </div>
+              {metrics?.mdns?.detail && (
+                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 break-words">
+                  {metrics.mdns.detail}
+                  {mdnsUrl.startsWith('https://')
+                    ? ' Com HTTPS ativo, acesse explicitamente com https:// (HTTP porta 80 desativado) e mantenha UDP 5353 liberado no UFW.'
+                    : ''}
+                </p>
+              )}
             </div>
-            {metrics?.mdns?.detail && (
-              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 break-words">
-                {metrics.mdns.detail}
-                {mdnsUrl.startsWith('https://')
-                  ? ' Com HTTPS ativo, acesse explicitamente com https:// (HTTP porta 80 desativado) e mantenha UDP 5353 liberado no UFW.'
-                  : ''}
-              </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleDiagnoseMdns()}
+              disabled={mdnsDiagLoading || mdnsRepairLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
+            >
+              <Stethoscope className="w-3.5 h-3.5" />
+              <span>{mdnsDiagLoading ? 'Diagnosticando...' : 'Diagnosticar mDNS'}</span>
+            </button>
+            {canRepairMdns && (
+              <button
+                type="button"
+                onClick={() => void handleRepairMdns()}
+                disabled={mdnsDiagLoading || mdnsRepairLoading}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-100 dark:hover:bg-sky-900/60 border border-sky-200 dark:border-sky-800 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
+              >
+                <Wrench className="w-3.5 h-3.5" />
+                <span>{mdnsRepairLoading ? 'Reparando...' : 'Reparar mDNS'}</span>
+              </button>
             )}
+            <button
+              type="button"
+              onClick={() => void handleCopyMdns()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap"
+            >
+              {copiedMdns ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copiedMdns ? 'Endereço copiado' : 'Copiar endereço'}</span>
+            </button>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void handleCopyMdns()}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors self-start sm:self-auto whitespace-nowrap shrink-0"
-        >
-          {copiedMdns ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-          <span>{copiedMdns ? 'Endereço copiado' : 'Copiar endereço'}</span>
-        </button>
+        {mdnsDiagError && (
+          <div className="px-3 py-2 text-xs text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-lg">
+            {mdnsDiagError}
+          </div>
+        )}
+
+        {mdnsDiag && (
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <p className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                {mdnsDiag.summary}
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleCopyMdnsDiag()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-md self-start sm:self-auto whitespace-nowrap"
+              >
+                {copiedMdnsDiag ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                <span>{copiedMdnsDiag ? 'Diagnóstico copiado' : 'Copiar diagnóstico'}</span>
+              </button>
+            </div>
+
+            {mdnsDiag.repairActions && mdnsDiag.repairActions.length > 0 && (
+              <div className="px-3 py-2 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-900 text-[11px] text-sky-900 dark:text-sky-200 space-y-0.5">
+                {mdnsDiag.repairActions.map((act, idx) => (
+                  <p key={idx}>• {act}</p>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {mdnsDiag.checks.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex items-start gap-2 px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950/50 border border-slate-200/80 dark:border-slate-800 text-xs"
+                >
+                  {item.status === 'ok' ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                  ) : item.status === 'warn' ? (
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <XCircle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-800 dark:text-slate-200">
+                      {item.label}
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 break-words">
+                      {item.detail}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {mdnsDiag.avahiJournalTail.length > 0 && (
+              <details className="text-[11px] text-slate-600 dark:text-slate-400">
+                <summary className="cursor-pointer font-medium text-slate-700 dark:text-slate-300 select-none">
+                  Logs recentes do avahi-daemon ({mdnsDiag.avahiJournalTail.length} linhas)
+                </summary>
+                <pre className="mt-1.5 p-2.5 rounded-lg bg-slate-950 text-slate-200 font-mono text-[10px] overflow-x-auto whitespace-pre-wrap">
+                  {mdnsDiag.avahiJournalTail.join('\n')}
+                </pre>
+              </details>
+            )}
+          </div>
+        )}
       </div>
 
       {errorMessage && (

@@ -52,6 +52,7 @@ import type {
   FirewallRule,
   FirewallStateResponse,
   GenerateSelfSignedTlsPayload,
+  HostMdnsDiagnosticsResponse,
   HostMetricsResponse,
   InstallCustomTlsPayload,
   IpPoolOverviewResponse,
@@ -497,6 +498,16 @@ export const lxcClient = {
       false,
       backgroundSync
     );
+  },
+
+  diagnoseMdns(): Promise<HostMdnsDiagnosticsResponse> {
+    return requestJson<HostMdnsDiagnosticsResponse>('/api/host/mdns/diagnose');
+  },
+
+  repairMdns(): Promise<HostMdnsDiagnosticsResponse> {
+    return requestJson<HostMdnsDiagnosticsResponse>('/api/host/mdns/repair', {
+      method: 'POST',
+    });
   },
 
   getDebStatus(): Promise<{ available: boolean; filename: string; sizeBytes: number | null }> {

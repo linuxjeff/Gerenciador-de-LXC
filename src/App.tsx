@@ -1094,6 +1094,9 @@ export default function App() {
                 pollIntervalMs={hostPollMs}
                 canHostTerminal={authUser.permissions.hostTerminal}
                 canOpenFiles={authUser.permissions.filesRead}
+                canRepairMdns={
+                  authUser.permissions.usersManage && authUser.allowedContainers === null
+                }
                 onChangePollInterval={setHostPollMs}
                 onRefresh={() => void loadHostMetrics(false)}
                 onOpenHostFiles={() => {

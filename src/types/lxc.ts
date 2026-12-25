@@ -703,6 +703,41 @@ export interface HostMdnsStatus {
   detail: string;
 }
 
+export interface HostMdnsCheckItem {
+  id: string;
+  label: string;
+  status: 'ok' | 'warn' | 'error';
+  detail: string;
+}
+
+export interface HostMdnsDiagnosticsResponse {
+  checkedAt: string;
+  hostname: string;
+  url: string;
+  protocol: 'http' | 'https';
+  port: number;
+  detectedIp: string | null;
+  detectedIface: string | null;
+  mode: HostMdnsStatus['mode'];
+  active: boolean;
+  established: boolean;
+  avahiPid: number | null;
+  lastAvahiOutput: string | null;
+  lastAvahiError: string | null;
+  avahiDaemonStatus: string;
+  resolvedIp: string | null;
+  resolveOutput: string | null;
+  udp5353Listeners: string[];
+  ufwActive: boolean | null;
+  ufwAllowsMdns: boolean | null;
+  tlsCoversMdns: boolean | null;
+  avahiServiceFile: string | null;
+  avahiJournalTail: string[];
+  checks: HostMdnsCheckItem[];
+  summary: string;
+  repairActions?: string[];
+}
+
 export interface HostMetricsResponse {
   collectedAt: string;
   hostname: string;

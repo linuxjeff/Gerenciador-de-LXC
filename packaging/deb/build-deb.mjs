@@ -426,8 +426,8 @@ if [ "$1" = "configure" ]; then
     echo "Configurando e validando drivers de rede Bridge e Macvlan..."
     python3 /opt/gerenciador-lxc/scripts/setup-network.py --mode install --config /etc/gerenciador-lxc/network-setup.json --report /etc/gerenciador-lxc/network-validation.json || true
   fi
-  if [ -f /etc/default/gerenciador-lxc ] && grep -q '^LXC_MDNS_HOSTNAME=gerenciado-lxc\.local$' /etc/default/gerenciador-lxc; then
-    sed -i 's/^LXC_MDNS_HOSTNAME=gerenciado-lxc\.local$/LXC_MDNS_HOSTNAME=gerenciador-lxc.local/' /etc/default/gerenciador-lxc || true
+  if [ -f /etc/default/gerenciador-lxc ] && grep -q 'gerenciado-lxc\.local' /etc/default/gerenciador-lxc; then
+    sed -i 's/gerenciado-lxc\.local/gerenciador-lxc.local/g' /etc/default/gerenciador-lxc || true
   fi
   if [ -d /etc/avahi ]; then
     chmod 755 /etc/avahi || true
@@ -436,8 +436,13 @@ if [ "$1" = "configure" ]; then
     chmod 755 /etc/avahi/services || true
   fi
   if [ -f /etc/avahi/services/gerenciador-lxc.service ]; then
-    sed -i 's|<host-name>gerenciado-lxc\.local</host-name>|<host-name>gerenciador-lxc.local</host-name>|g' /etc/avahi/services/gerenciador-lxc.service || true
+    sed -i 's/gerenciado-lxc\.local/gerenciador-lxc.local/g' /etc/avahi/services/gerenciador-lxc.service || true
     chmod 644 /etc/avahi/services/gerenciador-lxc.service || true
+  fi
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    if ! ufw status 2>/dev/null | grep -qE '(^|[[:space:]])5353/udp([[:space:]]|$)'; then
+      ufw allow 5353/udp comment 'mDNS Avahi (gerenciador-lxc.local)' >/dev/null 2>&1 || true
+    fi
   fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true

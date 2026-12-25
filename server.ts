@@ -830,6 +830,93 @@ async function startServer() {
     }
   });
 
+  const buildMdnsDiagnosticContext = async () => {
+    const tlsStatus = tlsService.getStatus();
+    let ufwActive: boolean | null = null;
+    let ufwAllowsMdns: boolean | null = null;
+    let ufwAllowsActivePort: boolean | null = null;
+    try {
+      const ufw = await ufwService.getStatus();
+      if (!ufw.sandboxMode && ufw.available) {
+        ufwActive = ufw.active;
+        const allowInRules = ufw.rules.filter(
+          (r) => r.direction === 'in' && (r.action === 'allow' || r.action === 'limit')
+        );
+        ufwAllowsMdns = allowInRules.some(
+          (r) =>
+            (r.protocol === 'udp' || r.protocol === 'any') &&
+            /\b5353\b/.test(r.to)
+        );
+        const portPattern = new RegExp(`\\b${activePort}\\b`);
+        ufwAllowsActivePort = allowInRules.some(
+          (r) =>
+            (r.protocol === 'tcp' || r.protocol === 'any') &&
+            portPattern.test(r.to)
+        );
+      }
+    } catch {
+      // ignore ufw probe error
+    }
+    return {
+      httpsEnabled: tlsStatus.httpsEnabled,
+      tlsCertCommonName: tlsStatus.certificate?.commonName ?? null,
+      tlsCertSans: tlsStatus.certificate?.sans ?? [],
+      ufwActive,
+      ufwAllowsMdns,
+      ufwAllowsActivePort,
+    };
+  };
+
+  app.get(
+    '/api/host/mdns/diagnose',
+    requireAuth,
+    requirePermission('hostView'),
+    async (_req, res) => {
+      try {
+        const ctx = await buildMdnsDiagnosticContext();
+        const diagnostics = await mdnsService.diagnose(ctx);
+        res.json(diagnostics);
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao executar diagnóstico mDNS.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/host/mdns/repair',
+    requireAuth,
+    requireGlobalAdmin,
+    async (_req, res) => {
+      try {
+        const ctx = await buildMdnsDiagnosticContext();
+        const diagnostics = await mdnsService.repair({
+          ...ctx,
+          syncAvahiXml: (httpsEnabled, port, forceReload) =>
+            tlsService.syncAvahiRuntime(httpsEnabled, port, forceReload),
+          allowUfwMdns: async () => {
+            await ufwService.addRule({
+              action: 'allow',
+              direction: 'in',
+              protocol: 'udp',
+              port: '5353',
+              from: 'any',
+              comment: `mDNS Avahi (${mdnsService.getHostname()})`,
+            });
+            return true;
+          },
+          refreshContext: buildMdnsDiagnosticContext,
+        });
+        res.json(diagnostics);
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao reparar configuração mDNS.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
   app.get(
     '/api/containers',
     requireAuth,
