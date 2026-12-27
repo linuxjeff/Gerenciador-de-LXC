@@ -1499,7 +1499,19 @@ export interface TlsMutationResponse {
 
 export type BackupEncryptionMode = 'none' | 'password' | 'server-default';
 
-export type BackupRemoteType = 'none' | 's3' | 'webdav' | 'folder' | 'http';
+export type BackupRemoteType =
+  | 'none'
+  | 'gdrive'
+  | 'onedrive'
+  | 'dropbox'
+  | 'mega'
+  | 's3'
+  | 'webdav'
+  | 'folder'
+  | 'http';
+
+export type GoogleDriveAuthMode = 'oauth' | 'service-account';
+export type MegaRemoteMode = 's4' | 'webdav';
 
 export type BackupScheduleFrequency = 'daily' | 'weekly' | 'interval';
 
@@ -1524,6 +1536,47 @@ export interface BackupInventory {
   localBackupsCount: number;
   localBackupsSizeBytes: number;
   categories: BackupInventoryCategory[];
+}
+
+export interface BackupRemoteGoogleDrivePublic {
+  authMode: GoogleDriveAuthMode;
+  clientId: string;
+  hasClientSecret: boolean;
+  hasRefreshToken: boolean;
+  hasServiceAccountJson: boolean;
+  serviceAccountEmail: string;
+  folderId: string;
+  sharedDriveId: string;
+}
+
+export interface BackupRemoteOneDrivePublic {
+  tenantId: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  hasRefreshToken: boolean;
+  folderPath: string;
+  driveId: string;
+}
+
+export interface BackupRemoteDropboxPublic {
+  appKey: string;
+  hasAppSecret: boolean;
+  hasRefreshToken: boolean;
+  hasAccessToken: boolean;
+  folderPath: string;
+}
+
+export interface BackupRemoteMegaPublic {
+  mode: MegaRemoteMode;
+  s4Region: string;
+  s4Endpoint: string;
+  s4Bucket: string;
+  s4Prefix: string;
+  s4AccessKeyId: string;
+  hasS4SecretAccessKey: boolean;
+  webdavUrl: string;
+  webdavUsername: string;
+  hasWebdavPassword: boolean;
 }
 
 export interface BackupRemoteS3Public {
@@ -1555,6 +1608,10 @@ export interface BackupRemoteHttpPublic {
 export interface BackupRemoteConfigPublic {
   type: BackupRemoteType;
   retentionCount: number;
+  gdrive: BackupRemoteGoogleDrivePublic;
+  onedrive: BackupRemoteOneDrivePublic;
+  dropbox: BackupRemoteDropboxPublic;
+  mega: BackupRemoteMegaPublic;
   s3: BackupRemoteS3Public;
   webdav: BackupRemoteWebDavPublic;
   folder: BackupRemoteFolderPublic;
@@ -1565,6 +1622,52 @@ export interface BackupRemoteConfigPublic {
 export interface UpdateBackupRemoteConfigPayload {
   type: BackupRemoteType;
   retentionCount?: number;
+  gdrive?: {
+    authMode?: GoogleDriveAuthMode;
+    clientId?: string;
+    clientSecret?: string;
+    clearClientSecret?: boolean;
+    refreshToken?: string;
+    clearRefreshToken?: boolean;
+    serviceAccountJson?: string;
+    clearServiceAccountJson?: boolean;
+    folderId?: string;
+    sharedDriveId?: string;
+  };
+  onedrive?: {
+    tenantId?: string;
+    clientId?: string;
+    clientSecret?: string;
+    clearClientSecret?: boolean;
+    refreshToken?: string;
+    clearRefreshToken?: boolean;
+    folderPath?: string;
+    driveId?: string;
+  };
+  dropbox?: {
+    appKey?: string;
+    appSecret?: string;
+    clearAppSecret?: boolean;
+    refreshToken?: string;
+    clearRefreshToken?: boolean;
+    accessToken?: string;
+    clearAccessToken?: boolean;
+    folderPath?: string;
+  };
+  mega?: {
+    mode?: MegaRemoteMode;
+    s4Region?: string;
+    s4Endpoint?: string;
+    s4Bucket?: string;
+    s4Prefix?: string;
+    s4AccessKeyId?: string;
+    s4SecretAccessKey?: string;
+    clearS4SecretAccessKey?: boolean;
+    webdavUrl?: string;
+    webdavUsername?: string;
+    webdavPassword?: string;
+    clearWebdavPassword?: boolean;
+  };
   s3?: {
     endpoint?: string;
     region?: string;

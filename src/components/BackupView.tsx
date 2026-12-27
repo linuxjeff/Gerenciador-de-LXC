@@ -38,7 +38,9 @@ import type {
   BackupRestoreUploadCompleteResponse,
   BackupScheduleFrequency,
   ContainerBackupKind,
+  GoogleDriveAuthMode,
   LocalBackupCopy,
+  MegaRemoteMode,
   UpdateBackupRemoteConfigPayload,
   UpdateBackupSchedulePayload,
 } from '../types/lxc.ts';
@@ -134,6 +136,29 @@ function actionLabel(action: BackupHistoryEntry['action']): string {
   }
 }
 
+function remoteTypeLabel(type: BackupRemoteType): string {
+  switch (type) {
+    case 'gdrive':
+      return 'Google Drive';
+    case 'onedrive':
+      return 'Microsoft OneDrive / SharePoint';
+    case 'dropbox':
+      return 'Dropbox';
+    case 'mega':
+      return 'MEGA';
+    case 's3':
+      return 'Nuvem S3 Corporativa';
+    case 'webdav':
+      return 'WebDAV / NAS';
+    case 'folder':
+      return 'Pasta em Rede / Disco Externo';
+    case 'http':
+      return 'Servidor HTTP / HTTPS';
+    case 'none':
+      return 'Desativado';
+  }
+}
+
 async function detectFileEncryptedHeader(file: File): Promise<boolean> {
   try {
     const headerBuf = await file.slice(0, 8).arrayBuffer();
@@ -213,6 +238,49 @@ export function BackupView({
   // --- Tab 2: Remote / Cloud ---
   const [remoteType, setRemoteType] = useState<BackupRemoteType>('none');
   const [remoteRetention, setRemoteRetention] = useState(10);
+  // Google Drive
+  const [gdriveAuthMode, setGdriveAuthMode] = useState<GoogleDriveAuthMode>('oauth');
+  const [gdriveClientId, setGdriveClientId] = useState('');
+  const [gdriveClientSecret, setGdriveClientSecret] = useState('');
+  const [gdriveClearClientSecret, setGdriveClearClientSecret] = useState(false);
+  const [gdriveRefreshToken, setGdriveRefreshToken] = useState('');
+  const [gdriveClearRefreshToken, setGdriveClearRefreshToken] = useState(false);
+  const [gdriveServiceAccountJson, setGdriveServiceAccountJson] = useState('');
+  const [gdriveClearServiceAccount, setGdriveClearServiceAccount] = useState(false);
+  const [gdriveFolderId, setGdriveFolderId] = useState('');
+  const [gdriveSharedDriveId, setGdriveSharedDriveId] = useState('');
+  const gdriveJsonFileRef = useRef<HTMLInputElement | null>(null);
+  // OneDrive / SharePoint
+  const [onedriveTenantId, setOnedriveTenantId] = useState('common');
+  const [onedriveClientId, setOnedriveClientId] = useState('');
+  const [onedriveClientSecret, setOnedriveClientSecret] = useState('');
+  const [onedriveClearClientSecret, setOnedriveClearClientSecret] = useState(false);
+  const [onedriveRefreshToken, setOnedriveRefreshToken] = useState('');
+  const [onedriveClearRefreshToken, setOnedriveClearRefreshToken] = useState(false);
+  const [onedriveFolderPath, setOnedriveFolderPath] = useState('/Backups');
+  const [onedriveDriveId, setOnedriveDriveId] = useState('');
+  // Dropbox
+  const [dropboxAppKey, setDropboxAppKey] = useState('');
+  const [dropboxAppSecret, setDropboxAppSecret] = useState('');
+  const [dropboxClearAppSecret, setDropboxClearAppSecret] = useState(false);
+  const [dropboxRefreshToken, setDropboxRefreshToken] = useState('');
+  const [dropboxClearRefreshToken, setDropboxClearRefreshToken] = useState(false);
+  const [dropboxAccessToken, setDropboxAccessToken] = useState('');
+  const [dropboxClearAccessToken, setDropboxClearAccessToken] = useState(false);
+  const [dropboxFolderPath, setDropboxFolderPath] = useState('/Backups');
+  // MEGA
+  const [megaMode, setMegaMode] = useState<MegaRemoteMode>('s4');
+  const [megaS4Region, setMegaS4Region] = useState('eu-central-1');
+  const [megaS4Endpoint, setMegaS4Endpoint] = useState('');
+  const [megaS4Bucket, setMegaS4Bucket] = useState('');
+  const [megaS4Prefix, setMegaS4Prefix] = useState('gerenciador-lxc');
+  const [megaS4AccessKeyId, setMegaS4AccessKeyId] = useState('');
+  const [megaS4SecretAccessKey, setMegaS4SecretAccessKey] = useState('');
+  const [megaClearS4Secret, setMegaClearS4Secret] = useState(false);
+  const [megaWebdavUrl, setMegaWebdavUrl] = useState('');
+  const [megaWebdavUsername, setMegaWebdavUsername] = useState('');
+  const [megaWebdavPassword, setMegaWebdavPassword] = useState('');
+  const [megaClearWebdavPassword, setMegaClearWebdavPassword] = useState(false);
   // S3
   const [s3Endpoint, setS3Endpoint] = useState('');
   const [s3Region, setS3Region] = useState('us-east-1');
@@ -269,6 +337,49 @@ export function BackupView({
   const syncFormStatesFromOverview = useCallback((data: BackupOverviewResponse) => {
     setRemoteType(data.remote.type);
     setRemoteRetention(data.remote.retentionCount);
+
+    setGdriveAuthMode(data.remote.gdrive?.authMode || 'oauth');
+    setGdriveClientId(data.remote.gdrive?.clientId || '');
+    setGdriveClientSecret('');
+    setGdriveClearClientSecret(false);
+    setGdriveRefreshToken('');
+    setGdriveClearRefreshToken(false);
+    setGdriveServiceAccountJson('');
+    setGdriveClearServiceAccount(false);
+    setGdriveFolderId(data.remote.gdrive?.folderId || '');
+    setGdriveSharedDriveId(data.remote.gdrive?.sharedDriveId || '');
+
+    setOnedriveTenantId(data.remote.onedrive?.tenantId || 'common');
+    setOnedriveClientId(data.remote.onedrive?.clientId || '');
+    setOnedriveClientSecret('');
+    setOnedriveClearClientSecret(false);
+    setOnedriveRefreshToken('');
+    setOnedriveClearRefreshToken(false);
+    setOnedriveFolderPath(data.remote.onedrive?.folderPath || '/Backups');
+    setOnedriveDriveId(data.remote.onedrive?.driveId || '');
+
+    setDropboxAppKey(data.remote.dropbox?.appKey || '');
+    setDropboxAppSecret('');
+    setDropboxClearAppSecret(false);
+    setDropboxRefreshToken('');
+    setDropboxClearRefreshToken(false);
+    setDropboxAccessToken('');
+    setDropboxClearAccessToken(false);
+    setDropboxFolderPath(data.remote.dropbox?.folderPath || '/Backups');
+
+    setMegaMode(data.remote.mega?.mode || 's4');
+    setMegaS4Region(data.remote.mega?.s4Region || 'eu-central-1');
+    setMegaS4Endpoint(data.remote.mega?.s4Endpoint || '');
+    setMegaS4Bucket(data.remote.mega?.s4Bucket || '');
+    setMegaS4Prefix(data.remote.mega?.s4Prefix || 'gerenciador-lxc');
+    setMegaS4AccessKeyId(data.remote.mega?.s4AccessKeyId || '');
+    setMegaS4SecretAccessKey('');
+    setMegaClearS4Secret(false);
+    setMegaWebdavUrl(data.remote.mega?.webdavUrl || '');
+    setMegaWebdavUsername(data.remote.mega?.webdavUsername || '');
+    setMegaWebdavPassword('');
+    setMegaClearWebdavPassword(false);
+
     setS3Endpoint(data.remote.s3.endpoint);
     setS3Region(data.remote.s3.region || 'us-east-1');
     setS3Bucket(data.remote.s3.bucket);
@@ -622,6 +733,52 @@ export function BackupView({
   const buildRemotePayload = (): UpdateBackupRemoteConfigPayload => ({
     type: remoteType,
     retentionCount: Math.max(0, Math.min(365, Math.round(Number(remoteRetention) || 0))),
+    gdrive: {
+      authMode: gdriveAuthMode,
+      clientId: gdriveClientId.trim(),
+      clientSecret: gdriveClientSecret.trim() || undefined,
+      clearClientSecret: gdriveClearClientSecret,
+      refreshToken: gdriveRefreshToken.trim() || undefined,
+      clearRefreshToken: gdriveClearRefreshToken,
+      serviceAccountJson: gdriveServiceAccountJson.trim() || undefined,
+      clearServiceAccountJson: gdriveClearServiceAccount,
+      folderId: gdriveFolderId.trim(),
+      sharedDriveId: gdriveSharedDriveId.trim(),
+    },
+    onedrive: {
+      tenantId: onedriveTenantId.trim() || 'common',
+      clientId: onedriveClientId.trim(),
+      clientSecret: onedriveClientSecret.trim() || undefined,
+      clearClientSecret: onedriveClearClientSecret,
+      refreshToken: onedriveRefreshToken.trim() || undefined,
+      clearRefreshToken: onedriveClearRefreshToken,
+      folderPath: onedriveFolderPath.trim() || '/Backups',
+      driveId: onedriveDriveId.trim(),
+    },
+    dropbox: {
+      appKey: dropboxAppKey.trim(),
+      appSecret: dropboxAppSecret.trim() || undefined,
+      clearAppSecret: dropboxClearAppSecret,
+      refreshToken: dropboxRefreshToken.trim() || undefined,
+      clearRefreshToken: dropboxClearRefreshToken,
+      accessToken: dropboxAccessToken.trim() || undefined,
+      clearAccessToken: dropboxClearAccessToken,
+      folderPath: dropboxFolderPath.trim() || '/Backups',
+    },
+    mega: {
+      mode: megaMode,
+      s4Region: megaS4Region.trim() || 'eu-central-1',
+      s4Endpoint: megaS4Endpoint.trim(),
+      s4Bucket: megaS4Bucket.trim(),
+      s4Prefix: megaS4Prefix.trim(),
+      s4AccessKeyId: megaS4AccessKeyId.trim(),
+      s4SecretAccessKey: megaS4SecretAccessKey.trim() || undefined,
+      clearS4SecretAccessKey: megaClearS4Secret,
+      webdavUrl: megaWebdavUrl.trim(),
+      webdavUsername: megaWebdavUsername.trim(),
+      webdavPassword: megaWebdavPassword.trim() || undefined,
+      clearWebdavPassword: megaClearWebdavPassword,
+    },
     s3: {
       endpoint: s3Endpoint.trim(),
       region: s3Region.trim() || 'us-east-1',
@@ -648,6 +805,19 @@ export function BackupView({
       clearBearerToken: httpClearToken,
     },
   });
+
+  const handleLoadGdriveServiceAccountFile = (file: File | null) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = typeof reader.result === 'string' ? reader.result.trim() : '';
+      if (content) {
+        setGdriveServiceAccountJson(content);
+        setGdriveClearServiceAccount(false);
+      }
+    };
+    reader.readAsText(file);
+  };
 
   const handleSaveRemote = async () => {
     setFeedback(null);
@@ -1552,40 +1722,817 @@ export function BackupView({
               Destino remoto de backup
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Envie backups em streaming para nuvem S3, WebDAV/NAS, pasta montada em rede/disco externo ou servidor HTTP/HTTPS com proteção SSRF e limpeza automática por retenção.
+              Envio autônomo 24/7 em blocos/streaming para nuvens populares (Google Drive, OneDrive, Dropbox, MEGA) ou destinos corporativos/próprios, com credenciais criptografadas no servidor e limpeza automática por retenção.
             </p>
           </div>
 
-          {/* Destination Type Selector */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-            {(
-              [
-                { id: 'none', label: 'Desativado', desc: 'Somente servidor local' },
-                { id: 's3', label: 'S3 Compatível', desc: 'AWS, Cloudflare R2, MinIO, B2' },
-                { id: 'webdav', label: 'WebDAV / NAS', desc: 'Nextcloud, Synology, TrueNAS' },
-                { id: 'folder', label: 'Pasta / Disco', desc: '/mnt/backups ou SMB/NFS' },
-                { id: 'http', label: 'HTTP / HTTPS', desc: 'Endpoint PUT/POST + Bearer' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setRemoteType(opt.id)}
-                className={`text-left p-3 rounded-lg border transition-colors ${
-                  remoteType === opt.id
-                    ? 'border-sky-500 bg-sky-50/70 dark:border-sky-500/70 dark:bg-sky-950/25'
-                    : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                }`}
-              >
-                <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                  {opt.label}
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  {opt.desc}
-                </div>
-              </button>
-            ))}
+          {/* Destination Type Selector — Two Visual Groups */}
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Nuvens Populares (Pessoal e Equipes)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {(
+                  [
+                    {
+                      id: 'gdrive',
+                      label: 'Google Drive',
+                      desc: 'OAuth 2.0 ou Service Account · blocos 8 MiB',
+                    },
+                    {
+                      id: 'onedrive',
+                      label: 'OneDrive / SharePoint',
+                      desc: 'Microsoft Graph · blocos 10 MiB',
+                    },
+                    {
+                      id: 'dropbox',
+                      label: 'Dropbox',
+                      desc: 'Refresh Token 24/7 · blocos 8 MiB',
+                    },
+                    {
+                      id: 'mega',
+                      label: 'MEGA',
+                      desc: 'MEGA S4 nativo (SigV4) ou WebDAV',
+                    },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setRemoteType(opt.id)}
+                    className={`text-left p-3 rounded-lg border transition-colors ${
+                      remoteType === opt.id
+                        ? 'border-sky-500 bg-sky-50/70 dark:border-sky-500/70 dark:bg-sky-950/25'
+                        : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                    }`}
+                  >
+                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                      {opt.label}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      {opt.desc}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Corporativo e Servidores Próprios
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                {(
+                  [
+                    { id: 's3', label: 'Nuvem S3 Corporativa', desc: 'AWS, Cloudflare R2, MinIO, B2, Wasabi' },
+                    { id: 'webdav', label: 'WebDAV / NAS', desc: 'Nextcloud, OwnCloud, Synology, Storage Box' },
+                    { id: 'folder', label: 'Pasta em Rede / Disco', desc: '/mnt/backups ou \\\\SERVIDOR\\Backups' },
+                    { id: 'http', label: 'Servidor HTTP / HTTPS', desc: 'PUT/POST streaming + Bearer' },
+                    { id: 'none', label: 'Desativado', desc: 'Somente cópias no servidor local' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setRemoteType(opt.id)}
+                    className={`text-left p-3 rounded-lg border transition-colors ${
+                      remoteType === opt.id
+                        ? 'border-sky-500 bg-sky-50/70 dark:border-sky-500/70 dark:bg-sky-950/25'
+                        : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                    }`}
+                  >
+                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                      {opt.label}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      {opt.desc}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
+
+          {/* Google Drive Form */}
+          {remoteType === 'gdrive' && (
+            <div className="space-y-4 pt-3 border-t border-slate-200 dark:border-slate-800">
+              <div className="rounded-lg border border-sky-200 dark:border-sky-900/60 bg-sky-50/60 dark:bg-sky-950/20 p-3 text-xs text-slate-700 dark:text-slate-300 space-y-1">
+                <div className="font-medium text-slate-900 dark:text-slate-100">
+                  Credenciais autônomas 24/7 para Google Drive
+                </div>
+                <p>
+                  No <strong>Modo OAuth 2.0</strong> (conta pessoal ou Workspace), crie credenciais OAuth no Google Cloud Console com a Google Drive API ativada e gere um <strong>Refresh Token</strong> com acesso <code className="font-mono">offline</code> (escopo <code className="font-mono">https://www.googleapis.com/auth/drive</code>). No <strong>Modo Service Account</strong> (Workspace / Drive Compartilhado), importe o arquivo JSON da conta de serviço e compartilhe a pasta de destino com o e-mail dela.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setGdriveAuthMode('oauth')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                    gdriveAuthMode === 'oauth'
+                      ? 'border-sky-600 bg-sky-600 text-white'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  OAuth 2.0 (Conta Pessoal / Workspace)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGdriveAuthMode('service-account')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                    gdriveAuthMode === 'service-account'
+                      ? 'border-sky-600 bg-sky-600 text-white'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  Service Account JSON (Workspace / Corporativo)
+                </button>
+              </div>
+
+              {gdriveAuthMode === 'oauth' ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Client ID (Google Cloud OAuth 2.0)
+                    </label>
+                    <input
+                      type="text"
+                      value={gdriveClientId}
+                      onChange={(e) => setGdriveClientId(e.target.value)}
+                      placeholder="1234567890-abcdef.apps.googleusercontent.com"
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Client Secret
+                      </label>
+                      {overview?.remote.gdrive?.hasClientSecret && (
+                        <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          Salvo com segurança
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type="password"
+                      value={gdriveClientSecret}
+                      onChange={(e) => {
+                        setGdriveClientSecret(e.target.value);
+                        if (e.target.value) setGdriveClearClientSecret(false);
+                      }}
+                      placeholder={
+                        overview?.remote.gdrive?.hasClientSecret
+                          ? '•••••••••••• (em branco mantém atual)'
+                          : 'GOCSPX-...'
+                      }
+                      autoComplete="new-password"
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                    {overview?.remote.gdrive?.hasClientSecret && (
+                      <label className="inline-flex items-center gap-2 mt-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={gdriveClearClientSecret}
+                          onChange={(e) => setGdriveClearClientSecret(e.target.checked)}
+                          className="accent-rose-600"
+                        />
+                        <span>Remover Client Secret salvo</span>
+                      </label>
+                    )}
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Refresh Token (renovação automática 24/7)
+                      </label>
+                      {overview?.remote.gdrive?.hasRefreshToken && (
+                        <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          Salvo com segurança
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type="password"
+                      value={gdriveRefreshToken}
+                      onChange={(e) => {
+                        setGdriveRefreshToken(e.target.value);
+                        if (e.target.value) setGdriveClearRefreshToken(false);
+                      }}
+                      placeholder={
+                        overview?.remote.gdrive?.hasRefreshToken
+                          ? '•••••••••••• (em branco mantém atual)'
+                          : '1//0g...'
+                      }
+                      autoComplete="new-password"
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                    {overview?.remote.gdrive?.hasRefreshToken && (
+                      <label className="inline-flex items-center gap-2 mt-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={gdriveClearRefreshToken}
+                          onChange={(e) => setGdriveClearRefreshToken(e.target.checked)}
+                          className="accent-rose-600"
+                        />
+                        <span>Remover Refresh Token salvo</span>
+                      </label>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Chave JSON da Service Account (assinatura RS256 no servidor)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      {overview?.remote.gdrive?.hasServiceAccountJson && (
+                        <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          Salva ({overview.remote.gdrive.serviceAccountEmail || 'Service Account'}) — deixe em branco para manter
+                        </span>
+                      )}
+                      <input
+                        ref={gdriveJsonFileRef}
+                        type="file"
+                        accept=".json,application/json"
+                        className="hidden"
+                        onChange={(e) => {
+                          handleLoadGdriveServiceAccountFile(e.target.files?.[0] ?? null);
+                          e.target.value = '';
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => gdriveJsonFileRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Carregar arquivo .json</span>
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    rows={5}
+                    value={gdriveServiceAccountJson}
+                    onChange={(e) => {
+                      setGdriveServiceAccountJson(e.target.value);
+                      if (e.target.value) setGdriveClearServiceAccount(false);
+                    }}
+                    placeholder={
+                      overview?.remote.gdrive?.hasServiceAccountJson
+                        ? 'Chave JSON criptografada já salva no servidor. Cole ou importe outro JSON apenas se quiser substituir.'
+                        : '{"type": "service_account", "client_email": "...", "private_key": "-----BEGIN PRIVATE KEY-----..."}'
+                    }
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                  {overview?.remote.gdrive?.hasServiceAccountJson && (
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={gdriveClearServiceAccount}
+                        onChange={(e) => setGdriveClearServiceAccount(e.target.checked)}
+                        className="accent-rose-600"
+                      />
+                      <span>Remover chave Service Account salva</span>
+                    </label>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Folder ID (ID da pasta no Google Drive — opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={gdriveFolderId}
+                    onChange={(e) => setGdriveFolderId(e.target.value)}
+                    placeholder="Ex.: 1AbCdEfGhIjKlMnOpQrStUvWxYz"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Shared Drive ID (Drive Compartilhado — opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={gdriveSharedDriveId}
+                    onChange={(e) => setGdriveSharedDriveId(e.target.value)}
+                    placeholder="Opcional para Google Workspace Shared Drives"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Microsoft OneDrive / SharePoint Form */}
+          {remoteType === 'onedrive' && (
+            <div className="space-y-4 pt-3 border-t border-slate-200 dark:border-slate-800">
+              <div className="rounded-lg border border-sky-200 dark:border-sky-900/60 bg-sky-50/60 dark:bg-sky-950/20 p-3 text-xs text-slate-700 dark:text-slate-300 space-y-1">
+                <div className="font-medium text-slate-900 dark:text-slate-100">
+                  Credenciais 24/7 para Microsoft OneDrive / SharePoint
+                </div>
+                <p>
+                  Registre um aplicativo no <strong>Microsoft Entra ID</strong> com permissões delegadas <code className="font-mono">Files.ReadWrite</code> e <code className="font-mono">offline_access</code>. Use <code className="font-mono">common</code> em Tenant ID para contas pessoais Microsoft ou o UUID do diretório para contas corporativas. O envio utiliza sessões Microsoft Graph em blocos de 10 MiB.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Tenant ID (padrão: common)
+                  </label>
+                  <input
+                    type="text"
+                    value={onedriveTenantId}
+                    onChange={(e) => setOnedriveTenantId(e.target.value)}
+                    placeholder="common ou UUID do Entra ID"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Client ID (Application ID)
+                  </label>
+                  <input
+                    type="text"
+                    value={onedriveClientId}
+                    onChange={(e) => setOnedriveClientId(e.target.value)}
+                    placeholder="00000000-0000-0000-0000-000000000000"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Client Secret (opcional para app público)
+                    </label>
+                    {overview?.remote.onedrive?.hasClientSecret && (
+                      <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Salvo com segurança
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    value={onedriveClientSecret}
+                    onChange={(e) => {
+                      setOnedriveClientSecret(e.target.value);
+                      if (e.target.value) setOnedriveClearClientSecret(false);
+                    }}
+                    placeholder={
+                      overview?.remote.onedrive?.hasClientSecret
+                        ? '•••••••••••• (em branco mantém atual)'
+                        : 'Opcional para aplicativos públicos'
+                    }
+                    autoComplete="new-password"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                  {overview?.remote.onedrive?.hasClientSecret && (
+                    <label className="inline-flex items-center gap-2 mt-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={onedriveClearClientSecret}
+                        onChange={(e) => setOnedriveClearClientSecret(e.target.checked)}
+                        className="accent-rose-600"
+                      />
+                      <span>Remover Client Secret salvo</span>
+                    </label>
+                  )}
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Refresh Token (Files.ReadWrite offline_access)
+                    </label>
+                    {overview?.remote.onedrive?.hasRefreshToken && (
+                      <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Salvo com segurança
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    value={onedriveRefreshToken}
+                    onChange={(e) => {
+                      setOnedriveRefreshToken(e.target.value);
+                      if (e.target.value) setOnedriveClearRefreshToken(false);
+                    }}
+                    placeholder={
+                      overview?.remote.onedrive?.hasRefreshToken
+                        ? '•••••••••••• (em branco mantém atual)'
+                        : 'M.R3_BL2...'
+                    }
+                    autoComplete="new-password"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                  {overview?.remote.onedrive?.hasRefreshToken && (
+                    <label className="inline-flex items-center gap-2 mt-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={onedriveClearRefreshToken}
+                        onChange={(e) => setOnedriveClearRefreshToken(e.target.checked)}
+                        className="accent-rose-600"
+                      />
+                      <span>Remover Refresh Token salvo</span>
+                    </label>
+                  )}
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Pasta de destino no OneDrive
+                  </label>
+                  <input
+                    type="text"
+                    value={onedriveFolderPath}
+                    onChange={(e) => setOnedriveFolderPath(e.target.value)}
+                    placeholder="/Backups"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Drive ID (opcional — SharePoint / OneDrive for Business)
+                  </label>
+                  <input
+                    type="text"
+                    value={onedriveDriveId}
+                    onChange={(e) => setOnedriveDriveId(e.target.value)}
+                    placeholder="Deixe vazio para usar o OneDrive padrão (/me/drive)"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Dropbox Form */}
+          {remoteType === 'dropbox' && (
+            <div className="space-y-4 pt-3 border-t border-slate-200 dark:border-slate-800">
+              <div className="rounded-lg border border-sky-200 dark:border-sky-900/60 bg-sky-50/60 dark:bg-sky-950/20 p-3 text-xs text-slate-700 dark:text-slate-300 space-y-1">
+                <div className="font-medium text-slate-900 dark:text-slate-100">
+                  Credenciais 24/7 para Dropbox
+                </div>
+                <p>
+                  No <strong>Dropbox App Console</strong>, crie um app com permissões <code className="font-mono">files.content.write</code>, <code className="font-mono">files.content.read</code> e <code className="font-mono">account_info.read</code>. Para operação 24/7 contínua, gere um <strong>Refresh Token</strong> (<code className="font-mono">token_access_type=offline</code>) com App Key e App Secret. O Access Token direto pode ser usado como alternativa rápida para testes.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    App Key
+                  </label>
+                  <input
+                    type="text"
+                    value={dropboxAppKey}
+                    onChange={(e) => setDropboxAppKey(e.target.value)}
+                    placeholder="Ex.: a1b2c3d4e5f6g7h"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      App Secret
+                    </label>
+                    {overview?.remote.dropbox?.hasAppSecret && (
+                      <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Salvo com segurança
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    value={dropboxAppSecret}
+                    onChange={(e) => {
+                      setDropboxAppSecret(e.target.value);
+                      if (e.target.value) setDropboxClearAppSecret(false);
+                    }}
+                    placeholder={
+                      overview?.remote.dropbox?.hasAppSecret
+                        ? '•••••••••••• (em branco mantém atual)'
+                        : 'App Secret do Dropbox'
+                    }
+                    autoComplete="new-password"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                  {overview?.remote.dropbox?.hasAppSecret && (
+                    <label className="inline-flex items-center gap-2 mt-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={dropboxClearAppSecret}
+                        onChange={(e) => setDropboxClearAppSecret(e.target.checked)}
+                        className="accent-rose-600"
+                      />
+                      <span>Remover App Secret salvo</span>
+                    </label>
+                  )}
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Refresh Token (recomendado 24/7 — offline)
+                    </label>
+                    {overview?.remote.dropbox?.hasRefreshToken && (
+                      <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Salvo com segurança
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    value={dropboxRefreshToken}
+                    onChange={(e) => {
+                      setDropboxRefreshToken(e.target.value);
+                      if (e.target.value) setDropboxClearRefreshToken(false);
+                    }}
+                    placeholder={
+                      overview?.remote.dropbox?.hasRefreshToken
+                        ? '•••••••••••• (em branco mantém atual)'
+                        : 'Refresh Token permanente (offline)'
+                    }
+                    autoComplete="new-password"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                  {overview?.remote.dropbox?.hasRefreshToken && (
+                    <label className="inline-flex items-center gap-2 mt-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={dropboxClearRefreshToken}
+                        onChange={(e) => setDropboxClearRefreshToken(e.target.checked)}
+                        className="accent-rose-600"
+                      />
+                      <span>Remover Refresh Token salvo</span>
+                    </label>
+                  )}
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Access Token direto (alternativa rápida para testes)
+                    </label>
+                    {overview?.remote.dropbox?.hasAccessToken && (
+                      <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Salvo com segurança
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    value={dropboxAccessToken}
+                    onChange={(e) => {
+                      setDropboxAccessToken(e.target.value);
+                      if (e.target.value) setDropboxClearAccessToken(false);
+                    }}
+                    placeholder={
+                      overview?.remote.dropbox?.hasAccessToken
+                        ? '•••••••••••• (em branco mantém atual)'
+                        : 'sl.u.... (opcional se Refresh Token preenchido)'
+                    }
+                    autoComplete="new-password"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                  {overview?.remote.dropbox?.hasAccessToken && (
+                    <label className="inline-flex items-center gap-2 mt-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={dropboxClearAccessToken}
+                        onChange={(e) => setDropboxClearAccessToken(e.target.checked)}
+                        className="accent-rose-600"
+                      />
+                      <span>Remover Access Token salvo</span>
+                    </label>
+                  )}
+                </div>
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Pasta de destino no Dropbox
+                  </label>
+                  <input
+                    type="text"
+                    value={dropboxFolderPath}
+                    onChange={(e) => setDropboxFolderPath(e.target.value)}
+                    placeholder="/Backups"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* MEGA Form */}
+          {remoteType === 'mega' && (
+            <div className="space-y-4 pt-3 border-t border-slate-200 dark:border-slate-800">
+              <div className="rounded-lg border border-sky-200 dark:border-sky-900/60 bg-sky-50/60 dark:bg-sky-950/20 p-3 text-xs text-slate-700 dark:text-slate-300 space-y-1">
+                <div className="font-medium text-slate-900 dark:text-slate-100">
+                  Conexão 24/7 com MEGA
+                </div>
+                <p>
+                  O modo <strong>MEGA S4 Object Storage</strong> conecta nativamente via AWS SigV4 + Multipart Upload usando as chaves geradas no painel MEGA S4 (<code className="font-mono">https://s3.&lt;região&gt;.s4.mega.io</code>). Para contas <strong>MEGA Pessoal / Pro</strong>, use um bridge WebDAV via <code className="font-mono">MEGAcmd</code> ou <code className="font-mono">rclone serve webdav</code> com HTTPS externo.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMegaMode('s4')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                    megaMode === 's4'
+                      ? 'border-sky-600 bg-sky-600 text-white'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  MEGA S4 Object Storage (nativo, recomendado)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMegaMode('webdav')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                    megaMode === 'webdav'
+                      ? 'border-sky-600 bg-sky-600 text-white'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  Conta MEGA Pessoal / Pro (via MEGAcmd / rclone WebDAV)
+                </button>
+              </div>
+
+              {megaMode === 's4' ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Região MEGA S4
+                    </label>
+                    <input
+                      type="text"
+                      value={megaS4Region}
+                      onChange={(e) => setMegaS4Region(e.target.value)}
+                      placeholder="eu-central-1"
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Bucket MEGA S4
+                    </label>
+                    <input
+                      type="text"
+                      value={megaS4Bucket}
+                      onChange={(e) => setMegaS4Bucket(e.target.value)}
+                      placeholder="meus-backups-lxc"
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Endpoint S4 (opcional — padrão automático pela região)
+                    </label>
+                    <input
+                      type="url"
+                      value={megaS4Endpoint}
+                      onChange={(e) => setMegaS4Endpoint(e.target.value)}
+                      placeholder={`https://s3.${megaS4Region.trim() || 'eu-central-1'}.s4.mega.io`}
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Prefixo / Pasta no bucket
+                    </label>
+                    <input
+                      type="text"
+                      value={megaS4Prefix}
+                      onChange={(e) => setMegaS4Prefix(e.target.value)}
+                      placeholder="gerenciador-lxc"
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Access Key ID (MEGA S4)
+                    </label>
+                    <input
+                      type="text"
+                      value={megaS4AccessKeyId}
+                      onChange={(e) => setMegaS4AccessKeyId(e.target.value)}
+                      placeholder="Access Key ID do MEGA S4"
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Secret Access Key (MEGA S4)
+                      </label>
+                      {overview?.remote.mega?.hasS4SecretAccessKey && (
+                        <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          Salva com segurança
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type="password"
+                      value={megaS4SecretAccessKey}
+                      onChange={(e) => {
+                        setMegaS4SecretAccessKey(e.target.value);
+                        if (e.target.value) setMegaClearS4Secret(false);
+                      }}
+                      placeholder={
+                        overview?.remote.mega?.hasS4SecretAccessKey
+                          ? '•••••••••••• (em branco mantém atual)'
+                          : 'Secret Access Key do MEGA S4'
+                      }
+                      autoComplete="new-password"
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                    {overview?.remote.mega?.hasS4SecretAccessKey && (
+                      <label className="inline-flex items-center gap-2 mt-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={megaClearS4Secret}
+                          onChange={(e) => setMegaClearS4Secret(e.target.checked)}
+                          className="accent-rose-600"
+                        />
+                        <span>Remover chave secreta MEGA S4 salva</span>
+                      </label>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      URL WebDAV (MEGAcmd / rclone)
+                    </label>
+                    <input
+                      type="url"
+                      value={megaWebdavUrl}
+                      onChange={(e) => setMegaWebdavUrl(e.target.value)}
+                      placeholder="https://mega-dav.seudominio.com/Backups"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Usuário WebDAV
+                    </label>
+                    <input
+                      type="text"
+                      value={megaWebdavUsername}
+                      onChange={(e) => setMegaWebdavUsername(e.target.value)}
+                      placeholder="usuario-mega-dav"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Senha WebDAV
+                      </label>
+                      {overview?.remote.mega?.hasWebdavPassword && (
+                        <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          Salva com segurança
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type="password"
+                      value={megaWebdavPassword}
+                      onChange={(e) => {
+                        setMegaWebdavPassword(e.target.value);
+                        if (e.target.value) setMegaClearWebdavPassword(false);
+                      }}
+                      placeholder={
+                        overview?.remote.mega?.hasWebdavPassword
+                          ? '•••••••••••• (em branco mantém atual)'
+                          : 'Senha do endpoint WebDAV MEGA'
+                      }
+                      autoComplete="new-password"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                    {overview?.remote.mega?.hasWebdavPassword && (
+                      <label className="inline-flex items-center gap-2 mt-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={megaClearWebdavPassword}
+                          onChange={(e) => setMegaClearWebdavPassword(e.target.checked)}
+                          className="accent-rose-600"
+                        />
+                        <span>Remover senha MEGA WebDAV salva</span>
+                      </label>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* S3 Form */}
           {remoteType === 's3' && (
@@ -2127,7 +3074,7 @@ export function BackupView({
                     </span>
                     <span className="block text-slate-500 dark:text-slate-400">
                       {overview?.remote.type && overview.remote.type !== 'none'
-                        ? `Destino atual configurado: ${overview.remote.type.toUpperCase()}.`
+                        ? `Destino atual configurado: ${remoteTypeLabel(overview.remote.type)}.`
                         : 'Nenhum destino remoto configurado ainda na aba "Nuvem e Outro Servidor".'}
                     </span>
                   </span>

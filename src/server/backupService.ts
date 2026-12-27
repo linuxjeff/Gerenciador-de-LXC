@@ -35,15 +35,25 @@ import {
   BackupWrongPasswordError,
   createBackupEncryptStream,
   decryptBackupFileStreaming,
+  decryptPortableSecretBundle,
   decryptSecretAtRest,
+  encryptPortableSecretBundle,
   encryptSecretAtRest,
   inspectBackupFileEncrypted,
 } from './backupCrypto.ts';
 import {
   BackupRemoteError,
   assertSafeExternalUrl,
+  normalizeCloudFolderPath,
+  parseAndValidateGoogleServiceAccountJson,
+  resolveMegaS4Endpoint,
   testRemoteDestination,
   uploadBackupToRemote,
+  validateGoogleDriveId,
+  validateMegaS4Bucket,
+  validateMegaS4Region,
+  validateOneDriveDriveId,
+  validateOneDriveTenantId,
   validateRemoteFolderPath,
   type ResolvedRemoteConfig,
 } from './backupRemote.ts';
@@ -72,6 +82,43 @@ export class BackupValidationError extends Error {
 interface StoredRemoteConfig {
   type: BackupRemoteType;
   retentionCount: number;
+  gdrive: {
+    authMode: 'oauth' | 'service-account';
+    clientId: string;
+    clientSecretEnc: string;
+    refreshTokenEnc: string;
+    serviceAccountJsonEnc: string;
+    serviceAccountEmail: string;
+    folderId: string;
+    sharedDriveId: string;
+  };
+  onedrive: {
+    tenantId: string;
+    clientId: string;
+    clientSecretEnc: string;
+    refreshTokenEnc: string;
+    folderPath: string;
+    driveId: string;
+  };
+  dropbox: {
+    appKey: string;
+    appSecretEnc: string;
+    refreshTokenEnc: string;
+    accessTokenEnc: string;
+    folderPath: string;
+  };
+  mega: {
+    mode: 's4' | 'webdav';
+    s4Region: string;
+    s4Endpoint: string;
+    s4Bucket: string;
+    s4Prefix: string;
+    s4AccessKeyId: string;
+    s4SecretAccessKeyEnc: string;
+    webdavUrl: string;
+    webdavUsername: string;
+    webdavPasswordEnc: string;
+  };
   s3: {
     endpoint: string;
     region: string;
@@ -121,12 +168,46 @@ interface StoredLocalBackupMeta {
   sha256: string | null;
 }
 
+interface PortableBackupSecretsV1 {
+  gdrive: {
+    clientSecret: string;
+    refreshToken: string;
+    serviceAccountJson: string;
+  };
+  onedrive: {
+    clientSecret: string;
+    refreshToken: string;
+  };
+  dropbox: {
+    appSecret: string;
+    refreshToken: string;
+    accessToken: string;
+  };
+  mega: {
+    s4SecretAccessKey: string;
+    webdavPassword: string;
+  };
+  s3: {
+    secretAccessKey: string;
+  };
+  webdav: {
+    password: string;
+  };
+  http: {
+    bearerToken: string;
+  };
+  schedule: {
+    defaultPassword: string;
+  };
+}
+
 interface StoredBackupConfigFile {
   schemaVersion: 1;
   remote: StoredRemoteConfig;
   schedule: StoredScheduleConfig;
   localMeta: Record<string, StoredLocalBackupMeta>;
   history: BackupHistoryEntry[];
+  portableSecretsEnc?: string;
 }
 
 interface BackupManifestEntry {
@@ -370,6 +451,43 @@ function createDefaultConfig(): StoredBackupConfigFile {
     remote: {
       type: 'none',
       retentionCount: 7,
+      gdrive: {
+        authMode: 'oauth',
+        clientId: '',
+        clientSecretEnc: '',
+        refreshTokenEnc: '',
+        serviceAccountJsonEnc: '',
+        serviceAccountEmail: '',
+        folderId: '',
+        sharedDriveId: '',
+      },
+      onedrive: {
+        tenantId: 'common',
+        clientId: '',
+        clientSecretEnc: '',
+        refreshTokenEnc: '',
+        folderPath: '/Backups',
+        driveId: '',
+      },
+      dropbox: {
+        appKey: '',
+        appSecretEnc: '',
+        refreshTokenEnc: '',
+        accessTokenEnc: '',
+        folderPath: '/Backups',
+      },
+      mega: {
+        mode: 's4',
+        s4Region: 'eu-central-1',
+        s4Endpoint: '',
+        s4Bucket: '',
+        s4Prefix: 'gerenciador-lxc',
+        s4AccessKeyId: '',
+        s4SecretAccessKeyEnc: '',
+        webdavUrl: '',
+        webdavUsername: '',
+        webdavPasswordEnc: '',
+      },
       s3: {
         endpoint: '',
         region: 'us-east-1',
@@ -413,6 +531,34 @@ function createDefaultConfig(): StoredBackupConfigFile {
   };
 }
 
+function mergeConfigWithDefaults(parsed: Partial<StoredBackupConfigFile>): StoredBackupConfigFile {
+  const defaults = createDefaultConfig();
+  return {
+    schemaVersion: 1,
+    remote: {
+      ...defaults.remote,
+      ...(parsed.remote ?? {}),
+      gdrive: { ...defaults.remote.gdrive, ...(parsed.remote?.gdrive ?? {}) },
+      onedrive: { ...defaults.remote.onedrive, ...(parsed.remote?.onedrive ?? {}) },
+      dropbox: { ...defaults.remote.dropbox, ...(parsed.remote?.dropbox ?? {}) },
+      mega: { ...defaults.remote.mega, ...(parsed.remote?.mega ?? {}) },
+      s3: { ...defaults.remote.s3, ...(parsed.remote?.s3 ?? {}) },
+      webdav: { ...defaults.remote.webdav, ...(parsed.remote?.webdav ?? {}) },
+      folder: { ...defaults.remote.folder, ...(parsed.remote?.folder ?? {}) },
+      http: { ...defaults.remote.http, ...(parsed.remote?.http ?? {}) },
+    },
+    schedule: {
+      ...defaults.schedule,
+      ...(parsed.schedule ?? {}),
+      weekdays: Array.isArray(parsed.schedule?.weekdays)
+        ? parsed.schedule.weekdays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+        : defaults.schedule.weekdays,
+    },
+    localMeta: parsed.localMeta && typeof parsed.localMeta === 'object' ? parsed.localMeta : {},
+    history: Array.isArray(parsed.history) ? parsed.history.slice(0, MAX_HISTORY_ENTRIES) : [],
+  };
+}
+
 function readConfigFile(): StoredBackupConfigFile {
   const filePath = resolveBackupConfigFilePath();
   const defaults = createDefaultConfig();
@@ -420,26 +566,7 @@ function readConfigFile(): StoredBackupConfigFile {
   try {
     const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<StoredBackupConfigFile>;
-    return {
-      schemaVersion: 1,
-      remote: {
-        ...defaults.remote,
-        ...(parsed.remote ?? {}),
-        s3: { ...defaults.remote.s3, ...(parsed.remote?.s3 ?? {}) },
-        webdav: { ...defaults.remote.webdav, ...(parsed.remote?.webdav ?? {}) },
-        folder: { ...defaults.remote.folder, ...(parsed.remote?.folder ?? {}) },
-        http: { ...defaults.remote.http, ...(parsed.remote?.http ?? {}) },
-      },
-      schedule: {
-        ...defaults.schedule,
-        ...(parsed.schedule ?? {}),
-        weekdays: Array.isArray(parsed.schedule?.weekdays)
-          ? parsed.schedule.weekdays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
-          : defaults.schedule.weekdays,
-      },
-      localMeta: parsed.localMeta && typeof parsed.localMeta === 'object' ? parsed.localMeta : {},
-      history: Array.isArray(parsed.history) ? parsed.history.slice(0, MAX_HISTORY_ENTRIES) : [],
-    };
+    return mergeConfigWithDefaults(parsed);
   } catch {
     return defaults;
   }
@@ -451,8 +578,11 @@ function writeConfigFileAtomic(config: StoredBackupConfigFile): void {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
+  // Never persist transient portableSecretsEnc on host disk
+  const toPersist: StoredBackupConfigFile = { ...config };
+  delete toPersist.portableSecretsEnc;
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(config, null, 2) + '\n', {
+  fs.writeFileSync(tmpPath, JSON.stringify(toPersist, null, 2) + '\n', {
     encoding: 'utf-8',
     mode: 0o600,
   });
@@ -460,10 +590,32 @@ function writeConfigFileAtomic(config: StoredBackupConfigFile): void {
 }
 
 function scrubSecretsFromBackupConfig(config: StoredBackupConfigFile): StoredBackupConfigFile {
-  return {
+  const scrubbed: StoredBackupConfigFile = {
     ...config,
     remote: {
       ...config.remote,
+      gdrive: {
+        ...config.remote.gdrive,
+        clientSecretEnc: '',
+        refreshTokenEnc: '',
+        serviceAccountJsonEnc: '',
+      },
+      onedrive: {
+        ...config.remote.onedrive,
+        clientSecretEnc: '',
+        refreshTokenEnc: '',
+      },
+      dropbox: {
+        ...config.remote.dropbox,
+        appSecretEnc: '',
+        refreshTokenEnc: '',
+        accessTokenEnc: '',
+      },
+      mega: {
+        ...config.remote.mega,
+        s4SecretAccessKeyEnc: '',
+        webdavPasswordEnc: '',
+      },
       s3: { ...config.remote.s3, secretAccessKeyEnc: '' },
       webdav: { ...config.remote.webdav, passwordEnc: '' },
       http: { ...config.remote.http, bearerTokenEnc: '' },
@@ -473,12 +625,94 @@ function scrubSecretsFromBackupConfig(config: StoredBackupConfigFile): StoredBac
       defaultPasswordEnc: '',
     },
   };
+  delete scrubbed.portableSecretsEnc;
+  return scrubbed;
+}
+
+function buildPortableEncryptedBackupConfig(
+  config: StoredBackupConfigFile,
+  backupPassword: string
+): StoredBackupConfigFile {
+  const portableSecrets: PortableBackupSecretsV1 = {
+    gdrive: {
+      clientSecret: decryptSecretAtRest(config.remote.gdrive.clientSecretEnc),
+      refreshToken: decryptSecretAtRest(config.remote.gdrive.refreshTokenEnc),
+      serviceAccountJson: decryptSecretAtRest(config.remote.gdrive.serviceAccountJsonEnc),
+    },
+    onedrive: {
+      clientSecret: decryptSecretAtRest(config.remote.onedrive.clientSecretEnc),
+      refreshToken: decryptSecretAtRest(config.remote.onedrive.refreshTokenEnc),
+    },
+    dropbox: {
+      appSecret: decryptSecretAtRest(config.remote.dropbox.appSecretEnc),
+      refreshToken: decryptSecretAtRest(config.remote.dropbox.refreshTokenEnc),
+      accessToken: decryptSecretAtRest(config.remote.dropbox.accessTokenEnc),
+    },
+    mega: {
+      s4SecretAccessKey: decryptSecretAtRest(config.remote.mega.s4SecretAccessKeyEnc),
+      webdavPassword: decryptSecretAtRest(config.remote.mega.webdavPasswordEnc),
+    },
+    s3: {
+      secretAccessKey: decryptSecretAtRest(config.remote.s3.secretAccessKeyEnc),
+    },
+    webdav: {
+      password: decryptSecretAtRest(config.remote.webdav.passwordEnc),
+    },
+    http: {
+      bearerToken: decryptSecretAtRest(config.remote.http.bearerTokenEnc),
+    },
+    schedule: {
+      defaultPassword: decryptSecretAtRest(config.schedule.defaultPasswordEnc),
+    },
+  };
+
+  // Strip host-bound ciphertext and embed password-authenticated portable envelope
+  const base = scrubSecretsFromBackupConfig(config);
+  base.portableSecretsEnc = encryptPortableSecretBundle(portableSecrets, backupPassword);
+  return base;
 }
 
 function toPublicRemoteConfig(remote: StoredRemoteConfig): BackupRemoteConfigPublic {
   return {
     type: remote.type,
     retentionCount: remote.retentionCount,
+    gdrive: {
+      authMode: remote.gdrive.authMode === 'service-account' ? 'service-account' : 'oauth',
+      clientId: remote.gdrive.clientId,
+      hasClientSecret: Boolean(remote.gdrive.clientSecretEnc),
+      hasRefreshToken: Boolean(remote.gdrive.refreshTokenEnc),
+      hasServiceAccountJson: Boolean(remote.gdrive.serviceAccountJsonEnc),
+      serviceAccountEmail: remote.gdrive.serviceAccountEmail,
+      folderId: remote.gdrive.folderId,
+      sharedDriveId: remote.gdrive.sharedDriveId,
+    },
+    onedrive: {
+      tenantId: remote.onedrive.tenantId || 'common',
+      clientId: remote.onedrive.clientId,
+      hasClientSecret: Boolean(remote.onedrive.clientSecretEnc),
+      hasRefreshToken: Boolean(remote.onedrive.refreshTokenEnc),
+      folderPath: remote.onedrive.folderPath || '/Backups',
+      driveId: remote.onedrive.driveId,
+    },
+    dropbox: {
+      appKey: remote.dropbox.appKey,
+      hasAppSecret: Boolean(remote.dropbox.appSecretEnc),
+      hasRefreshToken: Boolean(remote.dropbox.refreshTokenEnc),
+      hasAccessToken: Boolean(remote.dropbox.accessTokenEnc),
+      folderPath: remote.dropbox.folderPath || '/Backups',
+    },
+    mega: {
+      mode: remote.mega.mode === 'webdav' ? 'webdav' : 's4',
+      s4Region: remote.mega.s4Region || 'eu-central-1',
+      s4Endpoint: remote.mega.s4Endpoint,
+      s4Bucket: remote.mega.s4Bucket,
+      s4Prefix: remote.mega.s4Prefix,
+      s4AccessKeyId: remote.mega.s4AccessKeyId,
+      hasS4SecretAccessKey: Boolean(remote.mega.s4SecretAccessKeyEnc),
+      webdavUrl: remote.mega.webdavUrl,
+      webdavUsername: remote.mega.webdavUsername,
+      hasWebdavPassword: Boolean(remote.mega.webdavPasswordEnc),
+    },
     s3: {
       endpoint: remote.s3.endpoint,
       region: remote.s3.region,
@@ -527,6 +761,42 @@ function resolveRemoteSecrets(remote: StoredRemoteConfig): ResolvedRemoteConfig 
   return {
     type: remote.type,
     retentionCount: remote.retentionCount,
+    gdrive: {
+      authMode: remote.gdrive.authMode === 'service-account' ? 'service-account' : 'oauth',
+      clientId: remote.gdrive.clientId,
+      clientSecret: decryptSecretAtRest(remote.gdrive.clientSecretEnc),
+      refreshToken: decryptSecretAtRest(remote.gdrive.refreshTokenEnc),
+      serviceAccountJson: decryptSecretAtRest(remote.gdrive.serviceAccountJsonEnc),
+      folderId: remote.gdrive.folderId,
+      sharedDriveId: remote.gdrive.sharedDriveId,
+    },
+    onedrive: {
+      tenantId: remote.onedrive.tenantId || 'common',
+      clientId: remote.onedrive.clientId,
+      clientSecret: decryptSecretAtRest(remote.onedrive.clientSecretEnc),
+      refreshToken: decryptSecretAtRest(remote.onedrive.refreshTokenEnc),
+      folderPath: remote.onedrive.folderPath || '/Backups',
+      driveId: remote.onedrive.driveId,
+    },
+    dropbox: {
+      appKey: remote.dropbox.appKey,
+      appSecret: decryptSecretAtRest(remote.dropbox.appSecretEnc),
+      refreshToken: decryptSecretAtRest(remote.dropbox.refreshTokenEnc),
+      accessToken: decryptSecretAtRest(remote.dropbox.accessTokenEnc),
+      folderPath: remote.dropbox.folderPath || '/Backups',
+    },
+    mega: {
+      mode: remote.mega.mode === 'webdav' ? 'webdav' : 's4',
+      s4Region: remote.mega.s4Region || 'eu-central-1',
+      s4Endpoint: remote.mega.s4Endpoint,
+      s4Bucket: remote.mega.s4Bucket,
+      s4Prefix: remote.mega.s4Prefix,
+      s4AccessKeyId: remote.mega.s4AccessKeyId,
+      s4SecretAccessKey: decryptSecretAtRest(remote.mega.s4SecretAccessKeyEnc),
+      webdavUrl: remote.mega.webdavUrl,
+      webdavUsername: remote.mega.webdavUsername,
+      webdavPassword: decryptSecretAtRest(remote.mega.webdavPasswordEnc),
+    },
     s3: {
       endpoint: remote.s3.endpoint,
       region: remote.s3.region,
@@ -827,7 +1097,10 @@ interface StagedSnapshot {
   cleanup: () => void;
 }
 
-async function createConsistentSnapshot(encrypted: boolean): Promise<StagedSnapshot> {
+async function createConsistentSnapshot(
+  encrypted: boolean,
+  backupPassword: string | null = null
+): Promise<StagedSnapshot> {
   const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'glxc-snap-'));
   const filesToArchive: Array<{ diskPath: string; archivePath: string }> = [];
   const manifestEntries: BackupManifestEntry[] = [];
@@ -845,13 +1118,26 @@ async function createConsistentSnapshot(encrypted: boolean): Promise<StagedSnaps
       if (!stat.isFile()) continue;
 
       const destPath = path.join(dbStageDir, spec.archiveName);
-      if (spec.id === 'backup-config' && !encrypted) {
-        // Scrub cloud credentials & saved encryption password from unencrypted backups
-        const scrubbed = scrubSecretsFromBackupConfig(readConfigFile());
-        fs.writeFileSync(destPath, JSON.stringify(scrubbed, null, 2) + '\n', {
-          encoding: 'utf-8',
-          mode: 0o600,
-        });
+      if (spec.id === 'backup-config') {
+        const liveCfg = readConfigFile();
+        if (!encrypted) {
+          // Scrub 100% of cloud credentials & saved encryption password from unencrypted backups
+          const scrubbed = scrubSecretsFromBackupConfig(liveCfg);
+          fs.writeFileSync(destPath, JSON.stringify(scrubbed, null, 2) + '\n', {
+            encoding: 'utf-8',
+            mode: 0o600,
+          });
+        } else if (backupPassword) {
+          // Package secrets inside password-authenticated portable AES-256-GCM envelope
+          // so cross-server migration works without ever writing plaintext secrets to disk
+          const portableCfg = buildPortableEncryptedBackupConfig(liveCfg, backupPassword);
+          fs.writeFileSync(destPath, JSON.stringify(portableCfg, null, 2) + '\n', {
+            encoding: 'utf-8',
+            mode: 0o600,
+          });
+        } else {
+          fs.copyFileSync(srcPath, destPath);
+        }
       } else {
         fs.copyFileSync(srcPath, destPath);
       }
@@ -1110,7 +1396,7 @@ async function createLocalBackupArchive(options: {
   );
   const finalPath = path.join(localDir, filename);
 
-  const snapshot = await createConsistentSnapshot(encrypted);
+  const snapshot = await createConsistentSnapshot(encrypted, password);
   try {
     const outStream = fs.createWriteStream(tmpPath, {
       mode: 0o600,
@@ -1595,6 +1881,332 @@ async function runScheduledBackupJob(trigger: BackupTriggerSource = 'scheduled')
 }
 
 // ---------------------------------------------------------------------------
+// Validated Remote Config Builder (shared by updateRemoteConfig & testRemoteConfig)
+// ---------------------------------------------------------------------------
+
+const VALID_REMOTE_TYPES: BackupRemoteType[] = [
+  'none',
+  'gdrive',
+  'onedrive',
+  'dropbox',
+  'mega',
+  's3',
+  'webdav',
+  'folder',
+  'http',
+];
+
+function applySecretUpdate(
+  currentEnc: string,
+  incomingPlaintext: string | undefined,
+  clearFlag: boolean | undefined
+): string {
+  if (clearFlag) return '';
+  if (incomingPlaintext !== undefined && incomingPlaintext.trim()) {
+    return encryptSecretAtRest(incomingPlaintext.trim());
+  }
+  return currentEnc;
+}
+
+async function buildValidatedRemoteConfig(
+  current: StoredRemoteConfig,
+  payload: UpdateBackupRemoteConfigPayload,
+  forPersistence: boolean
+): Promise<StoredRemoteConfig> {
+  if (!VALID_REMOTE_TYPES.includes(payload.type)) {
+    throw new BackupValidationError('Tipo de destino remoto inválido.', 400);
+  }
+
+  const retention =
+    payload.retentionCount !== undefined
+      ? Math.max(0, Math.min(365, Math.round(Number(payload.retentionCount) || 0)))
+      : current.retentionCount;
+
+  const next: StoredRemoteConfig = {
+    ...current,
+    type: payload.type,
+    retentionCount: retention,
+    gdrive: { ...current.gdrive },
+    onedrive: { ...current.onedrive },
+    dropbox: { ...current.dropbox },
+    mega: { ...current.mega },
+    s3: { ...current.s3 },
+    webdav: { ...current.webdav },
+    folder: { ...current.folder },
+    http: { ...current.http },
+    updatedAt: forPersistence ? new Date().toISOString() : current.updatedAt,
+  };
+
+  if (payload.gdrive) {
+    const g = payload.gdrive;
+    const authMode =
+      g.authMode === 'service-account'
+        ? 'service-account'
+        : g.authMode === 'oauth'
+          ? 'oauth'
+          : next.gdrive.authMode;
+
+    let serviceAccountJsonEnc = next.gdrive.serviceAccountJsonEnc;
+    let serviceAccountEmail = next.gdrive.serviceAccountEmail;
+    if (g.clearServiceAccountJson) {
+      serviceAccountJsonEnc = '';
+      serviceAccountEmail = '';
+    } else if (g.serviceAccountJson !== undefined && g.serviceAccountJson.trim()) {
+      const parsedSa = parseAndValidateGoogleServiceAccountJson(g.serviceAccountJson);
+      serviceAccountJsonEnc = encryptSecretAtRest(g.serviceAccountJson.trim());
+      serviceAccountEmail = parsedSa.clientEmail;
+    }
+
+    next.gdrive = {
+      authMode,
+      clientId: g.clientId !== undefined ? g.clientId.trim() : next.gdrive.clientId,
+      clientSecretEnc: applySecretUpdate(
+        next.gdrive.clientSecretEnc,
+        g.clientSecret,
+        g.clearClientSecret
+      ),
+      refreshTokenEnc: applySecretUpdate(
+        next.gdrive.refreshTokenEnc,
+        g.refreshToken,
+        g.clearRefreshToken
+      ),
+      serviceAccountJsonEnc,
+      serviceAccountEmail,
+      folderId:
+        g.folderId !== undefined
+          ? validateGoogleDriveId(g.folderId, 'Folder ID do Google Drive')
+          : next.gdrive.folderId,
+      sharedDriveId:
+        g.sharedDriveId !== undefined
+          ? validateGoogleDriveId(g.sharedDriveId, 'Shared Drive ID do Google Drive')
+          : next.gdrive.sharedDriveId,
+    };
+  }
+
+  if (payload.onedrive) {
+    const od = payload.onedrive;
+    next.onedrive = {
+      tenantId:
+        od.tenantId !== undefined
+          ? validateOneDriveTenantId(od.tenantId)
+          : next.onedrive.tenantId || 'common',
+      clientId: od.clientId !== undefined ? od.clientId.trim() : next.onedrive.clientId,
+      clientSecretEnc: applySecretUpdate(
+        next.onedrive.clientSecretEnc,
+        od.clientSecret,
+        od.clearClientSecret
+      ),
+      refreshTokenEnc: applySecretUpdate(
+        next.onedrive.refreshTokenEnc,
+        od.refreshToken,
+        od.clearRefreshToken
+      ),
+      folderPath:
+        od.folderPath !== undefined
+          ? normalizeCloudFolderPath(od.folderPath, '/Backups', 'pasta do OneDrive')
+          : next.onedrive.folderPath || '/Backups',
+      driveId:
+        od.driveId !== undefined
+          ? validateOneDriveDriveId(od.driveId)
+          : next.onedrive.driveId,
+    };
+  }
+
+  if (payload.dropbox) {
+    const dbx = payload.dropbox;
+    next.dropbox = {
+      appKey: dbx.appKey !== undefined ? dbx.appKey.trim() : next.dropbox.appKey,
+      appSecretEnc: applySecretUpdate(
+        next.dropbox.appSecretEnc,
+        dbx.appSecret,
+        dbx.clearAppSecret
+      ),
+      refreshTokenEnc: applySecretUpdate(
+        next.dropbox.refreshTokenEnc,
+        dbx.refreshToken,
+        dbx.clearRefreshToken
+      ),
+      accessTokenEnc: applySecretUpdate(
+        next.dropbox.accessTokenEnc,
+        dbx.accessToken,
+        dbx.clearAccessToken
+      ),
+      folderPath:
+        dbx.folderPath !== undefined
+          ? normalizeCloudFolderPath(dbx.folderPath, '/Backups', 'pasta do Dropbox')
+          : next.dropbox.folderPath || '/Backups',
+    };
+  }
+
+  if (payload.mega) {
+    const m = payload.mega;
+    const mode = m.mode === 'webdav' ? 'webdav' : m.mode === 's4' ? 's4' : next.mega.mode;
+    const s4Region =
+      m.s4Region !== undefined
+        ? validateMegaS4Region(m.s4Region)
+        : next.mega.s4Region || 'eu-central-1';
+    const rawBucket = m.s4Bucket !== undefined ? m.s4Bucket.trim() : next.mega.s4Bucket;
+    const s4Bucket = rawBucket ? validateMegaS4Bucket(rawBucket) : '';
+    const s4Endpoint = m.s4Endpoint !== undefined ? m.s4Endpoint.trim() : next.mega.s4Endpoint;
+    const webdavUrl = m.webdavUrl !== undefined ? m.webdavUrl.trim() : next.mega.webdavUrl;
+
+    if (m.s4Endpoint !== undefined && s4Endpoint) {
+      await assertSafeExternalUrl(s4Endpoint, 'endpoint MEGA S4');
+    }
+    if (m.webdavUrl !== undefined && webdavUrl) {
+      await assertSafeExternalUrl(webdavUrl, 'URL WebDAV do MEGA');
+    }
+
+    next.mega = {
+      mode,
+      s4Region,
+      s4Endpoint,
+      s4Bucket,
+      s4Prefix: m.s4Prefix !== undefined ? m.s4Prefix.trim() : next.mega.s4Prefix,
+      s4AccessKeyId:
+        m.s4AccessKeyId !== undefined ? m.s4AccessKeyId.trim() : next.mega.s4AccessKeyId,
+      s4SecretAccessKeyEnc: applySecretUpdate(
+        next.mega.s4SecretAccessKeyEnc,
+        m.s4SecretAccessKey,
+        m.clearS4SecretAccessKey
+      ),
+      webdavUrl,
+      webdavUsername:
+        m.webdavUsername !== undefined ? m.webdavUsername.trim() : next.mega.webdavUsername,
+      webdavPasswordEnc: applySecretUpdate(
+        next.mega.webdavPasswordEnc,
+        m.webdavPassword,
+        m.clearWebdavPassword
+      ),
+    };
+  }
+
+  if (payload.s3) {
+    next.s3 = {
+      ...next.s3,
+      endpoint: payload.s3.endpoint !== undefined ? payload.s3.endpoint.trim() : next.s3.endpoint,
+      region:
+        payload.s3.region !== undefined ? payload.s3.region.trim() || 'us-east-1' : next.s3.region,
+      bucket: payload.s3.bucket !== undefined ? payload.s3.bucket.trim() : next.s3.bucket,
+      prefix: payload.s3.prefix !== undefined ? payload.s3.prefix.trim() : next.s3.prefix,
+      accessKeyId:
+        payload.s3.accessKeyId !== undefined ? payload.s3.accessKeyId.trim() : next.s3.accessKeyId,
+      forcePathStyle:
+        payload.s3.forcePathStyle !== undefined
+          ? Boolean(payload.s3.forcePathStyle)
+          : next.s3.forcePathStyle,
+      secretAccessKeyEnc: applySecretUpdate(
+        next.s3.secretAccessKeyEnc,
+        payload.s3.secretAccessKey,
+        payload.s3.clearSecretAccessKey
+      ),
+    };
+    if (payload.s3.endpoint !== undefined && next.s3.endpoint) {
+      await assertSafeExternalUrl(next.s3.endpoint, 'endpoint S3');
+    }
+  }
+
+  if (payload.webdav) {
+    next.webdav = {
+      ...next.webdav,
+      url: payload.webdav.url !== undefined ? payload.webdav.url.trim() : next.webdav.url,
+      username:
+        payload.webdav.username !== undefined ? payload.webdav.username.trim() : next.webdav.username,
+      passwordEnc: applySecretUpdate(
+        next.webdav.passwordEnc,
+        payload.webdav.password,
+        payload.webdav.clearPassword
+      ),
+    };
+    if (payload.webdav.url !== undefined && next.webdav.url) {
+      await assertSafeExternalUrl(next.webdav.url, 'URL WebDAV');
+    }
+  }
+
+  if (payload.folder) {
+    next.folder = {
+      path: payload.folder.path !== undefined ? payload.folder.path.trim() : next.folder.path,
+    };
+  }
+
+  if (payload.http) {
+    next.http = {
+      ...next.http,
+      url: payload.http.url !== undefined ? payload.http.url.trim() : next.http.url,
+      method:
+        payload.http.method === 'POST'
+          ? 'POST'
+          : payload.http.method === 'PUT'
+            ? 'PUT'
+            : next.http.method,
+      bearerTokenEnc: applySecretUpdate(
+        next.http.bearerTokenEnc,
+        payload.http.bearerToken,
+        payload.http.clearBearerToken
+      ),
+    };
+    if (payload.http.url !== undefined && next.http.url) {
+      await assertSafeExternalUrl(next.http.url, 'URL HTTP/HTTPS');
+    }
+  }
+
+  // Validate active remote configuration strictly before persisting or testing
+  if (next.type === 'gdrive') {
+    next.gdrive.folderId = validateGoogleDriveId(next.gdrive.folderId, 'Folder ID do Google Drive');
+    next.gdrive.sharedDriveId = validateGoogleDriveId(
+      next.gdrive.sharedDriveId,
+      'Shared Drive ID do Google Drive'
+    );
+    if (next.gdrive.authMode === 'service-account' && next.gdrive.serviceAccountJsonEnc) {
+      const saPlain = decryptSecretAtRest(next.gdrive.serviceAccountJsonEnc);
+      if (saPlain) {
+        const parsedSa = parseAndValidateGoogleServiceAccountJson(saPlain);
+        next.gdrive.serviceAccountEmail = parsedSa.clientEmail;
+      }
+    }
+  } else if (next.type === 'onedrive') {
+    next.onedrive.tenantId = validateOneDriveTenantId(next.onedrive.tenantId);
+    next.onedrive.driveId = validateOneDriveDriveId(next.onedrive.driveId);
+    next.onedrive.folderPath = normalizeCloudFolderPath(
+      next.onedrive.folderPath,
+      '/Backups',
+      'pasta do OneDrive'
+    );
+  } else if (next.type === 'dropbox') {
+    next.dropbox.folderPath = normalizeCloudFolderPath(
+      next.dropbox.folderPath,
+      '/Backups',
+      'pasta do Dropbox'
+    );
+  } else if (next.type === 'mega') {
+    if (next.mega.mode === 's4') {
+      next.mega.s4Region = validateMegaS4Region(next.mega.s4Region);
+      if (next.mega.s4Bucket) {
+        next.mega.s4Bucket = validateMegaS4Bucket(next.mega.s4Bucket);
+      }
+      if (next.mega.s4Endpoint) {
+        await assertSafeExternalUrl(next.mega.s4Endpoint, 'endpoint MEGA S4');
+      } else {
+        // Ensure synthesized endpoint URL format is valid
+        new URL(resolveMegaS4Endpoint(next.mega.s4Region));
+      }
+    } else if (next.mega.webdavUrl) {
+      await assertSafeExternalUrl(next.mega.webdavUrl, 'URL WebDAV do MEGA');
+    }
+  } else if (next.type === 's3' && next.s3.endpoint) {
+    await assertSafeExternalUrl(next.s3.endpoint, 'endpoint S3');
+  } else if (next.type === 'webdav' && next.webdav.url) {
+    await assertSafeExternalUrl(next.webdav.url, 'URL WebDAV');
+  } else if (next.type === 'http' && next.http.url) {
+    await assertSafeExternalUrl(next.http.url, 'URL HTTP/HTTPS');
+  } else if (next.type === 'folder' && next.folder.path) {
+    next.folder.path = validateRemoteFolderPath(next.folder.path);
+  }
+
+  return next;
+}
+
+// ---------------------------------------------------------------------------
 // Public Backup Service API
 // ---------------------------------------------------------------------------
 
@@ -1723,7 +2335,7 @@ export const backupService = {
       return;
     }
 
-    const snapshot = await createConsistentSnapshot(entry.encrypted);
+    const snapshot = await createConsistentSnapshot(entry.encrypted, entry.password);
     try {
       await streamSnapshotToOutput(snapshot, resStream, entry.password);
       recordHistory({
@@ -2104,47 +2716,146 @@ export const backupService = {
         warnings.push(...authCheck.warnings);
       }
 
-      // Preserve existing cloud/schedule secrets if backup was unencrypted (secrets were scrubbed)
+      // Handle backup-config.json restore:
+      // 1) Encrypted backup with portableSecretsEnc -> decrypt in RAM and re-encrypt with destination master key
+      // 2) Unencrypted backup (scrubbed) -> preserve existing destination secrets
       const backupCfgItem = restorePlan.find((item) => item.specId === 'backup-config');
-      if (backupCfgItem && !encrypted) {
+      if (backupCfgItem) {
         const liveCfg = readConfigFile();
-        const incoming = validateJsonFileContent(
+        const rawIncoming = validateJsonFileContent(
           backupCfgItem.srcPath,
           'backup-config.json'
         ) as Partial<StoredBackupConfigFile>;
-        const merged: StoredBackupConfigFile = {
-          ...liveCfg,
+        const incoming = mergeConfigWithDefaults(rawIncoming);
+
+        const reencryptOrFallback = (
+          portablePlaintext: string | undefined,
+          incomingEnc: string,
+          liveEnc: string
+        ): string => {
+          if (portablePlaintext && portablePlaintext.trim()) {
+            return encryptSecretAtRest(portablePlaintext);
+          }
+          if (incomingEnc) {
+            // If encrypted under same server key, re-encrypt cleanly; if undecryptable on new host, keep live fallback
+            const dec = decryptSecretAtRest(incomingEnc);
+            if (dec) return encryptSecretAtRest(dec);
+          }
+          return liveEnc;
+        };
+
+        const portable =
+          encrypted && password && typeof rawIncoming.portableSecretsEnc === 'string'
+            ? decryptPortableSecretBundle<PortableBackupSecretsV1>(
+                rawIncoming.portableSecretsEnc,
+                password
+              )
+            : null;
+
+        const restoredCfg: StoredBackupConfigFile = {
           ...incoming,
           schemaVersion: 1,
           remote: {
-            ...liveCfg.remote,
-            ...(incoming.remote ?? {}),
+            ...incoming.remote,
+            gdrive: {
+              ...incoming.remote.gdrive,
+              clientSecretEnc: reencryptOrFallback(
+                portable?.gdrive?.clientSecret,
+                incoming.remote.gdrive.clientSecretEnc,
+                !encrypted ? liveCfg.remote.gdrive.clientSecretEnc : ''
+              ),
+              refreshTokenEnc: reencryptOrFallback(
+                portable?.gdrive?.refreshToken,
+                incoming.remote.gdrive.refreshTokenEnc,
+                !encrypted ? liveCfg.remote.gdrive.refreshTokenEnc : ''
+              ),
+              serviceAccountJsonEnc: reencryptOrFallback(
+                portable?.gdrive?.serviceAccountJson,
+                incoming.remote.gdrive.serviceAccountJsonEnc,
+                !encrypted ? liveCfg.remote.gdrive.serviceAccountJsonEnc : ''
+              ),
+            },
+            onedrive: {
+              ...incoming.remote.onedrive,
+              clientSecretEnc: reencryptOrFallback(
+                portable?.onedrive?.clientSecret,
+                incoming.remote.onedrive.clientSecretEnc,
+                !encrypted ? liveCfg.remote.onedrive.clientSecretEnc : ''
+              ),
+              refreshTokenEnc: reencryptOrFallback(
+                portable?.onedrive?.refreshToken,
+                incoming.remote.onedrive.refreshTokenEnc,
+                !encrypted ? liveCfg.remote.onedrive.refreshTokenEnc : ''
+              ),
+            },
+            dropbox: {
+              ...incoming.remote.dropbox,
+              appSecretEnc: reencryptOrFallback(
+                portable?.dropbox?.appSecret,
+                incoming.remote.dropbox.appSecretEnc,
+                !encrypted ? liveCfg.remote.dropbox.appSecretEnc : ''
+              ),
+              refreshTokenEnc: reencryptOrFallback(
+                portable?.dropbox?.refreshToken,
+                incoming.remote.dropbox.refreshTokenEnc,
+                !encrypted ? liveCfg.remote.dropbox.refreshTokenEnc : ''
+              ),
+              accessTokenEnc: reencryptOrFallback(
+                portable?.dropbox?.accessToken,
+                incoming.remote.dropbox.accessTokenEnc,
+                !encrypted ? liveCfg.remote.dropbox.accessTokenEnc : ''
+              ),
+            },
+            mega: {
+              ...incoming.remote.mega,
+              s4SecretAccessKeyEnc: reencryptOrFallback(
+                portable?.mega?.s4SecretAccessKey,
+                incoming.remote.mega.s4SecretAccessKeyEnc,
+                !encrypted ? liveCfg.remote.mega.s4SecretAccessKeyEnc : ''
+              ),
+              webdavPasswordEnc: reencryptOrFallback(
+                portable?.mega?.webdavPassword,
+                incoming.remote.mega.webdavPasswordEnc,
+                !encrypted ? liveCfg.remote.mega.webdavPasswordEnc : ''
+              ),
+            },
             s3: {
-              ...liveCfg.remote.s3,
-              ...(incoming.remote?.s3 ?? {}),
-              secretAccessKeyEnc:
-                incoming.remote?.s3?.secretAccessKeyEnc || liveCfg.remote.s3.secretAccessKeyEnc,
+              ...incoming.remote.s3,
+              secretAccessKeyEnc: reencryptOrFallback(
+                portable?.s3?.secretAccessKey,
+                incoming.remote.s3.secretAccessKeyEnc,
+                !encrypted ? liveCfg.remote.s3.secretAccessKeyEnc : ''
+              ),
             },
             webdav: {
-              ...liveCfg.remote.webdav,
-              ...(incoming.remote?.webdav ?? {}),
-              passwordEnc: incoming.remote?.webdav?.passwordEnc || liveCfg.remote.webdav.passwordEnc,
+              ...incoming.remote.webdav,
+              passwordEnc: reencryptOrFallback(
+                portable?.webdav?.password,
+                incoming.remote.webdav.passwordEnc,
+                !encrypted ? liveCfg.remote.webdav.passwordEnc : ''
+              ),
             },
             http: {
-              ...liveCfg.remote.http,
-              ...(incoming.remote?.http ?? {}),
-              bearerTokenEnc:
-                incoming.remote?.http?.bearerTokenEnc || liveCfg.remote.http.bearerTokenEnc,
+              ...incoming.remote.http,
+              bearerTokenEnc: reencryptOrFallback(
+                portable?.http?.bearerToken,
+                incoming.remote.http.bearerTokenEnc,
+                !encrypted ? liveCfg.remote.http.bearerTokenEnc : ''
+              ),
             },
           },
           schedule: {
-            ...liveCfg.schedule,
-            ...(incoming.schedule ?? {}),
-            defaultPasswordEnc:
-              incoming.schedule?.defaultPasswordEnc || liveCfg.schedule.defaultPasswordEnc,
+            ...incoming.schedule,
+            defaultPasswordEnc: reencryptOrFallback(
+              portable?.schedule?.defaultPassword,
+              incoming.schedule.defaultPasswordEnc,
+              !encrypted ? liveCfg.schedule.defaultPasswordEnc : ''
+            ),
           },
         };
-        fs.writeFileSync(backupCfgItem.srcPath, JSON.stringify(merged, null, 2) + '\n', {
+        delete restoredCfg.portableSecretsEnc;
+
+        fs.writeFileSync(backupCfgItem.srcPath, JSON.stringify(restoredCfg, null, 2) + '\n', {
           encoding: 'utf-8',
           mode: 0o600,
         });
@@ -2260,88 +2971,7 @@ export const backupService = {
     payload: UpdateBackupRemoteConfigPayload
   ): Promise<BackupRemoteConfigPublic> {
     const cfg = readConfigFile();
-    const validTypes: BackupRemoteType[] = ['none', 's3', 'webdav', 'folder', 'http'];
-    if (!validTypes.includes(payload.type)) {
-      throw new BackupValidationError('Tipo de destino remoto inválido.', 400);
-    }
-
-    const retention =
-      payload.retentionCount !== undefined
-        ? Math.max(0, Math.min(365, Math.round(Number(payload.retentionCount) || 0)))
-        : cfg.remote.retentionCount;
-
-    const next: StoredRemoteConfig = {
-      ...cfg.remote,
-      type: payload.type,
-      retentionCount: retention,
-      updatedAt: new Date().toISOString(),
-    };
-
-    if (payload.s3) {
-      next.s3 = {
-        ...next.s3,
-        endpoint: payload.s3.endpoint !== undefined ? payload.s3.endpoint.trim() : next.s3.endpoint,
-        region: payload.s3.region !== undefined ? payload.s3.region.trim() || 'us-east-1' : next.s3.region,
-        bucket: payload.s3.bucket !== undefined ? payload.s3.bucket.trim() : next.s3.bucket,
-        prefix: payload.s3.prefix !== undefined ? payload.s3.prefix.trim() : next.s3.prefix,
-        accessKeyId:
-          payload.s3.accessKeyId !== undefined ? payload.s3.accessKeyId.trim() : next.s3.accessKeyId,
-        forcePathStyle:
-          payload.s3.forcePathStyle !== undefined
-            ? Boolean(payload.s3.forcePathStyle)
-            : next.s3.forcePathStyle,
-        secretAccessKeyEnc: payload.s3.clearSecretAccessKey
-          ? ''
-          : payload.s3.secretAccessKey && payload.s3.secretAccessKey.trim()
-            ? encryptSecretAtRest(payload.s3.secretAccessKey.trim())
-            : next.s3.secretAccessKeyEnc,
-      };
-    }
-
-    if (payload.webdav) {
-      next.webdav = {
-        ...next.webdav,
-        url: payload.webdav.url !== undefined ? payload.webdav.url.trim() : next.webdav.url,
-        username:
-          payload.webdav.username !== undefined ? payload.webdav.username.trim() : next.webdav.username,
-        passwordEnc: payload.webdav.clearPassword
-          ? ''
-          : payload.webdav.password && payload.webdav.password.trim()
-            ? encryptSecretAtRest(payload.webdav.password.trim())
-            : next.webdav.passwordEnc,
-      };
-    }
-
-    if (payload.folder) {
-      next.folder = {
-        path: payload.folder.path !== undefined ? payload.folder.path.trim() : next.folder.path,
-      };
-    }
-
-    if (payload.http) {
-      next.http = {
-        ...next.http,
-        url: payload.http.url !== undefined ? payload.http.url.trim() : next.http.url,
-        method: payload.http.method === 'POST' ? 'POST' : payload.http.method === 'PUT' ? 'PUT' : next.http.method,
-        bearerTokenEnc: payload.http.clearBearerToken
-          ? ''
-          : payload.http.bearerToken && payload.http.bearerToken.trim()
-            ? encryptSecretAtRest(payload.http.bearerToken.trim())
-            : next.http.bearerTokenEnc,
-      };
-    }
-
-    // Validate URL / Folder safety before persisting active remote configs
-    if (next.type === 's3' && next.s3.endpoint) {
-      await assertSafeExternalUrl(next.s3.endpoint, 'endpoint S3');
-    } else if (next.type === 'webdav' && next.webdav.url) {
-      await assertSafeExternalUrl(next.webdav.url, 'URL WebDAV');
-    } else if (next.type === 'http' && next.http.url) {
-      await assertSafeExternalUrl(next.http.url, 'URL HTTP/HTTPS');
-    } else if (next.type === 'folder' && next.folder.path) {
-      next.folder.path = validateRemoteFolderPath(next.folder.path);
-    }
-
+    const next = await buildValidatedRemoteConfig(cfg.remote, payload, true);
     cfg.remote = next;
     writeConfigFileAtomic(cfg);
     return toPublicRemoteConfig(cfg.remote);
@@ -2350,46 +2980,9 @@ export const backupService = {
   async testRemoteConfig(overridePayload?: UpdateBackupRemoteConfigPayload): Promise<string> {
     const startedAt = Date.now();
     const cfg = readConfigFile();
-    let candidate = cfg.remote;
-
-    if (overridePayload) {
-      candidate = {
-        ...cfg.remote,
-        type: overridePayload.type,
-        retentionCount: overridePayload.retentionCount ?? cfg.remote.retentionCount,
-        s3: {
-          ...cfg.remote.s3,
-          ...(overridePayload.s3?.endpoint !== undefined ? { endpoint: overridePayload.s3.endpoint.trim() } : {}),
-          ...(overridePayload.s3?.region !== undefined ? { region: overridePayload.s3.region.trim() || 'us-east-1' } : {}),
-          ...(overridePayload.s3?.bucket !== undefined ? { bucket: overridePayload.s3.bucket.trim() } : {}),
-          ...(overridePayload.s3?.prefix !== undefined ? { prefix: overridePayload.s3.prefix.trim() } : {}),
-          ...(overridePayload.s3?.accessKeyId !== undefined ? { accessKeyId: overridePayload.s3.accessKeyId.trim() } : {}),
-          ...(overridePayload.s3?.forcePathStyle !== undefined ? { forcePathStyle: Boolean(overridePayload.s3.forcePathStyle) } : {}),
-          ...(overridePayload.s3?.secretAccessKey?.trim()
-            ? { secretAccessKeyEnc: encryptSecretAtRest(overridePayload.s3.secretAccessKey.trim()) }
-            : {}),
-        },
-        webdav: {
-          ...cfg.remote.webdav,
-          ...(overridePayload.webdav?.url !== undefined ? { url: overridePayload.webdav.url.trim() } : {}),
-          ...(overridePayload.webdav?.username !== undefined ? { username: overridePayload.webdav.username.trim() } : {}),
-          ...(overridePayload.webdav?.password?.trim()
-            ? { passwordEnc: encryptSecretAtRest(overridePayload.webdav.password.trim()) }
-            : {}),
-        },
-        folder: {
-          path: overridePayload.folder?.path !== undefined ? overridePayload.folder.path.trim() : cfg.remote.folder.path,
-        },
-        http: {
-          ...cfg.remote.http,
-          ...(overridePayload.http?.url !== undefined ? { url: overridePayload.http.url.trim() } : {}),
-          ...(overridePayload.http?.method ? { method: overridePayload.http.method } : {}),
-          ...(overridePayload.http?.bearerToken?.trim()
-            ? { bearerTokenEnc: encryptSecretAtRest(overridePayload.http.bearerToken.trim()) }
-            : {}),
-        },
-      };
-    }
+    const candidate = overridePayload
+      ? await buildValidatedRemoteConfig(cfg.remote, overridePayload, false)
+      : cfg.remote;
 
     const resolved = resolveRemoteSecrets(candidate);
     try {
@@ -2444,7 +3037,7 @@ export const backupService = {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'glxc-cloud-up-'));
     const filename = buildBackupFilename(encrypted);
     const archivePath = path.join(tmpDir, filename);
-    const snapshot = await createConsistentSnapshot(encrypted);
+    const snapshot = await createConsistentSnapshot(encrypted, password);
 
     try {
       const ws = fs.createWriteStream(archivePath, {

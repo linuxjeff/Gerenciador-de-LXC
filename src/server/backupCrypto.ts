@@ -407,6 +407,7 @@ export async function decryptBackupFileStreaming(
 // ---------------------------------------------------------------------------
 
 let cachedMasterKey: Buffer | null = null;
+let cachedMasterKeySource: string | null = null;
 
 function resolveMasterKeyPath(): string {
   if (fs.existsSync('/etc/gerenciador-lxc')) {
@@ -416,15 +417,19 @@ function resolveMasterKeyPath(): string {
 }
 
 function getMasterSecretKey(): Buffer {
-  if (cachedMasterKey) return cachedMasterKey;
-
   const envSecret =
     process.env.LXC_BACKUP_KEY?.trim() || process.env.LXC_SESSION_SECRET?.trim() || '';
+  const sourceTag = envSecret.length >= 16 ? `env:${envSecret}` : `file:${resolveMasterKeyPath()}`;
+  if (cachedMasterKey && cachedMasterKeySource === sourceTag) {
+    return cachedMasterKey;
+  }
+
   if (envSecret.length >= 16) {
     cachedMasterKey = crypto
       .createHash('sha256')
       .update(`gerenciador-lxc-backup-key:${envSecret}`)
       .digest();
+    cachedMasterKeySource = sourceTag;
     return cachedMasterKey;
   }
 
@@ -434,6 +439,7 @@ function getMasterSecretKey(): Buffer {
       const hex = fs.readFileSync(keyPath, 'utf-8').trim();
       if (/^[a-f0-9]{64}$/i.test(hex)) {
         cachedMasterKey = Buffer.from(hex, 'hex');
+        cachedMasterKeySource = sourceTag;
         return cachedMasterKey;
       }
     }
@@ -447,9 +453,11 @@ function getMasterSecretKey(): Buffer {
       mode: 0o600,
     });
     cachedMasterKey = generated;
+    cachedMasterKeySource = sourceTag;
     return cachedMasterKey;
   } catch {
     cachedMasterKey = crypto.randomBytes(32);
+    cachedMasterKeySource = sourceTag;
     return cachedMasterKey;
   }
 }
@@ -481,5 +489,51 @@ export function decryptSecretAtRest(stored: string | null | undefined): string {
     return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf-8');
   } catch {
     return '';
+  }
+}
+
+/**
+ * Encrypts a JSON-serializable portable secrets bundle using the backup's own
+ * password (scrypt + AES-256-GCM) so credentials travel safely inside `.zip.enc`
+ * across servers with different master keys without ever writing plaintext to disk.
+ */
+export function encryptPortableSecretBundle(payload: unknown, backupPassword: string): string {
+  if (!backupPassword) {
+    throw new BackupCryptoError('Senha de backup obrigatória para empacotar credenciais portáveis.', 400);
+  }
+  const salt = crypto.randomBytes(16);
+  const key = crypto.scryptSync(backupPassword, salt, 32, { N: 16384, r: 8, p: 1 });
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const aad = Buffer.from('glxc-portable-secrets-v1', 'utf-8');
+  cipher.setAAD(aad);
+  const plaintext = Buffer.from(JSON.stringify(payload), 'utf-8');
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `portable:v1:${salt.toString('base64')}:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`;
+}
+
+export function decryptPortableSecretBundle<T = Record<string, unknown>>(
+  envelope: string | null | undefined,
+  backupPassword: string
+): T | null {
+  if (!envelope || !envelope.startsWith('portable:v1:') || !backupPassword) {
+    return null;
+  }
+  const parts = envelope.split(':');
+  if (parts.length !== 6) return null;
+  try {
+    const salt = Buffer.from(parts[2], 'base64');
+    const iv = Buffer.from(parts[3], 'base64');
+    const tag = Buffer.from(parts[4], 'base64');
+    const data = Buffer.from(parts[5], 'base64');
+    const key = crypto.scryptSync(backupPassword, salt, 32, { N: 16384, r: 8, p: 1 });
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(Buffer.from('glxc-portable-secrets-v1', 'utf-8'));
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf-8');
+    return JSON.parse(decrypted) as T;
+  } catch {
+    return null;
   }
 }

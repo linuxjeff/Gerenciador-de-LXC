@@ -8,8 +8,44 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 export interface ResolvedRemoteConfig {
-  type: 'none' | 's3' | 'webdav' | 'folder' | 'http';
+  type: 'none' | 'gdrive' | 'onedrive' | 'dropbox' | 'mega' | 's3' | 'webdav' | 'folder' | 'http';
   retentionCount: number;
+  gdrive: {
+    authMode: 'oauth' | 'service-account';
+    clientId: string;
+    clientSecret: string;
+    refreshToken: string;
+    serviceAccountJson: string;
+    folderId: string;
+    sharedDriveId: string;
+  };
+  onedrive: {
+    tenantId: string;
+    clientId: string;
+    clientSecret: string;
+    refreshToken: string;
+    folderPath: string;
+    driveId: string;
+  };
+  dropbox: {
+    appKey: string;
+    appSecret: string;
+    refreshToken: string;
+    accessToken: string;
+    folderPath: string;
+  };
+  mega: {
+    mode: 's4' | 'webdav';
+    s4Region: string;
+    s4Endpoint: string;
+    s4Bucket: string;
+    s4Prefix: string;
+    s4AccessKeyId: string;
+    s4SecretAccessKey: string;
+    webdavUrl: string;
+    webdavUsername: string;
+    webdavPassword: string;
+  };
   s3: {
     endpoint: string;
     region: string;
@@ -1100,6 +1136,1352 @@ async function uploadToHttp(
 }
 
 // ---------------------------------------------------------------------------
+// Shared Cloud Provider Validation & Chunked Streaming Helpers
+// ---------------------------------------------------------------------------
+
+const GDRIVE_CHUNK_SIZE = 8 * 1024 * 1024; // 8 MiB (multiple of 256 KiB)
+const ONEDRIVE_CHUNK_SIZE = 10 * 1024 * 1024; // 10 MiB (exact multiple of 320 KiB)
+const DROPBOX_CHUNK_SIZE = 8 * 1024 * 1024; // 8 MiB
+
+function isSystemBackupFilename(name: string): boolean {
+  return (
+    name.startsWith(BACKUP_FILE_PREFIX) &&
+    (name.endsWith('.zip') || name.endsWith('.zip.enc'))
+  );
+}
+
+function parseJsonResponse<T>(body: string, context: string): T {
+  try {
+    return JSON.parse(body) as T;
+  } catch {
+    throw new BackupRemoteError(`Resposta inválida (JSON) de ${context}.`, 502);
+  }
+}
+
+function extractRemoteErrorSummary(body: string): string {
+  const trimmed = body.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (typeof parsed.error_description === 'string' && parsed.error_description.trim()) {
+      return parsed.error_description.trim().slice(0, 220);
+    }
+    if (typeof parsed.error_summary === 'string' && parsed.error_summary.trim()) {
+      return parsed.error_summary.trim().slice(0, 220);
+    }
+    if (typeof parsed.error === 'string' && parsed.error.trim()) {
+      return parsed.error.trim().slice(0, 220);
+    }
+    if (parsed.error && typeof parsed.error === 'object') {
+      const nested = parsed.error as Record<string, unknown>;
+      if (typeof nested.message === 'string' && nested.message.trim()) {
+        return nested.message.trim().slice(0, 220);
+      }
+      if (typeof nested.code === 'string' && nested.code.trim()) {
+        return nested.code.trim().slice(0, 220);
+      }
+    }
+    if (typeof parsed.message === 'string' && parsed.message.trim()) {
+      return parsed.message.trim().slice(0, 220);
+    }
+  } catch {
+    // Plain text / HTML error body
+  }
+  return trimmed.replace(/\s+/g, ' ').slice(0, 200);
+}
+
+async function assertAllowedHttpsHost(
+  rawUrl: string,
+  allowedHostSuffixes: string[],
+  label: string
+): Promise<ValidatedExternalTarget> {
+  const validated = await assertSafeExternalTarget(rawUrl, label);
+  if (validated.url.protocol !== 'https:') {
+    throw new BackupRemoteError(`Apenas HTTPS é permitido em ${label}.`, 400);
+  }
+  const hostname = validated.url.hostname.toLowerCase();
+  const isAllowed = allowedHostSuffixes.some(
+    (suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`)
+  );
+  if (!isAllowed) {
+    throw new BackupRemoteError(
+      `Host não autorizado em ${label} (${hostname}).`,
+      400
+    );
+  }
+  return validated;
+}
+
+export function normalizeCloudFolderPath(
+  rawPath: string | undefined,
+  defaultPath: string,
+  label: string
+): string {
+  const trimmed = (rawPath ?? '').trim();
+  if (!trimmed) return defaultPath;
+  if (/[\0\r\n\\]/.test(trimmed)) {
+    throw new BackupRemoteError(`Caracteres inválidos detectados em ${label}.`, 400);
+  }
+  const segments = trimmed.split('/').filter(Boolean);
+  for (const seg of segments) {
+    if (seg === '.' || seg === '..') {
+      throw new BackupRemoteError(`O caminho em ${label} não pode conter "." ou "..".`, 400);
+    }
+  }
+  return segments.length === 0 ? '/' : `/${segments.join('/')}`;
+}
+
+export function validateGoogleDriveId(rawId: string | undefined, label: string): string {
+  const trimmed = (rawId ?? '').trim();
+  if (!trimmed) return '';
+  if (!/^[a-zA-Z0-9_-]{3,128}$/.test(trimmed)) {
+    throw new BackupRemoteError(
+      `${label} inválido. Use apenas letras, números, "-" ou "_" (3 a 128 caracteres).`,
+      400
+    );
+  }
+  return trimmed;
+}
+
+export interface ParsedGoogleServiceAccount {
+  clientEmail: string;
+  privateKey: string;
+  tokenUri: string;
+}
+
+export function parseAndValidateGoogleServiceAccountJson(
+  rawJson: string
+): ParsedGoogleServiceAccount {
+  const trimmed = rawJson.trim();
+  if (!trimmed) {
+    throw new BackupRemoteError('Informe o JSON da Service Account do Google Drive.', 400);
+  }
+  if (trimmed.length > 64 * 1024) {
+    throw new BackupRemoteError('O JSON da Service Account excede o tamanho máximo permitido (64 KB).', 400);
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    const obj = JSON.parse(trimmed);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      throw new Error('not object');
+    }
+    parsed = obj as Record<string, unknown>;
+  } catch {
+    throw new BackupRemoteError('JSON da Service Account do Google Drive malformado.', 400);
+  }
+
+  if (parsed.type !== 'service_account') {
+    throw new BackupRemoteError(
+      'JSON inválido: o campo "type" deve ser "service_account".',
+      400
+    );
+  }
+
+  const clientEmail = typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
+  if (!clientEmail || clientEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clientEmail)) {
+    throw new BackupRemoteError(
+      'JSON da Service Account inválido: campo "client_email" ausente ou malformado.',
+      400
+    );
+  }
+
+  const privateKey = typeof parsed.private_key === 'string' ? parsed.private_key : '';
+  if (!privateKey.includes('-----BEGIN ') || !privateKey.includes('PRIVATE KEY-----')) {
+    throw new BackupRemoteError(
+      'JSON da Service Account inválido: campo "private_key" PEM ausente ou inválido.',
+      400
+    );
+  }
+
+  try {
+    const keyObj = crypto.createPrivateKey({ key: privateKey, format: 'pem' });
+    if (keyObj.asymmetricKeyType !== 'rsa') {
+      throw new Error('not rsa');
+    }
+  } catch {
+    throw new BackupRemoteError(
+      'Chave privada RSA da Service Account inválida ou corrompida.',
+      400
+    );
+  }
+
+  const rawTokenUri =
+    typeof parsed.token_uri === 'string' && parsed.token_uri.trim()
+      ? parsed.token_uri.trim()
+      : 'https://oauth2.googleapis.com/token';
+
+  let parsedTokenUrl: URL;
+  try {
+    parsedTokenUrl = new URL(rawTokenUri);
+  } catch {
+    throw new BackupRemoteError('Campo "token_uri" inválido no JSON da Service Account.', 400);
+  }
+  const tokenHost = parsedTokenUrl.hostname.toLowerCase();
+  if (
+    parsedTokenUrl.protocol !== 'https:' ||
+    (tokenHost !== 'oauth2.googleapis.com' && !tokenHost.endsWith('.googleapis.com'))
+  ) {
+    throw new BackupRemoteError(
+      'Campo "token_uri" da Service Account deve apontar exclusivamente para https://*.googleapis.com.',
+      400
+    );
+  }
+
+  return {
+    clientEmail,
+    privateKey,
+    tokenUri: parsedTokenUrl.toString(),
+  };
+}
+
+export function validateOneDriveTenantId(rawTenant: string | undefined): string {
+  const trimmed = (rawTenant ?? '').trim() || 'common';
+  const isWellKnown = trimmed === 'common' || trimmed === 'consumers' || trimmed === 'organizations';
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed);
+  const isDomain =
+    trimmed.length <= 253 &&
+    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(trimmed);
+  if (!isWellKnown && !isUuid && !isDomain) {
+    throw new BackupRemoteError(
+      'Tenant ID do Microsoft OneDrive / Entra ID inválido. Use "common", um UUID do Entra ID ou o domínio corporativo.',
+      400
+    );
+  }
+  return trimmed;
+}
+
+export function validateOneDriveDriveId(rawDriveId: string | undefined): string {
+  const trimmed = (rawDriveId ?? '').trim();
+  if (!trimmed) return '';
+  if (!/^[a-zA-Z0-9._!-]{3,128}$/.test(trimmed)) {
+    throw new BackupRemoteError(
+      'Drive ID do OneDrive / SharePoint inválido (use apenas letras, números, ".", "_", "!" ou "-").',
+      400
+    );
+  }
+  return trimmed;
+}
+
+export function validateMegaS4Region(rawRegion: string | undefined): string {
+  const trimmed = (rawRegion ?? '').trim().toLowerCase() || 'eu-central-1';
+  if (!/^[a-z0-9][a-z0-9-]{1,31}$/.test(trimmed)) {
+    throw new BackupRemoteError(
+      'Região MEGA S4 inválida (ex.: eu-central-1, eu-central-2, ca-central-1, ap-southeast-1).',
+      400
+    );
+  }
+  return trimmed;
+}
+
+export function validateMegaS4Bucket(rawBucket: string | undefined): string {
+  const trimmed = (rawBucket ?? '').trim();
+  if (!trimmed) {
+    throw new BackupRemoteError('Informe o nome do bucket MEGA S4.', 400);
+  }
+  if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(trimmed) || trimmed.includes('..')) {
+    throw new BackupRemoteError(
+      'Nome do bucket MEGA S4 inválido (3 a 63 caracteres: letras minúsculas, números, "-" ou ".").',
+      400
+    );
+  }
+  return trimmed;
+}
+
+export function resolveMegaS4Endpoint(region: string, customEndpoint?: string): string {
+  const cleaned = (customEndpoint ?? '').trim();
+  if (cleaned) return cleaned;
+  return `https://s3.${region}.s4.mega.io`;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Google Drive (OAuth 2.0 Refresh Token & Service Account RS256 JWT)
+// ---------------------------------------------------------------------------
+
+async function getGoogleDriveAccessToken(
+  cfg: ResolvedRemoteConfig['gdrive']
+): Promise<{ accessToken: string; identityLabel: string }> {
+  if (cfg.authMode === 'service-account') {
+    const sa = parseAndValidateGoogleServiceAccountJson(cfg.serviceAccountJson);
+    const tokenTarget = await assertAllowedHttpsHost(
+      sa.tokenUri,
+      ['googleapis.com'],
+      'endpoint OAuth do Google'
+    );
+    const nowSec = Math.floor(Date.now() / 1000);
+    const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+    const claim = Buffer.from(
+      JSON.stringify({
+        iss: sa.clientEmail,
+        scope: 'https://www.googleapis.com/auth/drive',
+        aud: sa.tokenUri,
+        iat: nowSec,
+        exp: nowSec + 3600,
+      })
+    ).toString('base64url');
+    const signingInput = `${header}.${claim}`;
+    const signature = crypto
+      .sign('RSA-SHA256', Buffer.from(signingInput, 'utf-8'), sa.privateKey)
+      .toString('base64url');
+    const assertion = `${signingInput}.${signature}`;
+
+    const formBody = new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion,
+    }).toString();
+
+    const res = await sendStreamingHttpRequest(tokenTarget.url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Content-Length': String(Buffer.byteLength(formBody)),
+      },
+      body: formBody,
+      timeoutMs: 25_000,
+      pinnedTarget: { address: tokenTarget.resolvedAddress, family: tokenTarget.resolvedFamily },
+    });
+
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw new BackupRemoteError(
+        `Falha na autenticação Service Account do Google Drive (HTTP ${res.statusCode}): ${extractRemoteErrorSummary(res.body)}`,
+        400
+      );
+    }
+
+    const parsed = parseJsonResponse<{ access_token?: string }>(res.body, 'Google OAuth2');
+    if (!parsed.access_token) {
+      throw new BackupRemoteError('Google OAuth2 não retornou access_token para a Service Account.', 502);
+    }
+    return { accessToken: parsed.access_token, identityLabel: sa.clientEmail };
+  }
+
+  // OAuth 2.0 Refresh Token (24/7 autonomous)
+  const clientId = cfg.clientId.trim();
+  const clientSecret = cfg.clientSecret.trim();
+  const refreshToken = cfg.refreshToken.trim();
+  if (!clientId || !clientSecret || !refreshToken) {
+    throw new BackupRemoteError(
+      'Preencha Client ID, Client Secret e Refresh Token para conectar ao Google Drive (OAuth 2.0).',
+      400
+    );
+  }
+
+  const tokenTarget = await assertAllowedHttpsHost(
+    'https://oauth2.googleapis.com/token',
+    ['googleapis.com'],
+    'endpoint OAuth2 do Google'
+  );
+
+  const formBody = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    refresh_token: refreshToken,
+    grant_type: 'refresh_token',
+  }).toString();
+
+  const res = await sendStreamingHttpRequest(tokenTarget.url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Content-Length': String(Buffer.byteLength(formBody)),
+    },
+    body: formBody,
+    timeoutMs: 25_000,
+    pinnedTarget: { address: tokenTarget.resolvedAddress, family: tokenTarget.resolvedFamily },
+  });
+
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new BackupRemoteError(
+      `Falha ao renovar token OAuth 2.0 do Google Drive (HTTP ${res.statusCode}): ${extractRemoteErrorSummary(res.body)}`,
+      400
+    );
+  }
+
+  const parsed = parseJsonResponse<{ access_token?: string }>(res.body, 'Google OAuth2');
+  if (!parsed.access_token) {
+    throw new BackupRemoteError('Google OAuth2 não retornou access_token.', 502);
+  }
+  return { accessToken: parsed.access_token, identityLabel: 'OAuth 2.0' };
+}
+
+async function testGoogleDriveConnection(cfg: ResolvedRemoteConfig['gdrive']): Promise<string> {
+  const folderId = validateGoogleDriveId(cfg.folderId, 'Folder ID do Google Drive');
+  const sharedDriveId = validateGoogleDriveId(cfg.sharedDriveId, 'Shared Drive ID do Google Drive');
+  const { accessToken, identityLabel } = await getGoogleDriveAccessToken(cfg);
+
+  const apiTarget = await assertAllowedHttpsHost(
+    'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)',
+    ['googleapis.com'],
+    'Google Drive API'
+  );
+  const pinnedTarget = { address: apiTarget.resolvedAddress, family: apiTarget.resolvedFamily };
+  const authHeader = `Bearer ${sanitizeHeaderValue(accessToken, 'token Google Drive')}`;
+
+  const aboutRes = await sendStreamingHttpRequest(apiTarget.url, {
+    method: 'GET',
+    headers: { Authorization: authHeader },
+    timeoutMs: 20_000,
+    pinnedTarget,
+  });
+
+  if (aboutRes.statusCode < 200 || aboutRes.statusCode >= 300) {
+    throw new BackupRemoteError(
+      `Google Drive recusou a autenticação (HTTP ${aboutRes.statusCode}): ${extractRemoteErrorSummary(aboutRes.body)}`,
+      400
+    );
+  }
+
+  const aboutData = parseJsonResponse<{ user?: { emailAddress?: string; displayName?: string } }>(
+    aboutRes.body,
+    'Google Drive'
+  );
+  const account = aboutData.user?.emailAddress || aboutData.user?.displayName || identityLabel;
+  const notes: string[] = [];
+
+  if (sharedDriveId) {
+    const driveUrl = new URL(
+      `https://www.googleapis.com/drive/v3/drives/${encodeURIComponent(sharedDriveId)}?fields=id,name`
+    );
+    const driveRes = await sendStreamingHttpRequest(driveUrl, {
+      method: 'GET',
+      headers: { Authorization: authHeader },
+      timeoutMs: 20_000,
+      pinnedTarget,
+    });
+    if (driveRes.statusCode < 200 || driveRes.statusCode >= 300) {
+      throw new BackupRemoteError(
+        `Shared Drive "${sharedDriveId}" inacessível (HTTP ${driveRes.statusCode}): ${extractRemoteErrorSummary(driveRes.body)}`,
+        400
+      );
+    }
+    const driveJson = parseJsonResponse<{ name?: string }>(driveRes.body, 'Google Shared Drive');
+    notes.push(`Drive Compartilhado: ${driveJson.name || sharedDriveId}`);
+  }
+
+  if (folderId) {
+    const folderUrl = new URL(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(folderId)}?fields=id,name,mimeType,trashed&supportsAllDrives=true`
+    );
+    const folderRes = await sendStreamingHttpRequest(folderUrl, {
+      method: 'GET',
+      headers: { Authorization: authHeader },
+      timeoutMs: 20_000,
+      pinnedTarget,
+    });
+    if (folderRes.statusCode < 200 || folderRes.statusCode >= 300) {
+      throw new BackupRemoteError(
+        `Pasta "${folderId}" não encontrada ou sem permissão no Google Drive (HTTP ${folderRes.statusCode}): ${extractRemoteErrorSummary(folderRes.body)}`,
+        400
+      );
+    }
+    const folderJson = parseJsonResponse<{ name?: string; mimeType?: string; trashed?: boolean }>(
+      folderRes.body,
+      'pasta do Google Drive'
+    );
+    if (folderJson.trashed) {
+      throw new BackupRemoteError(`A pasta "${folderJson.name || folderId}" está na lixeira do Google Drive.`, 400);
+    }
+    if (folderJson.mimeType !== 'application/vnd.google-apps.folder') {
+      throw new BackupRemoteError(`O ID "${folderId}" no Google Drive não corresponde a uma pasta.`, 400);
+    }
+    notes.push(`pasta "${folderJson.name || folderId}"`);
+  }
+
+  return `Conexão com Google Drive validada (${account}${notes.length > 0 ? ` · ${notes.join(' · ')}` : ''}).`;
+}
+
+async function uploadToGoogleDrive(
+  cfg: ResolvedRemoteConfig['gdrive'],
+  filePath: string,
+  filename: string,
+  retentionCount: number
+): Promise<{ destination: string; prunedCount: number }> {
+  const folderId = validateGoogleDriveId(cfg.folderId, 'Folder ID do Google Drive');
+  const sharedDriveId = validateGoogleDriveId(cfg.sharedDriveId, 'Shared Drive ID do Google Drive');
+  const safeName = path.basename(filename);
+  const stat = fs.statSync(filePath);
+  if (stat.size <= 0) {
+    throw new BackupRemoteError('Arquivo de backup vazio não pode ser enviado ao Google Drive.', 400);
+  }
+
+  const { accessToken } = await getGoogleDriveAccessToken(cfg);
+  const authHeader = `Bearer ${sanitizeHeaderValue(accessToken, 'token Google Drive')}`;
+
+  // Step 1: Initiate resumable upload session
+  const initTarget = await assertAllowedHttpsHost(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true',
+    ['googleapis.com'],
+    'Google Drive Resumable Upload'
+  );
+
+  const metadata: Record<string, unknown> = { name: safeName };
+  if (folderId) {
+    metadata.parents = [folderId];
+  }
+  const metaBody = JSON.stringify(metadata);
+
+  const initRes = await sendStreamingHttpRequest(initTarget.url, {
+    method: 'POST',
+    headers: {
+      Authorization: authHeader,
+      'Content-Type': 'application/json; charset=UTF-8',
+      'Content-Length': String(Buffer.byteLength(metaBody)),
+      'X-Upload-Content-Type': 'application/octet-stream',
+      'X-Upload-Content-Length': String(stat.size),
+    },
+    body: metaBody,
+    timeoutMs: 30_000,
+    pinnedTarget: { address: initTarget.resolvedAddress, family: initTarget.resolvedFamily },
+  });
+
+  if (initRes.statusCode < 200 || initRes.statusCode >= 300) {
+    throw new BackupRemoteError(
+      `Falha ao iniciar sessão resumível no Google Drive (HTTP ${initRes.statusCode}): ${extractRemoteErrorSummary(initRes.body)}`,
+      502
+    );
+  }
+
+  const rawLocation = Array.isArray(initRes.headers.location)
+    ? initRes.headers.location[0]
+    : initRes.headers.location;
+  if (!rawLocation) {
+    throw new BackupRemoteError('Google Drive não retornou cabeçalho Location para upload resumível.', 502);
+  }
+
+  // Strictly restrict upload Location to https://*.googleapis.com + anti-SSRF DNS pin
+  const uploadTarget = await assertAllowedHttpsHost(
+    rawLocation,
+    ['googleapis.com'],
+    'Location de upload do Google Drive'
+  );
+  const uploadPinned = { address: uploadTarget.resolvedAddress, family: uploadTarget.resolvedFamily };
+
+  // Step 2: Stream file in 8 MiB chunks without buffering whole file or chunk into RAM
+  let offset = 0;
+  let completed = false;
+  while (offset < stat.size) {
+    const chunkEnd = Math.min(stat.size - 1, offset + GDRIVE_CHUNK_SIZE - 1);
+    const chunkLen = chunkEnd - offset + 1;
+    const chunkStream = fs.createReadStream(filePath, {
+      start: offset,
+      end: chunkEnd,
+      highWaterMark: 64 * 1024,
+    });
+
+    const putRes = await sendStreamingHttpRequest(uploadTarget.url, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(chunkLen),
+        'Content-Range': `bytes ${offset}-${chunkEnd}/${stat.size}`,
+      },
+      body: chunkStream,
+      timeoutMs: 180_000,
+      pinnedTarget: uploadPinned,
+    });
+
+    if (putRes.statusCode === 200 || putRes.statusCode === 201) {
+      completed = true;
+      break;
+    }
+    if (putRes.statusCode === 308) {
+      const rangeHeader = Array.isArray(putRes.headers.range)
+        ? putRes.headers.range[0]
+        : putRes.headers.range;
+      const rangeMatch = rangeHeader ? /bytes=0-(\d+)/i.exec(rangeHeader) : null;
+      if (rangeMatch) {
+        const acknowledgedEnd = Number(rangeMatch[1]);
+        if (Number.isSafeInteger(acknowledgedEnd) && acknowledgedEnd >= offset) {
+          offset = acknowledgedEnd + 1;
+          continue;
+        }
+      }
+      offset = chunkEnd + 1;
+      continue;
+    }
+
+    throw new BackupRemoteError(
+      `Falha ao enviar bloco ao Google Drive (HTTP ${putRes.statusCode}): ${extractRemoteErrorSummary(putRes.body)}`,
+      502
+    );
+  }
+
+  if (!completed) {
+    throw new BackupRemoteError('Upload resumível para o Google Drive terminou sem confirmação final.', 502);
+  }
+
+  // Step 3: Retention cleanup (only system backup files)
+  let prunedCount = 0;
+  if (retentionCount > 0) {
+    try {
+      const qParts = [`name contains '${BACKUP_FILE_PREFIX}'`, 'trashed = false'];
+      if (folderId) {
+        qParts.push(`'${folderId}' in parents`);
+      }
+      const listUrl = new URL('https://www.googleapis.com/drive/v3/files');
+      listUrl.searchParams.set('q', qParts.join(' and '));
+      listUrl.searchParams.set('orderBy', 'createdTime desc');
+      listUrl.searchParams.set('pageSize', '100');
+      listUrl.searchParams.set('fields', 'files(id,name,createdTime)');
+      listUrl.searchParams.set('supportsAllDrives', 'true');
+      listUrl.searchParams.set('includeItemsFromAllDrives', 'true');
+      if (sharedDriveId) {
+        listUrl.searchParams.set('corpora', 'drive');
+        listUrl.searchParams.set('driveId', sharedDriveId);
+      }
+
+      const apiTarget = await assertAllowedHttpsHost(
+        listUrl.toString(),
+        ['googleapis.com'],
+        'Google Drive API'
+      );
+      const apiPinned = { address: apiTarget.resolvedAddress, family: apiTarget.resolvedFamily };
+      const listRes = await sendStreamingHttpRequest(apiTarget.url, {
+        method: 'GET',
+        headers: { Authorization: authHeader },
+        timeoutMs: 25_000,
+        pinnedTarget: apiPinned,
+      });
+
+      if (listRes.statusCode >= 200 && listRes.statusCode < 300) {
+        const listJson = parseJsonResponse<{
+          files?: Array<{ id: string; name: string; createdTime?: string }>;
+        }>(listRes.body, 'lista Google Drive');
+        const managed = (listJson.files ?? [])
+          .filter((f) => f.id && f.name && isSystemBackupFilename(f.name))
+          .sort((a, b) => {
+            const byDate = (b.createdTime || '').localeCompare(a.createdTime || '');
+            return byDate !== 0 ? byDate : b.name.localeCompare(a.name);
+          });
+
+        for (const stale of managed.slice(retentionCount)) {
+          const delUrl = new URL(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(stale.id)}?supportsAllDrives=true`
+          );
+          const delRes = await sendStreamingHttpRequest(delUrl, {
+            method: 'DELETE',
+            headers: { Authorization: authHeader },
+            timeoutMs: 20_000,
+            pinnedTarget: apiPinned,
+          });
+          if (delRes.statusCode >= 200 && delRes.statusCode < 300) {
+            prunedCount += 1;
+          }
+        }
+      }
+    } catch {
+      // Best-effort retention cleanup
+    }
+  }
+
+  return {
+    destination: folderId ? `Google Drive (pasta ${folderId})` : 'Google Drive',
+    prunedCount,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 6. Microsoft OneDrive / SharePoint (Microsoft Graph API, 10 MiB chunks)
+// ---------------------------------------------------------------------------
+
+async function getOneDriveAccessToken(cfg: ResolvedRemoteConfig['onedrive']): Promise<string> {
+  const tenantId = validateOneDriveTenantId(cfg.tenantId);
+  const clientId = cfg.clientId.trim();
+  const clientSecret = cfg.clientSecret.trim();
+  const refreshToken = cfg.refreshToken.trim();
+
+  if (!clientId || !refreshToken) {
+    throw new BackupRemoteError(
+      'Preencha Client ID e Refresh Token para conectar ao Microsoft OneDrive / SharePoint.',
+      400
+    );
+  }
+
+  const tokenTarget = await assertAllowedHttpsHost(
+    `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`,
+    ['login.microsoftonline.com'],
+    'Microsoft Entra ID OAuth2'
+  );
+
+  const params = new URLSearchParams({
+    client_id: clientId,
+    grant_type: 'refresh_token',
+    refresh_token: refreshToken,
+    scope: 'https://graph.microsoft.com/Files.ReadWrite offline_access',
+  });
+  if (clientSecret) {
+    params.set('client_secret', clientSecret);
+  }
+  const body = params.toString();
+
+  const res = await sendStreamingHttpRequest(tokenTarget.url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Content-Length': String(Buffer.byteLength(body)),
+    },
+    body,
+    timeoutMs: 25_000,
+    pinnedTarget: { address: tokenTarget.resolvedAddress, family: tokenTarget.resolvedFamily },
+  });
+
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new BackupRemoteError(
+      `Falha ao renovar token do OneDrive / SharePoint (HTTP ${res.statusCode}): ${extractRemoteErrorSummary(res.body)}`,
+      400
+    );
+  }
+
+  const parsed = parseJsonResponse<{ access_token?: string }>(res.body, 'Microsoft OAuth2');
+  if (!parsed.access_token) {
+    throw new BackupRemoteError('Microsoft OAuth2 não retornou access_token.', 502);
+  }
+  return parsed.access_token;
+}
+
+function encodeGraphPathSegments(folderPath: string, filename?: string): string {
+  const segments = folderPath.split('/').filter(Boolean);
+  if (filename) segments.push(filename);
+  return segments.map((seg) => encodeURIComponent(seg)).join('/');
+}
+
+async function testOneDriveConnection(cfg: ResolvedRemoteConfig['onedrive']): Promise<string> {
+  const driveId = validateOneDriveDriveId(cfg.driveId);
+  const folderPath = normalizeCloudFolderPath(cfg.folderPath, '/Backups', 'pasta do OneDrive');
+  const accessToken = await getOneDriveAccessToken(cfg);
+  const driveBase = driveId ? `/drives/${encodeURIComponent(driveId)}` : '/me/drive';
+
+  const target = await assertAllowedHttpsHost(
+    `https://graph.microsoft.com/v1.0${driveBase}?$select=id,name,driveType,owner`,
+    ['graph.microsoft.com'],
+    'Microsoft Graph API'
+  );
+
+  const res = await sendStreamingHttpRequest(target.url, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${sanitizeHeaderValue(accessToken, 'token OneDrive')}`,
+    },
+    timeoutMs: 20_000,
+    pinnedTarget: { address: target.resolvedAddress, family: target.resolvedFamily },
+  });
+
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new BackupRemoteError(
+      `OneDrive / SharePoint recusou acesso (HTTP ${res.statusCode}): ${extractRemoteErrorSummary(res.body)}`,
+      400
+    );
+  }
+
+  const json = parseJsonResponse<{
+    name?: string;
+    driveType?: string;
+    owner?: { user?: { displayName?: string; email?: string } };
+  }>(res.body, 'Microsoft Graph');
+  const owner = json.owner?.user?.email || json.owner?.user?.displayName || json.name || 'OneDrive';
+  const kind = json.driveType === 'documentLibrary' ? 'SharePoint' : 'OneDrive';
+  return `Conexão com ${kind} validada (${owner} · pasta ${folderPath}).`;
+}
+
+async function uploadToOneDrive(
+  cfg: ResolvedRemoteConfig['onedrive'],
+  filePath: string,
+  filename: string,
+  retentionCount: number
+): Promise<{ destination: string; prunedCount: number }> {
+  const driveId = validateOneDriveDriveId(cfg.driveId);
+  const folderPath = normalizeCloudFolderPath(cfg.folderPath, '/Backups', 'pasta do OneDrive');
+  const safeName = path.basename(filename);
+  const stat = fs.statSync(filePath);
+  if (stat.size <= 0) {
+    throw new BackupRemoteError('Arquivo de backup vazio não pode ser enviado ao OneDrive.', 400);
+  }
+
+  const accessToken = await getOneDriveAccessToken(cfg);
+  const authHeader = `Bearer ${sanitizeHeaderValue(accessToken, 'token OneDrive')}`;
+  const driveBase = driveId ? `/drives/${encodeURIComponent(driveId)}` : '/me/drive';
+  const encodedItemPath = encodeGraphPathSegments(folderPath, safeName);
+
+  // Step 1: Create Graph Upload Session
+  const sessionTarget = await assertAllowedHttpsHost(
+    `https://graph.microsoft.com/v1.0${driveBase}/root:/${encodedItemPath}:/createUploadSession`,
+    ['graph.microsoft.com'],
+    'Microsoft Graph Upload Session'
+  );
+  const graphPinned = { address: sessionTarget.resolvedAddress, family: sessionTarget.resolvedFamily };
+
+  const sessionBody = JSON.stringify({
+    item: {
+      '@microsoft.graph.conflictBehavior': 'replace',
+      name: safeName,
+    },
+  });
+
+  const sessionRes = await sendStreamingHttpRequest(sessionTarget.url, {
+    method: 'POST',
+    headers: {
+      Authorization: authHeader,
+      'Content-Type': 'application/json',
+      'Content-Length': String(Buffer.byteLength(sessionBody)),
+    },
+    body: sessionBody,
+    timeoutMs: 30_000,
+    pinnedTarget: graphPinned,
+  });
+
+  if (sessionRes.statusCode < 200 || sessionRes.statusCode >= 300) {
+    throw new BackupRemoteError(
+      `Falha ao criar sessão de upload no OneDrive / SharePoint (HTTP ${sessionRes.statusCode}): ${extractRemoteErrorSummary(sessionRes.body)}`,
+      502
+    );
+  }
+
+  const sessionJson = parseJsonResponse<{ uploadUrl?: string }>(sessionRes.body, 'OneDrive createUploadSession');
+  if (!sessionJson.uploadUrl) {
+    throw new BackupRemoteError('OneDrive não retornou uploadUrl na sessão de envio.', 502);
+  }
+
+  // Validate pre-authenticated uploadUrl against anti-SSRF + HTTPS
+  const uploadTarget = await assertSafeExternalTarget(
+    sessionJson.uploadUrl,
+    'uploadUrl do OneDrive / SharePoint'
+  );
+  if (uploadTarget.url.protocol !== 'https:') {
+    throw new BackupRemoteError('uploadUrl do OneDrive deve utilizar HTTPS.', 400);
+  }
+  const uploadPinned = { address: uploadTarget.resolvedAddress, family: uploadTarget.resolvedFamily };
+
+  // Step 2: Stream 10 MiB chunks (multiple of 320 KiB) without Authorization header
+  let offset = 0;
+  let completed = false;
+  while (offset < stat.size) {
+    const chunkEnd = Math.min(stat.size - 1, offset + ONEDRIVE_CHUNK_SIZE - 1);
+    const chunkLen = chunkEnd - offset + 1;
+    const chunkStream = fs.createReadStream(filePath, {
+      start: offset,
+      end: chunkEnd,
+      highWaterMark: 64 * 1024,
+    });
+
+    const putRes = await sendStreamingHttpRequest(uploadTarget.url, {
+      method: 'PUT',
+      headers: {
+        'Content-Length': String(chunkLen),
+        'Content-Range': `bytes ${offset}-${chunkEnd}/${stat.size}`,
+      },
+      body: chunkStream,
+      timeoutMs: 180_000,
+      pinnedTarget: uploadPinned,
+    });
+
+    if (putRes.statusCode === 200 || putRes.statusCode === 201) {
+      completed = true;
+      break;
+    }
+    if (putRes.statusCode === 202) {
+      offset = chunkEnd + 1;
+      continue;
+    }
+
+    throw new BackupRemoteError(
+      `Falha ao enviar bloco para o OneDrive / SharePoint (HTTP ${putRes.statusCode}): ${extractRemoteErrorSummary(putRes.body)}`,
+      502
+    );
+  }
+
+  if (!completed) {
+    throw new BackupRemoteError('Envio ao OneDrive / SharePoint terminou sem confirmação final.', 502);
+  }
+
+  // Step 3: Retention cleanup
+  let prunedCount = 0;
+  if (retentionCount > 0) {
+    try {
+      const childrenUrl =
+        folderPath === '/'
+          ? new URL(`https://graph.microsoft.com/v1.0${driveBase}/root/children?$select=id,name,createdDateTime&$top=200`)
+          : new URL(
+              `https://graph.microsoft.com/v1.0${driveBase}/root:/${encodeGraphPathSegments(folderPath)}:/children?$select=id,name,createdDateTime&$top=200`
+            );
+
+      const listRes = await sendStreamingHttpRequest(childrenUrl, {
+        method: 'GET',
+        headers: { Authorization: authHeader },
+        timeoutMs: 25_000,
+        pinnedTarget: graphPinned,
+      });
+
+      if (listRes.statusCode >= 200 && listRes.statusCode < 300) {
+        const listJson = parseJsonResponse<{
+          value?: Array<{ id: string; name: string; createdDateTime?: string }>;
+        }>(listRes.body, 'lista OneDrive');
+        const managed = (listJson.value ?? [])
+          .filter((item) => item.id && item.name && isSystemBackupFilename(item.name))
+          .sort((a, b) => {
+            const byDate = (b.createdDateTime || '').localeCompare(a.createdDateTime || '');
+            return byDate !== 0 ? byDate : b.name.localeCompare(a.name);
+          });
+
+        for (const stale of managed.slice(retentionCount)) {
+          const delUrl = new URL(
+            `https://graph.microsoft.com/v1.0${driveBase}/items/${encodeURIComponent(stale.id)}`
+          );
+          const delRes = await sendStreamingHttpRequest(delUrl, {
+            method: 'DELETE',
+            headers: { Authorization: authHeader },
+            timeoutMs: 20_000,
+            pinnedTarget: graphPinned,
+          });
+          if (delRes.statusCode >= 200 && delRes.statusCode < 300) {
+            prunedCount += 1;
+          }
+        }
+      }
+    } catch {
+      // Best-effort retention cleanup
+    }
+  }
+
+  return {
+    destination: driveId
+      ? `OneDrive / SharePoint (${folderPath})`
+      : `OneDrive (${folderPath})`,
+    prunedCount,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 7. Dropbox (OAuth 2.0 Refresh Token / Access Token, 8 MiB chunked session)
+// ---------------------------------------------------------------------------
+
+function encodeDropboxApiArg(payload: unknown): string {
+  return JSON.stringify(payload).replace(/[\u007f-\uffff]/g, (ch) => {
+    return `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`;
+  });
+}
+
+async function getDropboxAccessToken(cfg: ResolvedRemoteConfig['dropbox']): Promise<string> {
+  const refreshToken = cfg.refreshToken.trim();
+  const appKey = cfg.appKey.trim();
+  const appSecret = cfg.appSecret.trim();
+  const directAccessToken = cfg.accessToken.trim();
+
+  if (refreshToken) {
+    if (!appKey || !appSecret) {
+      throw new BackupRemoteError(
+        'Para usar Refresh Token 24/7 no Dropbox, informe também App Key e App Secret.',
+        400
+      );
+    }
+    const tokenTarget = await assertAllowedHttpsHost(
+      'https://api.dropboxapi.com/oauth2/token',
+      ['api.dropboxapi.com'],
+      'Dropbox OAuth2'
+    );
+    const basic = Buffer.from(`${appKey}:${appSecret}`).toString('base64');
+    const body = new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+    }).toString();
+
+    const res = await sendStreamingHttpRequest(tokenTarget.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basic}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Content-Length': String(Buffer.byteLength(body)),
+      },
+      body,
+      timeoutMs: 25_000,
+      pinnedTarget: { address: tokenTarget.resolvedAddress, family: tokenTarget.resolvedFamily },
+    });
+
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw new BackupRemoteError(
+        `Falha ao renovar token OAuth do Dropbox (HTTP ${res.statusCode}): ${extractRemoteErrorSummary(res.body)}`,
+        400
+      );
+    }
+
+    const parsed = parseJsonResponse<{ access_token?: string }>(res.body, 'Dropbox OAuth2');
+    if (!parsed.access_token) {
+      throw new BackupRemoteError('Dropbox OAuth2 não retornou access_token.', 502);
+    }
+    return parsed.access_token;
+  }
+
+  if (directAccessToken) {
+    return directAccessToken;
+  }
+
+  throw new BackupRemoteError(
+    'Informe App Key + App Secret + Refresh Token (recomendado 24/7) ou um Access Token do Dropbox.',
+    400
+  );
+}
+
+async function testDropboxConnection(cfg: ResolvedRemoteConfig['dropbox']): Promise<string> {
+  const folderPath = normalizeCloudFolderPath(cfg.folderPath, '/Backups', 'pasta do Dropbox');
+  const accessToken = await getDropboxAccessToken(cfg);
+  const apiTarget = await assertAllowedHttpsHost(
+    'https://api.dropboxapi.com/2/users/get_current_account',
+    ['api.dropboxapi.com'],
+    'Dropbox API'
+  );
+
+  const res = await sendStreamingHttpRequest(apiTarget.url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${sanitizeHeaderValue(accessToken, 'token Dropbox')}`,
+      'Content-Length': '0',
+    },
+    timeoutMs: 20_000,
+    pinnedTarget: { address: apiTarget.resolvedAddress, family: apiTarget.resolvedFamily },
+  });
+
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new BackupRemoteError(
+      `Dropbox recusou a autenticação (HTTP ${res.statusCode}): ${extractRemoteErrorSummary(res.body)}`,
+      400
+    );
+  }
+
+  const account = parseJsonResponse<{
+    email?: string;
+    name?: { display_name?: string };
+  }>(res.body, 'Dropbox');
+  const label = account.email || account.name?.display_name || 'conta válida';
+  return `Conexão com Dropbox validada (${label} · pasta ${folderPath}).`;
+}
+
+async function uploadToDropbox(
+  cfg: ResolvedRemoteConfig['dropbox'],
+  filePath: string,
+  filename: string,
+  retentionCount: number
+): Promise<{ destination: string; prunedCount: number }> {
+  const folderPath = normalizeCloudFolderPath(cfg.folderPath, '/Backups', 'pasta do Dropbox');
+  const safeName = path.basename(filename);
+  const remotePath = folderPath === '/' ? `/${safeName}` : `${folderPath}/${safeName}`;
+  const stat = fs.statSync(filePath);
+  if (stat.size <= 0) {
+    throw new BackupRemoteError('Arquivo de backup vazio não pode ser enviado ao Dropbox.', 400);
+  }
+
+  const accessToken = await getDropboxAccessToken(cfg);
+  const authHeader = `Bearer ${sanitizeHeaderValue(accessToken, 'token Dropbox')}`;
+
+  const contentTarget = await assertAllowedHttpsHost(
+    'https://content.dropboxapi.com/2/files/upload',
+    ['content.dropboxapi.com'],
+    'Dropbox Content API'
+  );
+  const contentPinned = { address: contentTarget.resolvedAddress, family: contentTarget.resolvedFamily };
+
+  if (stat.size <= DROPBOX_CHUNK_SIZE) {
+    // Direct streaming upload for files <= 8 MiB
+    const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
+    const res = await sendStreamingHttpRequest(contentTarget.url, {
+      method: 'POST',
+      headers: {
+        Authorization: authHeader,
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(stat.size),
+        'Dropbox-API-Arg': encodeDropboxApiArg({
+          path: remotePath,
+          mode: 'overwrite',
+          autorename: false,
+          mute: true,
+        }),
+      },
+      body: stream,
+      timeoutMs: 180_000,
+      pinnedTarget: contentPinned,
+    });
+
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw new BackupRemoteError(
+        `Falha ao enviar arquivo ao Dropbox (HTTP ${res.statusCode}): ${extractRemoteErrorSummary(res.body)}`,
+        502
+      );
+    }
+  } else {
+    // Chunked 8 MiB upload session (start -> append_v2 -> finish)
+    const firstEnd = Math.min(stat.size - 1, DROPBOX_CHUNK_SIZE - 1);
+    const firstLen = firstEnd + 1;
+    const startRes = await sendStreamingHttpRequest(
+      new URL('https://content.dropboxapi.com/2/files/upload_session/start'),
+      {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(firstLen),
+          'Dropbox-API-Arg': encodeDropboxApiArg({ close: false }),
+        },
+        body: fs.createReadStream(filePath, { start: 0, end: firstEnd, highWaterMark: 64 * 1024 }),
+        timeoutMs: 180_000,
+        pinnedTarget: contentPinned,
+      }
+    );
+
+    if (startRes.statusCode < 200 || startRes.statusCode >= 300) {
+      throw new BackupRemoteError(
+        `Falha ao iniciar sessão de upload no Dropbox (HTTP ${startRes.statusCode}): ${extractRemoteErrorSummary(startRes.body)}`,
+        502
+      );
+    }
+
+    const startJson = parseJsonResponse<{ session_id?: string }>(startRes.body, 'Dropbox upload_session/start');
+    if (!startJson.session_id) {
+      throw new BackupRemoteError('Dropbox não retornou session_id ao iniciar sessão de upload.', 502);
+    }
+    const sessionId = startJson.session_id;
+    let offset = firstLen;
+
+    while (offset < stat.size) {
+      const remaining = stat.size - offset;
+      const isLast = remaining <= DROPBOX_CHUNK_SIZE;
+      const chunkLen = isLast ? remaining : DROPBOX_CHUNK_SIZE;
+      const chunkEnd = offset + chunkLen - 1;
+      const chunkStream = fs.createReadStream(filePath, {
+        start: offset,
+        end: chunkEnd,
+        highWaterMark: 64 * 1024,
+      });
+
+      if (!isLast) {
+        const appendRes = await sendStreamingHttpRequest(
+          new URL('https://content.dropboxapi.com/2/files/upload_session/append_v2'),
+          {
+            method: 'POST',
+            headers: {
+              Authorization: authHeader,
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': String(chunkLen),
+              'Dropbox-API-Arg': encodeDropboxApiArg({
+                cursor: { session_id: sessionId, offset },
+                close: false,
+              }),
+            },
+            body: chunkStream,
+            timeoutMs: 180_000,
+            pinnedTarget: contentPinned,
+          }
+        );
+        if (appendRes.statusCode < 200 || appendRes.statusCode >= 300) {
+          throw new BackupRemoteError(
+            `Falha ao enviar bloco para o Dropbox (HTTP ${appendRes.statusCode}): ${extractRemoteErrorSummary(appendRes.body)}`,
+            502
+          );
+        }
+      } else {
+        const finishRes = await sendStreamingHttpRequest(
+          new URL('https://content.dropboxapi.com/2/files/upload_session/finish'),
+          {
+            method: 'POST',
+            headers: {
+              Authorization: authHeader,
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': String(chunkLen),
+              'Dropbox-API-Arg': encodeDropboxApiArg({
+                cursor: { session_id: sessionId, offset },
+                commit: {
+                  path: remotePath,
+                  mode: 'overwrite',
+                  autorename: false,
+                  mute: true,
+                },
+              }),
+            },
+            body: chunkStream,
+            timeoutMs: 180_000,
+            pinnedTarget: contentPinned,
+          }
+        );
+        if (finishRes.statusCode < 200 || finishRes.statusCode >= 300) {
+          throw new BackupRemoteError(
+            `Falha ao finalizar upload no Dropbox (HTTP ${finishRes.statusCode}): ${extractRemoteErrorSummary(finishRes.body)}`,
+            502
+          );
+        }
+      }
+
+      offset += chunkLen;
+    }
+  }
+
+  // Retention cleanup via list_folder + delete_v2
+  let prunedCount = 0;
+  if (retentionCount > 0) {
+    try {
+      const apiTarget = await assertAllowedHttpsHost(
+        'https://api.dropboxapi.com/2/files/list_folder',
+        ['api.dropboxapi.com'],
+        'Dropbox API'
+      );
+      const apiPinned = { address: apiTarget.resolvedAddress, family: apiTarget.resolvedFamily };
+
+      type DropboxEntry = {
+        '.tag'?: string;
+        name?: string;
+        path_lower?: string;
+        path_display?: string;
+        server_modified?: string;
+        client_modified?: string;
+      };
+      const entries: DropboxEntry[] = [];
+
+      const listBody = JSON.stringify({
+        path: folderPath === '/' ? '' : folderPath,
+        recursive: false,
+      });
+      let listRes = await sendStreamingHttpRequest(apiTarget.url, {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(listBody)),
+        },
+        body: listBody,
+        timeoutMs: 25_000,
+        pinnedTarget: apiPinned,
+      });
+
+      let pages = 0;
+      while (listRes.statusCode >= 200 && listRes.statusCode < 300 && pages < 10) {
+        pages += 1;
+        const page = parseJsonResponse<{
+          entries?: DropboxEntry[];
+          has_more?: boolean;
+          cursor?: string;
+        }>(listRes.body, 'Dropbox list_folder');
+        if (Array.isArray(page.entries)) {
+          entries.push(...page.entries);
+        }
+        if (!page.has_more || !page.cursor) break;
+        const contBody = JSON.stringify({ cursor: page.cursor });
+        listRes = await sendStreamingHttpRequest(
+          new URL('https://api.dropboxapi.com/2/files/list_folder/continue'),
+          {
+            method: 'POST',
+            headers: {
+              Authorization: authHeader,
+              'Content-Type': 'application/json',
+              'Content-Length': String(Buffer.byteLength(contBody)),
+            },
+            body: contBody,
+            timeoutMs: 25_000,
+            pinnedTarget: apiPinned,
+          }
+        );
+      }
+
+      const managed = entries
+        .filter((e) => e['.tag'] === 'file' && e.name && isSystemBackupFilename(e.name))
+        .sort((a, b) => {
+          const byDate = (b.server_modified || b.client_modified || '').localeCompare(
+            a.server_modified || a.client_modified || ''
+          );
+          return byDate !== 0 ? byDate : (b.name || '').localeCompare(a.name || '');
+        });
+
+      for (const stale of managed.slice(retentionCount)) {
+        const delPath = stale.path_lower || stale.path_display;
+        if (!delPath) continue;
+        const delBody = JSON.stringify({ path: delPath });
+        const delRes = await sendStreamingHttpRequest(
+          new URL('https://api.dropboxapi.com/2/files/delete_v2'),
+          {
+            method: 'POST',
+            headers: {
+              Authorization: authHeader,
+              'Content-Type': 'application/json',
+              'Content-Length': String(Buffer.byteLength(delBody)),
+            },
+            body: delBody,
+            timeoutMs: 20_000,
+            pinnedTarget: apiPinned,
+          }
+        );
+        if (delRes.statusCode >= 200 && delRes.statusCode < 300) {
+          prunedCount += 1;
+        }
+      }
+    } catch {
+      // Best-effort retention cleanup
+    }
+  }
+
+  return {
+    destination: `Dropbox (${folderPath})`,
+    prunedCount,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 8. MEGA (S4 Object Storage via SigV4 / Personal-Pro via MEGAcmd WebDAV)
+// ---------------------------------------------------------------------------
+
+function mapMegaToS3Config(cfg: ResolvedRemoteConfig['mega']): ResolvedRemoteConfig['s3'] {
+  const region = validateMegaS4Region(cfg.s4Region);
+  const bucket = validateMegaS4Bucket(cfg.s4Bucket);
+  const endpoint = resolveMegaS4Endpoint(region, cfg.s4Endpoint);
+  return {
+    endpoint,
+    region,
+    bucket,
+    prefix: cfg.s4Prefix,
+    accessKeyId: cfg.s4AccessKeyId,
+    secretAccessKey: cfg.s4SecretAccessKey,
+    forcePathStyle: true,
+  };
+}
+
+async function testMegaConnection(cfg: ResolvedRemoteConfig['mega']): Promise<string> {
+  if (cfg.mode === 'webdav') {
+    const msg = await testWebDavConnection({
+      url: cfg.webdavUrl,
+      username: cfg.webdavUsername,
+      password: cfg.webdavPassword,
+    });
+    return msg.replace(/^Servidor WebDAV/, 'MEGA (via WebDAV)');
+  }
+  const s3Mapped = mapMegaToS3Config(cfg);
+  const msg = await testS3Connection(s3Mapped);
+  return msg.replace(/^Conexão S3 validada/, 'Conexão MEGA S4 validada');
+}
+
+async function uploadToMega(
+  cfg: ResolvedRemoteConfig['mega'],
+  filePath: string,
+  filename: string,
+  retentionCount: number
+): Promise<{ destination: string; prunedCount: number }> {
+  if (cfg.mode === 'webdav') {
+    const res = await uploadToWebDav(
+      {
+        url: cfg.webdavUrl,
+        username: cfg.webdavUsername,
+        password: cfg.webdavPassword,
+      },
+      filePath,
+      filename,
+      retentionCount
+    );
+    return {
+      destination: res.destination.replace(/^WebDAV/, 'MEGA WebDAV'),
+      prunedCount: res.prunedCount,
+    };
+  }
+  const s3Mapped = mapMegaToS3Config(cfg);
+  const res = await uploadToS3(s3Mapped, filePath, filename, retentionCount);
+  return {
+    destination: res.destination.replace(/^S3 /, 'MEGA S4 '),
+    prunedCount: res.prunedCount,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Unified Remote Dispatcher
 // ---------------------------------------------------------------------------
 
@@ -1107,6 +2489,14 @@ export async function testRemoteDestination(cfg: ResolvedRemoteConfig): Promise<
   switch (cfg.type) {
     case 'none':
       throw new BackupRemoteError('Selecione um tipo de destino remoto antes de testar a conexão.', 400);
+    case 'gdrive':
+      return testGoogleDriveConnection(cfg.gdrive);
+    case 'onedrive':
+      return testOneDriveConnection(cfg.onedrive);
+    case 'dropbox':
+      return testDropboxConnection(cfg.dropbox);
+    case 'mega':
+      return testMegaConnection(cfg.mega);
     case 's3':
       return testS3Connection(cfg.s3);
     case 'webdav':
@@ -1126,6 +2516,14 @@ export async function uploadBackupToRemote(
   switch (cfg.type) {
     case 'none':
       throw new BackupRemoteError('Nenhum destino remoto configurado para envio.', 400);
+    case 'gdrive':
+      return uploadToGoogleDrive(cfg.gdrive, filePath, filename, cfg.retentionCount);
+    case 'onedrive':
+      return uploadToOneDrive(cfg.onedrive, filePath, filename, cfg.retentionCount);
+    case 'dropbox':
+      return uploadToDropbox(cfg.dropbox, filePath, filename, cfg.retentionCount);
+    case 'mega':
+      return uploadToMega(cfg.mega, filePath, filename, cfg.retentionCount);
     case 's3':
       return uploadToS3(cfg.s3, filePath, filename, cfg.retentionCount);
     case 'webdav':
