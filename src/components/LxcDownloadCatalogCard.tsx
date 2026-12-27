@@ -5,10 +5,17 @@ import {
   ChevronUp,
   Clock,
   Download,
+  Globe,
+  Loader2,
+  Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
+  Tag,
+  Terminal,
+  X,
 } from 'lucide-react';
-import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { lxcClient } from '../services/lxcClient.ts';
 import type {
   LxcCachedImage,
@@ -22,18 +29,225 @@ interface LxcDownloadCatalogCardProps {
   fallbackDistros?: LxcDistroOption[];
   canManage: boolean;
   onImagePulled: (image: LxcCachedImage) => void;
+  onCreateWithImage?: (imageRef: string) => void;
   onCatalogSynced?: () => void;
   onError?: (message: string) => void;
 }
 
-const AUTO_REFRESH_OPTIONS: Array<{ value: string; label: string; enabled: boolean; hours: number }> = [
-  { value: '6', label: 'Auto: a cada 6h', enabled: true, hours: 6 },
-  { value: '12', label: 'Auto: a cada 12h', enabled: true, hours: 12 },
-  { value: '24', label: 'Auto: a cada 24h', enabled: true, hours: 24 },
-  { value: '72', label: 'Auto: a cada 3 dias', enabled: true, hours: 72 },
-  { value: '168', label: 'Auto: a cada 7 dias', enabled: true, hours: 168 },
-  { value: 'off', label: 'Auto: desativado (manual)', enabled: false, hours: 24 },
+type LxcCatalogCategory = 'popular' | 'server' | 'lightweight' | 'desktop' | 'all';
+
+interface DistroMetadata {
+  title: string;
+  description: string;
+  category: Exclude<LxcCatalogCategory, 'popular' | 'all'>;
+  popularityRank: number;
+  recommendedReleases: string[];
+  releaseAliases?: Record<string, string>;
+}
+
+interface GroupedDistroItem {
+  distro: string;
+  title: string;
+  description: string;
+  category: Exclude<LxcCatalogCategory, 'popular' | 'all'>;
+  popularityRank: number;
+  entries: LxcCatalogEntry[];
+  matchedEntries: LxcCatalogEntry[];
+  quickEntry: LxcCatalogEntry;
+  uniqueReleaseCount: number;
+}
+
+const CATEGORY_TABS: Array<{ id: LxcCatalogCategory; label: string }> = [
+  { id: 'popular', label: 'Populares' },
+  { id: 'server', label: 'Servidores e LTS' },
+  { id: 'lightweight', label: 'Leves e Minimal' },
+  { id: 'desktop', label: 'Ferramentas' },
+  { id: 'all', label: 'Todas' },
 ];
+
+const AUTO_REFRESH_OPTIONS: Array<{ value: string; label: string; enabled: boolean; hours: number }> = [
+  { value: '6', label: 'Auto: 6h', enabled: true, hours: 6 },
+  { value: '12', label: 'Auto: 12h', enabled: true, hours: 12 },
+  { value: '24', label: 'Auto: 24h', enabled: true, hours: 24 },
+  { value: '72', label: 'Auto: 3d', enabled: true, hours: 72 },
+  { value: '168', label: 'Auto: 7d', enabled: true, hours: 168 },
+  { value: 'off', label: 'Auto: manual', enabled: false, hours: 24 },
+];
+
+const DISTRO_META: Record<string, DistroMetadata> = {
+  debian: {
+    title: 'Debian',
+    description:
+      'Sistema operacional estável e versátil, referência para servidores Linux e ambientes de produção.',
+    category: 'server',
+    popularityRank: 1,
+    recommendedReleases: ['trixie', 'bookworm', 'bullseye'],
+    releaseAliases: {
+      forky: 'Debian 14 (Forky)',
+      trixie: 'Debian 13 (Trixie)',
+      bookworm: 'Debian 12 (Bookworm)',
+      bullseye: 'Debian 11 (Bullseye)',
+      buster: 'Debian 10 (Buster)',
+      sid: 'Debian Sid (Unstable)',
+    },
+  },
+  ubuntu: {
+    title: 'Ubuntu',
+    description:
+      'Distribuição LTS popular com amplo suporte a pacotes, cloud-init e serviços modernos.',
+    category: 'server',
+    popularityRank: 2,
+    recommendedReleases: ['noble', 'jammy', 'plucky', 'oracular', 'focal'],
+    releaseAliases: {
+      plucky: 'Ubuntu 25.04 (Plucky)',
+      oracular: 'Ubuntu 24.10 (Oracular)',
+      noble: 'Ubuntu 24.04 LTS (Noble)',
+      jammy: 'Ubuntu 22.04 LTS (Jammy)',
+      focal: 'Ubuntu 20.04 LTS (Focal)',
+      bionic: 'Ubuntu 18.04 LTS (Bionic)',
+    },
+  },
+  alpine: {
+    title: 'Alpine Linux',
+    description:
+      'Distribuição ultraleve baseada em musl e BusyBox, ideal para microserviços e contêineres enxutos.',
+    category: 'lightweight',
+    popularityRank: 3,
+    recommendedReleases: ['3.21', '3.20', '3.19', 'edge'],
+  },
+  rockylinux: {
+    title: 'Rocky Linux',
+    description:
+      'Sistema corporativo compatível com RHEL, projetado para estabilidade de longo prazo em servidores.',
+    category: 'server',
+    popularityRank: 4,
+    recommendedReleases: ['9', '10', '8'],
+  },
+  almalinux: {
+    title: 'AlmaLinux',
+    description:
+      'Alternativa corporativa open-source compatível com RHEL mantida pela comunidade.',
+    category: 'server',
+    popularityRank: 5,
+    recommendedReleases: ['9', '10', '8'],
+  },
+  fedora: {
+    title: 'Fedora',
+    description:
+      'Distribuição moderna com pacotes recentes e recursos atualizados do ecossistema Linux.',
+    category: 'desktop',
+    popularityRank: 6,
+    recommendedReleases: ['42', '41', '40'],
+  },
+  archlinux: {
+    title: 'Arch Linux',
+    description:
+      'Distribuição rolling-release minimalista e personalizável com gerenciador de pacotes pacman.',
+    category: 'lightweight',
+    popularityRank: 7,
+    recommendedReleases: ['current'],
+  },
+  centos: {
+    title: 'CentOS Stream',
+    description:
+      'Plataforma de entrega contínua alinhada ao desenvolvimento do Red Hat Enterprise Linux.',
+    category: 'server',
+    popularityRank: 8,
+    recommendedReleases: ['9-Stream', '10-Stream'],
+  },
+  opensuse: {
+    title: 'openSUSE',
+    description:
+      'Distribuição sólida com zypper, disponível nas edições estáveis Leap e rolling Tumbleweed.',
+    category: 'server',
+    popularityRank: 9,
+    recommendedReleases: ['15.6', 'tumbleweed'],
+  },
+  kali: {
+    title: 'Kali Linux',
+    description:
+      'Ambiente especializado para auditoria de segurança, testes de intrusão e diagnóstico de rede.',
+    category: 'desktop',
+    popularityRank: 10,
+    recommendedReleases: ['current'],
+  },
+  oracle: {
+    title: 'Oracle Linux',
+    description:
+      'Sistema corporativo compatível com RHEL otimizado para servidores e cargas de banco de dados.',
+    category: 'server',
+    popularityRank: 11,
+    recommendedReleases: ['9', '8'],
+  },
+  devuan: {
+    title: 'Devuan',
+    description:
+      'Derivado do Debian focado em liberdade de sistema de init (SysVinit/OpenRC) sem systemd.',
+    category: 'server',
+    popularityRank: 12,
+    recommendedReleases: ['daedalus', 'excalibur', 'chimaera'],
+    releaseAliases: {
+      excalibur: 'Devuan 6 (Excalibur)',
+      daedalus: 'Devuan 5 (Daedalus)',
+      chimaera: 'Devuan 4 (Chimaera)',
+    },
+  },
+  amazonlinux: {
+    title: 'Amazon Linux',
+    description:
+      'Ambiente Linux leve otimizado para servidores e serviços em nuvem.',
+    category: 'server',
+    popularityRank: 13,
+    recommendedReleases: ['2023', '2'],
+  },
+  voidlinux: {
+    title: 'Void Linux',
+    description:
+      'Distribuição independente, rápida e enxuta baseada no gerenciador XBPS e init runit.',
+    category: 'lightweight',
+    popularityRank: 14,
+    recommendedReleases: ['current'],
+  },
+  gentoo: {
+    title: 'Gentoo Linux',
+    description:
+      'Distribuição avançada altamente configurável com suporte a OpenRC e systemd.',
+    category: 'lightweight',
+    popularityRank: 15,
+    recommendedReleases: ['current'],
+  },
+  nixos: {
+    title: 'NixOS',
+    description:
+      'Sistema declarativo e reproduzível baseado no gerenciador funcional Nix.',
+    category: 'lightweight',
+    popularityRank: 16,
+    recommendedReleases: ['unstable'],
+  },
+  mint: {
+    title: 'Linux Mint',
+    description:
+      'Distribuição prática baseada em Ubuntu/Debian voltada para uso geral e ferramentas.',
+    category: 'desktop',
+    popularityRank: 17,
+    recommendedReleases: ['wilma', 'xia'],
+  },
+};
+
+function formatDistroTitle(slug: string): string {
+  const meta = DISTRO_META[slug.toLowerCase()];
+  if (meta) return meta.title;
+  return slug
+    .split(/[-_]/g)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
+function getReleaseAlias(distro: string, release: string): string | null {
+  const meta = DISTRO_META[distro.toLowerCase()];
+  return meta?.releaseAliases?.[release.toLowerCase()] ?? null;
+}
 
 function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return 'nunca';
@@ -47,6 +261,14 @@ function formatDateTime(iso: string | null | undefined): string {
   });
 }
 
+function formatElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (min > 0) return `${min}m ${String(sec).padStart(2, '0')}s`;
+  return `${sec}s`;
+}
+
 function formatSourceLabel(source: LxcCatalogResponse['source']): string {
   switch (source) {
     case 'lxc-download-cli':
@@ -54,8 +276,47 @@ function formatSourceLabel(source: LxcCatalogResponse['source']): string {
     case 'linuxcontainers-https':
       return 'images.linuxcontainers.org';
     case 'builtin-fallback':
-      return 'catálogo local padrão';
+      return 'catálogo interno';
   }
+}
+
+function sortEntriesForDistro(distro: string, entries: LxcCatalogEntry[]): LxcCatalogEntry[] {
+  const meta = DISTRO_META[distro.toLowerCase()];
+  const preferred = meta?.recommendedReleases ?? [];
+
+  return [...entries].sort((a, b) => {
+    const aIdx = preferred.indexOf(a.release);
+    const bIdx = preferred.indexOf(b.release);
+    if (aIdx !== -1 || bIdx !== -1) {
+      if (aIdx === -1) return 1;
+      if (bIdx === -1) return -1;
+      if (aIdx !== bIdx) return aIdx - bIdx;
+    }
+
+    const relCmp = b.release.localeCompare(a.release, undefined, { numeric: true });
+    if (relCmp !== 0) return relCmp;
+
+    if (a.variant === 'default' && b.variant !== 'default') return -1;
+    if (b.variant === 'default' && a.variant !== 'default') return 1;
+    return a.variant.localeCompare(b.variant);
+  });
+}
+
+function buildEntrySearchHaystack(entry: LxcCatalogEntry, meta: DistroMetadata | undefined): string {
+  const alias = getReleaseAlias(entry.distro, entry.release) ?? '';
+  return [
+    entry.distro,
+    meta?.title ?? '',
+    meta?.description ?? '',
+    entry.release,
+    `${entry.distro}:${entry.release}`,
+    `${entry.distro} ${entry.release}`,
+    alias,
+    entry.variant,
+    entry.arch,
+  ]
+    .join(' ')
+    .toLowerCase();
 }
 
 export function LxcDownloadCatalogCard({
@@ -63,6 +324,7 @@ export function LxcDownloadCatalogCard({
   fallbackDistros = [],
   canManage,
   onImagePulled,
+  onCreateWithImage,
   onCatalogSynced,
   onError,
 }: LxcDownloadCatalogCardProps) {
@@ -72,37 +334,84 @@ export function LxcDownloadCatalogCard({
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [localNotice, setLocalNotice] = useState<string | null>(null);
 
+  // Search & category filter (mirrors DockerCatalogCard)
+  const [searchInput, setSearchInput] = useState('');
+  const [activeQuery, setActiveQuery] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState<LxcCatalogCategory>('popular');
   const [selectedArch, setSelectedArch] = useState('amd64');
-  const [selectedDistro, setSelectedDistro] = useState('debian');
-  const [selectedRelease, setSelectedRelease] = useState('trixie');
-  const [selectedVariant, setSelectedVariant] = useState('default');
-  const [customMode, setCustomMode] = useState(false);
 
-  const [isPulling, setIsPulling] = useState(false);
+  // Expanded versions drawer per distro
+  const [expandedDistro, setExpandedDistro] = useState<string | null>(null);
+  const [versionFilterInput, setVersionFilterInput] = useState('');
+  const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
+
+  // Pulling state
   const [pullingEntryId, setPullingEntryId] = useState<string | null>(null);
+  const [pullingLabel, setPullingLabel] = useState<string | null>(null);
+  const [pullStartedAt, setPullStartedAt] = useState<number | null>(null);
+  const [pullElapsedMs, setPullElapsedMs] = useState(0);
+  const [justPulledRef, setJustPulledRef] = useState<string | null>(null);
 
-  // Full catalog browser state
-  const [isCatalogOpen, setIsCatalogOpen] = useState(false);
-  const [catalogSearch, setCatalogSearch] = useState('');
-  const [catalogDistroFilter, setCatalogDistroFilter] = useState('all');
-  const [hideAlreadyCached, setHideAlreadyCached] = useState(false);
+  // Optional manual template download bar (mirrors Docker's manual registry bar)
+  const [isManualOpen, setIsManualOpen] = useState(false);
+  const [manualDistro, setManualDistro] = useState('debian');
+  const [manualRelease, setManualRelease] = useState('trixie');
+  const [manualVariant, setManualVariant] = useState('default');
+  const [manualArch, setManualArch] = useState('amd64');
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadCatalog = useCallback(async () => {
     setIsLoadingCatalog(true);
     try {
       const data = await lxcClient.getLxcCatalog();
+      if (!mountedRef.current) return;
       setCatalog(data);
       setSelectedArch((prev) => (data.availableArches.includes(prev) ? prev : data.hostArch));
+      setManualArch(data.hostArch);
     } catch {
       // Fallback gracefully to props if catalog API fails
     } finally {
-      setIsLoadingCatalog(false);
+      if (mountedRef.current) {
+        setIsLoadingCatalog(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadCatalog();
   }, [loadCatalog]);
+
+  // Live debounce search (mirrors DockerCatalogCard)
+  useEffect(() => {
+    const trimmed = searchInput.trim();
+    if (!trimmed) {
+      setActiveQuery('');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setActiveQuery(trimmed);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  // Elapsed timer during active download
+  useEffect(() => {
+    if (!pullStartedAt) {
+      setPullElapsedMs(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setPullElapsedMs(Date.now() - pullStartedAt);
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [pullStartedAt]);
 
   const effectiveEntries = useMemo<LxcCatalogEntry[]>(() => {
     if (catalog && catalog.entries.length > 0) {
@@ -129,64 +438,7 @@ export function LxcDownloadCatalogCard({
     [effectiveEntries, selectedArch]
   );
 
-  const distrosForArch = useMemo(() => {
-    const set = new Set<string>();
-    for (const item of entriesForArch) set.add(item.distro);
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [entriesForArch]);
-
-  const releasesForDistro = useMemo(() => {
-    const set = new Set<string>();
-    for (const item of entriesForArch) {
-      if (item.distro === selectedDistro) set.add(item.release);
-    }
-    return Array.from(set).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  }, [entriesForArch, selectedDistro]);
-
-  const variantsForRelease = useMemo(() => {
-    const set = new Set<string>();
-    for (const item of entriesForArch) {
-      if (item.distro === selectedDistro && item.release === selectedRelease) {
-        set.add(item.variant);
-      }
-    }
-    const list = Array.from(set).sort((a, b) => {
-      if (a === 'default') return -1;
-      if (b === 'default') return 1;
-      return a.localeCompare(b);
-    });
-    return list.length > 0 ? list : ['default'];
-  }, [entriesForArch, selectedDistro, selectedRelease]);
-
-  // Keep selected distro/release/variant valid when arch or catalog changes (outside custom mode)
-  useEffect(() => {
-    if (customMode || distrosForArch.length === 0) return;
-    if (!distrosForArch.includes(selectedDistro)) {
-      const nextDistro = distrosForArch.includes('debian') ? 'debian' : distrosForArch[0];
-      setSelectedDistro(nextDistro);
-    }
-  }, [customMode, distrosForArch, selectedDistro]);
-
-  useEffect(() => {
-    if (customMode || releasesForDistro.length === 0) return;
-    if (!releasesForDistro.includes(selectedRelease)) {
-      const preferred =
-        selectedDistro === 'debian' && releasesForDistro.includes('trixie')
-          ? 'trixie'
-          : selectedDistro === 'ubuntu' && releasesForDistro.includes('noble')
-            ? 'noble'
-            : releasesForDistro[0];
-      setSelectedRelease(preferred);
-    }
-  }, [customMode, releasesForDistro, selectedDistro, selectedRelease]);
-
-  useEffect(() => {
-    if (customMode || variantsForRelease.length === 0) return;
-    if (!variantsForRelease.includes(selectedVariant)) {
-      setSelectedVariant(variantsForRelease[0]);
-    }
-  }, [customMode, variantsForRelease, selectedVariant]);
-
+  // Cached lookup maps
   const cachedIdSet = useMemo(() => {
     const set = new Set<string>();
     for (const img of cachedImages) {
@@ -195,20 +447,94 @@ export function LxcDownloadCatalogCard({
     return set;
   }, [cachedImages]);
 
-  const filteredCatalogEntries = useMemo(() => {
-    const q = catalogSearch.trim().toLowerCase();
-    return entriesForArch.filter((entry) => {
-      if (catalogDistroFilter !== 'all' && entry.distro !== catalogDistroFilter) return false;
-      if (hideAlreadyCached && cachedIdSet.has(entry.id.toLowerCase())) return false;
-      if (!q) return true;
-      return (
-        entry.distro.toLowerCase().includes(q) ||
-        entry.release.toLowerCase().includes(q) ||
-        entry.variant.toLowerCase().includes(q) ||
-        `${entry.distro}:${entry.release}`.toLowerCase().includes(q)
-      );
+  const cachedReleasesByDistro = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const img of cachedImages) {
+      if (img.arch !== selectedArch) continue;
+      const key = img.distro.toLowerCase();
+      const list = map.get(key) ?? [];
+      if (!list.includes(img.release)) {
+        list.push(img.release);
+      }
+      map.set(key, list);
+    }
+    return map;
+  }, [cachedImages, selectedArch]);
+
+  // Group entries by distro, applying smart search and category filtering
+  const groupedItems = useMemo<GroupedDistroItem[]>(() => {
+    const byDistro = new Map<string, LxcCatalogEntry[]>();
+    for (const entry of entriesForArch) {
+      const key = entry.distro.toLowerCase();
+      const list = byDistro.get(key) ?? [];
+      list.push(entry);
+      byDistro.set(key, list);
+    }
+
+    const tokens = activeQuery
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+
+    const groups: GroupedDistroItem[] = [];
+
+    for (const [distro, rawEntries] of byDistro.entries()) {
+      const sortedEntries = sortEntriesForDistro(distro, rawEntries);
+      const meta = DISTRO_META[distro];
+      const category = meta?.category ?? 'server';
+      const popularityRank = meta?.popularityRank ?? 999;
+
+      let matchedEntries = sortedEntries;
+      if (tokens.length > 0) {
+        const directMatches = sortedEntries.filter((entry) => {
+          const haystack = buildEntrySearchHaystack(entry, meta);
+          return tokens.every((tok) => haystack.includes(tok));
+        });
+        if (directMatches.length === 0) continue;
+        matchedEntries = directMatches;
+      } else {
+        if (selectedCategory === 'popular' && popularityRank > 18) continue;
+        if (
+          selectedCategory !== 'popular' &&
+          selectedCategory !== 'all' &&
+          category !== selectedCategory
+        ) {
+          continue;
+        }
+      }
+
+      const uniqueReleases = new Set(sortedEntries.map((e) => e.release));
+      const quickEntry =
+        matchedEntries.find((e) => e.variant === 'default') ?? matchedEntries[0] ?? sortedEntries[0];
+
+      groups.push({
+        distro,
+        title: formatDistroTitle(distro),
+        description:
+          meta?.description ??
+          'Template oficial de distribuição Linux do repositório Linux Containers.',
+        category,
+        popularityRank,
+        entries: sortedEntries,
+        matchedEntries,
+        quickEntry,
+        uniqueReleaseCount: uniqueReleases.size,
+      });
+    }
+
+    groups.sort((a, b) => {
+      if (selectedCategory === 'all' && tokens.length === 0) {
+        return a.title.localeCompare(b.title);
+      }
+      if (a.popularityRank !== b.popularityRank) {
+        return a.popularityRank - b.popularityRank;
+      }
+      return a.title.localeCompare(b.title);
     });
-  }, [entriesForArch, catalogDistroFilter, hideAlreadyCached, cachedIdSet, catalogSearch]);
+
+    return groups;
+  }, [entriesForArch, activeQuery, selectedCategory]);
 
   const handleManualRefresh = async () => {
     if (!canManage || isRefreshingCatalog) return;
@@ -216,15 +542,18 @@ export function LxcDownloadCatalogCard({
     setLocalNotice(null);
     try {
       const refreshed = await lxcClient.refreshLxcCatalog();
+      if (!mountedRef.current) return;
       setCatalog(refreshed);
       setLocalNotice(
-        `Catálogo atualizado com ${refreshed.totalCount} imagens (${formatSourceLabel(refreshed.source)}).`
+        `Catálogo LXC sincronizado com ${refreshed.totalCount} templates (${formatSourceLabel(refreshed.source)}).`
       );
       onCatalogSynced?.();
     } catch (err) {
       onError?.(err instanceof Error ? err.message : 'Erro ao atualizar catálogo de imagens LXC.');
     } finally {
-      setIsRefreshingCatalog(false);
+      if (mountedRef.current) {
+        setIsRefreshingCatalog(false);
+      }
     }
   };
 
@@ -239,22 +568,25 @@ export function LxcDownloadCatalogCard({
         autoRefreshEnabled: option.enabled,
         autoRefreshIntervalHours: option.hours,
       });
+      if (!mountedRef.current) return;
       setCatalog(updated);
       setLocalNotice(
         option.enabled
-          ? `Cache automático configurado para atualizar a cada ${option.hours}h.`
-          : 'Atualização automática desativada — o catálogo será atualizado apenas manualmente.'
+          ? `Sincronização automática do catálogo LXC configurada para cada ${option.hours}h.`
+          : 'Sincronização automática desativada — o catálogo será atualizado apenas manualmente.'
       );
     } catch (err) {
       onError?.(
-        err instanceof Error ? err.message : 'Erro ao salvar configuração de cache automático.'
+        err instanceof Error ? err.message : 'Erro ao salvar configuração de atualização automática.'
       );
     } finally {
-      setIsSavingSettings(false);
+      if (mountedRef.current) {
+        setIsSavingSettings(false);
+      }
     }
   };
 
-  const pullSpecificImage = async (
+  const executePull = async (
     distro: string,
     release: string,
     arch: string,
@@ -263,13 +595,17 @@ export function LxcDownloadCatalogCard({
   ) => {
     const d = distro.trim().toLowerCase();
     const r = release.trim();
-    const a = arch.trim().toLowerCase() || 'amd64';
+    const a = arch.trim().toLowerCase() || selectedArch || 'amd64';
     const v = variant.trim().toLowerCase() || 'default';
-    if (!d || !r) return;
+    if (!d || !r || !canManage || pullingEntryId) return;
 
-    setIsPulling(true);
-    if (entryId) setPullingEntryId(entryId);
+    const targetId = entryId ?? `${d}/${r}/${a}/${v}`;
+    setPullingEntryId(targetId);
+    setPullingLabel(`${d}:${r} (${a} · ${v})`);
+    setPullStartedAt(Date.now());
+    setJustPulledRef(null);
     setLocalNotice(null);
+
     try {
       const img = await lxcClient.pullLxcImage({
         distro: d,
@@ -277,18 +613,41 @@ export function LxcDownloadCatalogCard({
         arch: a,
         variant: v,
       });
+      if (!mountedRef.current) return;
+      setJustPulledRef(`${img.distro}:${img.release}`);
       onImagePulled(img);
     } catch (err) {
-      onError?.(err instanceof Error ? err.message : 'Erro ao baixar template LXC.');
+      onError?.(err instanceof Error ? err.message : `Erro ao baixar template "${d}:${r}".`);
     } finally {
-      setIsPulling(false);
-      setPullingEntryId(null);
+      if (mountedRef.current) {
+        setPullingEntryId(null);
+        setPullingLabel(null);
+        setPullStartedAt(null);
+      }
     }
   };
 
-  const handleSubmitForm = async (e: FormEvent) => {
+  const handleToggleExpand = (item: GroupedDistroItem) => {
+    if (expandedDistro === item.distro) {
+      setExpandedDistro(null);
+      setVersionFilterInput('');
+      setSelectedEntryId(null);
+      return;
+    }
+    setExpandedDistro(item.distro);
+    setVersionFilterInput('');
+    setSelectedEntryId(item.quickEntry.id);
+  };
+
+  const handleSearchSubmit = (e: FormEvent) => {
     e.preventDefault();
-    await pullSpecificImage(selectedDistro, selectedRelease, selectedArch, selectedVariant);
+    setActiveQuery(searchInput.trim());
+  };
+
+  const handleManualSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!manualDistro.trim() || !manualRelease.trim()) return;
+    void executePull(manualDistro, manualRelease, manualArch, manualVariant);
   };
 
   const currentAutoValue = useMemo(() => {
@@ -300,29 +659,247 @@ export function LxcDownloadCatalogCard({
     return match ? match.value : '24';
   }, [catalog]);
 
-  const selectedEntryId = `${selectedDistro}/${selectedRelease}/${selectedArch}/${selectedVariant}`.toLowerCase();
-  const isSelectedAlreadyCached = cachedIdSet.has(selectedEntryId);
-
   return (
-    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3.5">
-      {/* Header + cache refresh controls */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <Box className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
-          <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Baixar template LXC para o cache local
-          </h2>
+    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-4">
+      {/* Header (mirrors DockerCatalogCard) */}
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="space-y-0.5 min-w-0">
+          <div className="flex items-center gap-2">
+            <Box className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+            <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Catálogo Linux Containers (LXC)
+            </h2>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Pesquise distribuições Linux pelo nome ou versão, escolha o release válido e baixe com 1 clique para o cache local.
+          </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setIsManualOpen((prev) => !prev)}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+        >
+          <Terminal className="w-3.5 h-3.5" />
+          <span>{isManualOpen ? 'Ocultar template manual' : 'Template manual / outra distro'}</span>
+        </button>
+      </div>
+
+      {/* Search Bar (mirrors DockerCatalogCard) */}
+      <form
+        onSubmit={handleSearchSubmit}
+        className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
+      >
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="Buscar no catálogo LXC (ex.: debian 13, trixie, ubuntu 24.04, alpine, rocky, archlinux)..."
+            aria-label="Pesquisar templates no catálogo LXC"
+            className="w-full pl-9 pr-8 py-2 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+          />
+          {searchInput && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchInput('');
+                setActiveQuery('');
+              }}
+              aria-label="Limpar busca"
+              className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 absolute right-2 top-1/2 -translate-y-1/2"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+        <button
+          type="submit"
+          disabled={isLoadingCatalog}
+          className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+        >
+          {isLoadingCatalog ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Globe className="w-3.5 h-3.5" />
+          )}
+          <span>Buscar no LXC</span>
+        </button>
+      </form>
+
+      {/* Active Download Progress Banner (mirrors DockerCatalogCard) */}
+      {pullingEntryId && pullingLabel && (
+        <div className="p-3.5 bg-sky-50/80 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800/80 rounded-lg space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Loader2 className="w-4 h-4 text-sky-600 dark:text-sky-400 animate-spin shrink-0" />
+              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                Baixando <span className="font-mono">{pullingLabel}</span>
+              </span>
+            </div>
+            <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+              {formatElapsed(pullElapsedMs)}
+            </span>
+          </div>
+
+          <div className="h-1.5 w-full bg-sky-100 dark:bg-slate-800 rounded-full overflow-hidden">
+            <div className="h-full w-2/3 bg-sky-600 dark:bg-sky-500 animate-pulse rounded-full" />
+          </div>
+
+          <div className="text-[11px] text-slate-600 dark:text-slate-300">
+            Baixando template oficial e validando assinatura para o cache local do servidor...
+          </div>
+        </div>
+      )}
+
+      {/* Optional Manual Template Pull Bar (mirrors Docker's Manual Registry Bar) */}
+      {isManualOpen && canManage && (
+        <form
+          onSubmit={handleManualSubmit}
+          className="p-3 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg space-y-2"
+        >
+          <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+            Baixar template LXC informando parâmetros manualmente
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+            <input
+              type="text"
+              value={manualDistro}
+              onChange={(e) => setManualDistro(e.target.value)}
+              placeholder="Distro (ex.: debian)"
+              aria-label="Distribuição LXC manual"
+              className="sm:col-span-3 px-3 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+            />
+            <input
+              type="text"
+              value={manualRelease}
+              onChange={(e) => setManualRelease(e.target.value)}
+              placeholder="Release (ex.: trixie)"
+              aria-label="Release LXC manual"
+              className="sm:col-span-3 px-3 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+            />
+            <input
+              type="text"
+              value={manualVariant}
+              onChange={(e) => setManualVariant(e.target.value)}
+              placeholder="Variante (default)"
+              aria-label="Variante LXC manual"
+              className="sm:col-span-2 px-3 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+            />
+            <select
+              value={manualArch}
+              onChange={(e) => setManualArch(e.target.value)}
+              aria-label="Arquitetura LXC manual"
+              className="sm:col-span-2 px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+            >
+              {availableArches.map((arch) => (
+                <option key={arch} value={arch}>
+                  {arch}
+                </option>
+              ))}
+            </select>
+            <button
+              type="submit"
+              disabled={Boolean(pullingEntryId) || !manualDistro.trim() || !manualRelease.trim()}
+              className="sm:col-span-2 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{pullingEntryId ? 'Baixando...' : 'Baixar'}</span>
+            </button>
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Use nomes oficiais do servidor Linux Containers (ex.:{' '}
+            <span className="font-mono">debian</span> / <span className="font-mono">trixie</span> /{' '}
+            <span className="font-mono">default</span>).
+          </p>
+        </form>
+      )}
+
+      {/* Category Filter Bar OR Search Results Summary + Compact Arch & Sync Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {!activeQuery ? (
+          <div
+            role="tablist"
+            aria-label="Categorias do catálogo LXC"
+            className="flex items-center gap-1 overflow-x-auto pb-0.5"
+          >
+            {CATEGORY_TABS.map((cat) => {
+              const active = selectedCategory === cat.id;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => {
+                    setSelectedCategory(cat.id);
+                    setExpandedDistro(null);
+                  }}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-slate-900 text-white dark:bg-sky-600 dark:text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+            <span>
+              Resultados para{' '}
+              <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
+                "{activeQuery}"
+              </span>
+              {' · '}
+              {catalog ? formatSourceLabel(catalog.source) : 'catálogo LXC'}
+              {' · '}
+              <span className="tabular-nums">{groupedItems.length} encontrada(s)</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchInput('');
+                setActiveQuery('');
+              }}
+              className="text-sky-700 dark:text-sky-400 hover:underline font-medium"
+            >
+              Voltar aos populares
+            </button>
+          </div>
+        )}
+
+        {/* Compact Arch & Catalog Sync controls */}
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <select
+            value={selectedArch}
+            onChange={(e) => {
+              setSelectedArch(e.target.value);
+              setExpandedDistro(null);
+            }}
+            aria-label="Arquitetura dos templates LXC"
+            title="Filtrar catálogo por arquitetura"
+            className="px-2 py-1 text-xs font-mono bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+          >
+            {availableArches.map((arch) => (
+              <option key={arch} value={arch}>
+                {arch}
+                {catalog && arch === catalog.hostArch ? ' (host)' : ''}
+              </option>
+            ))}
+          </select>
+
           {canManage && (
             <select
               value={currentAutoValue}
               onChange={(e) => void handleChangeAutoRefresh(e.target.value)}
               disabled={isSavingSettings || isLoadingCatalog}
-              aria-label="Intervalo de atualização automática do catálogo LXC"
-              title="Frequência de atualização automática do cache do catálogo"
-              className="px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-50"
+              aria-label="Frequência de atualização automática do catálogo LXC"
+              title="Frequência de sincronização automática do catálogo LXC"
+              className="px-2 py-1 text-xs bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 disabled:opacity-50"
             >
               {AUTO_REFRESH_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -337,201 +914,17 @@ export function LxcDownloadCatalogCard({
               type="button"
               onClick={() => void handleManualRefresh()}
               disabled={isRefreshingCatalog || isLoadingCatalog}
-              title="Consultar novamente a lista completa de templates disponíveis"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+              title="Sincronizar novamente a lista oficial de templates LXC"
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingCatalog ? 'animate-spin' : ''}`} />
-              <span>{isRefreshingCatalog ? 'Sincronizando...' : 'Atualizar catálogo'}</span>
+              <RefreshCw className={`w-3 h-3 ${isRefreshingCatalog ? 'animate-spin' : ''}`} />
+              <span>{isRefreshingCatalog ? 'Sincronizando...' : 'Sincronizar'}</span>
             </button>
           )}
         </div>
       </div>
 
-      {/* Download selection form */}
-      <form onSubmit={(e) => void handleSubmitForm(e)} className="space-y-3">
-        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-          {!customMode && distrosForArch.length > 0 ? (
-            <>
-              <div className="sm:col-span-4">
-                <label className="sr-only" htmlFor="lxc-catalog-distro">
-                  Distribuição LXC
-                </label>
-                <select
-                  id="lxc-catalog-distro"
-                  value={selectedDistro}
-                  onChange={(e) => {
-                    if (e.target.value === '__custom__') {
-                      setCustomMode(true);
-                      return;
-                    }
-                    setSelectedDistro(e.target.value);
-                  }}
-                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                >
-                  {distrosForArch.map((distro) => (
-                    <option key={distro} value={distro}>
-                      {distro}
-                    </option>
-                  ))}
-                  <option value="__custom__">Outra (digitar manualmente)...</option>
-                </select>
-              </div>
-
-              <div className="sm:col-span-3">
-                <label className="sr-only" htmlFor="lxc-catalog-release">
-                  Versão da distribuição LXC
-                </label>
-                <select
-                  id="lxc-catalog-release"
-                  value={selectedRelease}
-                  onChange={(e) => setSelectedRelease(e.target.value)}
-                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                >
-                  {releasesForDistro.map((rel) => (
-                    <option key={rel} value={rel}>
-                      {rel}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="sm:col-span-2">
-                <label className="sr-only" htmlFor="lxc-catalog-variant">
-                  Variante LXC
-                </label>
-                <select
-                  id="lxc-catalog-variant"
-                  value={selectedVariant}
-                  onChange={(e) => setSelectedVariant(e.target.value)}
-                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                >
-                  {variantsForRelease.map((v) => (
-                    <option key={v} value={v}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </>
-          ) : (
-            <>
-              <input
-                type="text"
-                value={selectedDistro}
-                onChange={(e) => setSelectedDistro(e.target.value)}
-                placeholder="Distro (ex.: debian)"
-                aria-label="Distribuição LXC"
-                className="sm:col-span-4 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-              />
-              <input
-                type="text"
-                value={selectedRelease}
-                onChange={(e) => setSelectedRelease(e.target.value)}
-                placeholder="Versão (ex.: trixie)"
-                aria-label="Versão da distribuição LXC"
-                className="sm:col-span-3 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-              />
-              <input
-                type="text"
-                value={selectedVariant}
-                onChange={(e) => setSelectedVariant(e.target.value)}
-                placeholder="Variante (default)"
-                aria-label="Variante LXC"
-                className="sm:col-span-2 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-              />
-            </>
-          )}
-
-          <div className="sm:col-span-3">
-            <label className="sr-only" htmlFor="lxc-catalog-arch">
-              Arquitetura LXC
-            </label>
-            <select
-              id="lxc-catalog-arch"
-              value={selectedArch}
-              onChange={(e) => setSelectedArch(e.target.value)}
-              className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-            >
-              {availableArches.map((arch) => (
-                <option key={arch} value={arch}>
-                  {arch}
-                  {catalog && arch === catalog.hostArch ? ' (host)' : ''}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        {/* Action + catalog metadata strip */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 pt-0.5">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-            <button
-              type="button"
-              onClick={() => setIsCatalogOpen((prev) => !prev)}
-              className="inline-flex items-center gap-1 font-medium text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap"
-            >
-              {isCatalogOpen ? (
-                <ChevronUp className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
-              )}
-              <span>
-                {isCatalogOpen
-                  ? 'Ocultar lista completa'
-                  : `Ver todas as imagens disponíveis (${entriesForArch.length})`}
-              </span>
-            </button>
-
-            {customMode && distrosForArch.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setCustomMode(false)}
-                className="text-slate-600 dark:text-slate-300 hover:underline"
-              >
-                Voltar à lista do catálogo
-              </button>
-            )}
-
-            <span className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-400 dark:text-slate-500">
-              <Clock className="w-3 h-3 shrink-0" />
-              <span>
-                Cache: {formatDateTime(catalog?.lastUpdatedAt)}
-                {catalog ? ` · ${formatSourceLabel(catalog.source)}` : ''}
-                {catalog?.settings.autoRefreshEnabled && catalog.nextAutoRefreshAt
-                  ? ` · próx. auto ${formatDateTime(catalog.nextAutoRefreshAt)}`
-                  : ''}
-              </span>
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {isSelectedAlreadyCached && (
-              <span className="inline-flex items-center gap-1 text-xs text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>Já em cache</span>
-              </span>
-            )}
-
-            {canManage && (
-              <button
-                type="submit"
-                disabled={isPulling || !selectedDistro.trim() || !selectedRelease.trim()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>
-                  {isPulling && !pullingEntryId
-                    ? 'Baixando LXC...'
-                    : isSelectedAlreadyCached
-                      ? 'Rebaixar LXC'
-                      : 'Baixar LXC'}
-                </span>
-              </button>
-            )}
-          </div>
-        </div>
-      </form>
-
+      {/* Notices & Just-Pulled CTA Banner (exact mirror of DockerCatalogCard) */}
       {localNotice && (
         <div className="px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 rounded-lg">
           {localNotice}
@@ -544,160 +937,400 @@ export function LxcDownloadCatalogCard({
         </div>
       )}
 
-      {/* Expandable full downloadable catalog browser */}
-      {isCatalogOpen && (
-        <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
-            <div className="relative flex-1">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="search"
-                value={catalogSearch}
-                onChange={(e) => setCatalogSearch(e.target.value)}
-                placeholder="Buscar distro, versão ou variante (ex.: debian, ubuntu, alpine, archlinux)..."
-                aria-label="Buscar no catálogo completo de imagens LXC"
-                className="w-full pl-8 pr-3 py-1.5 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-              />
-            </div>
-
-            <select
-              value={catalogDistroFilter}
-              onChange={(e) => setCatalogDistroFilter(e.target.value)}
-              aria-label="Filtrar catálogo por distribuição"
-              className="sm:w-44 px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg"
-            >
-              <option value="all">Todas distros ({distrosForArch.length})</option>
-              {distrosForArch.map((d) => (
-                <option key={d} value={d}>
-                  {d}
-                </option>
-              ))}
-            </select>
-
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap select-none cursor-pointer">
-              <input
-                type="checkbox"
-                checked={hideAlreadyCached}
-                onChange={(e) => setHideAlreadyCached(e.target.checked)}
-                className="rounded border-slate-300 dark:border-slate-700 text-sky-600 focus:ring-sky-600"
-              />
-              <span>Ocultar baixadas</span>
-            </label>
-          </div>
-
-          <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-            <div className="max-h-80 overflow-y-auto">
-              {filteredCatalogEntries.length === 0 ? (
-                <div className="px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-                  Nenhuma imagem encontrada para os filtros aplicados em {selectedArch}.
-                </div>
-              ) : (
-                <table className="w-full text-left border-collapse">
-                  <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                    <tr>
-                      <th scope="col" className="py-2 pl-3 pr-2">
-                        Distribuição : Versão
-                      </th>
-                      <th scope="col" className="py-2 px-2">
-                        Variante · Arch
-                      </th>
-                      <th scope="col" className="hidden md:table-cell py-2 px-2">
-                        Build
-                      </th>
-                      <th scope="col" className="py-2 px-2">
-                        Status
-                      </th>
-                      <th scope="col" className="py-2 pl-2 pr-3 text-right">
-                        Ação
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
-                    {filteredCatalogEntries.map((entry) => {
-                      const alreadyCached = cachedIdSet.has(entry.id.toLowerCase());
-                      const isRowPulling = pullingEntryId === entry.id;
-                      return (
-                        <tr
-                          key={entry.id}
-                          className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                        >
-                          <td className="py-2 pl-3 pr-2 font-mono font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                            {entry.distro}:{entry.release}
-                          </td>
-                          <td className="py-2 px-2 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                            {entry.variant} · {entry.arch}
-                          </td>
-                          <td className="hidden md:table-cell py-2 px-2 font-mono text-[11px] text-slate-400 dark:text-slate-500 whitespace-nowrap">
-                            {entry.buildDate ?? '—'}
-                          </td>
-                          <td className="py-2 px-2 whitespace-nowrap">
-                            {alreadyCached ? (
-                              <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
-                                <CheckCircle2 className="w-3 h-3" />
-                                <span>Em cache</span>
-                              </span>
-                            ) : (
-                              <span className="text-slate-400 dark:text-slate-500">Disponível</span>
-                            )}
-                          </td>
-                          <td className="py-2 pl-2 pr-3 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setCustomMode(false);
-                                  setSelectedDistro(entry.distro);
-                                  setSelectedRelease(entry.release);
-                                  setSelectedArch(entry.arch);
-                                  setSelectedVariant(entry.variant);
-                                }}
-                                className="px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded transition-colors"
-                              >
-                                Selecionar
-                              </button>
-                              {canManage && (
-                                <button
-                                  type="button"
-                                  disabled={isPulling}
-                                  onClick={() =>
-                                    void pullSpecificImage(
-                                      entry.distro,
-                                      entry.release,
-                                      entry.arch,
-                                      entry.variant,
-                                      entry.id
-                                    )
-                                  }
-                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded transition-colors disabled:opacity-45"
-                                >
-                                  <Download className="w-3 h-3" />
-                                  <span>{isRowPulling ? 'Baixando...' : 'Baixar'}</span>
-                                </button>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 dark:text-slate-500">
+      {justPulledRef && (
+        <div className="px-3 py-2 text-xs text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 rounded-lg flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5">
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
             <span>
-              Exibindo {filteredCatalogEntries.length} de {entriesForArch.length} templates em{' '}
-              <span className="font-mono">{selectedArch}</span> ({catalog?.totalCount ?? effectiveEntries.length} no total em todas arquiteturas).
+              Imagem <span className="font-mono font-semibold">{justPulledRef}</span> pronta no servidor.
             </span>
-            {catalog?.cacheFilePath && (
-              <span className="font-mono truncate max-w-xs" title={catalog.cacheFilePath}>
-                {catalog.cacheFilePath}
-              </span>
-            )}
-          </div>
+          </span>
+          {onCreateWithImage && (
+            <button
+              type="button"
+              onClick={() => onCreateWithImage(justPulledRef)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-600 rounded-md transition-colors whitespace-nowrap"
+            >
+              <Plus className="w-3 h-3" />
+              <span>Criar contêiner agora</span>
+            </button>
+          )}
         </div>
       )}
+
+      {/* Catalog List (exact same layout, row density & inline version drawer as DockerCatalogCard) */}
+      <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+        {isLoadingCatalog ? (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            {[0, 1, 2, 3].map((idx) => (
+              <div
+                key={idx}
+                className="px-4 py-3.5 animate-pulse flex items-center justify-between gap-4"
+              >
+                <div className="space-y-1.5 flex-1">
+                  <div className="h-3.5 w-48 bg-slate-200 dark:bg-slate-800 rounded" />
+                  <div className="h-3 w-80 max-w-full bg-slate-100 dark:bg-slate-800/60 rounded" />
+                </div>
+                <div className="h-7 w-28 bg-slate-100 dark:bg-slate-800/60 rounded" />
+              </div>
+            ))}
+          </div>
+        ) : groupedItems.length === 0 ? (
+          <div className="px-4 py-10 text-center space-y-2">
+            <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
+              {activeQuery
+                ? `Nenhuma distribuição LXC encontrada para "${activeQuery}" em ${selectedArch}.`
+                : `Nenhum template LXC disponível nesta categoria para ${selectedArch}.`}
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Tente outro termo (ex.: <span className="font-mono">debian 13</span>,{' '}
+              <span className="font-mono">ubuntu</span>, <span className="font-mono">alpine</span>)
+              ou use <span className="font-medium">Template manual</span> para baixar um release específico.
+            </p>
+          </div>
+        ) : (
+          <div className="max-h-[420px] overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800">
+            {groupedItems.map((item) => {
+              const localReleases = cachedReleasesByDistro.get(item.distro) ?? [];
+              const isExpanded = expandedDistro === item.distro;
+              const quickEntry = item.quickEntry;
+              const isPullingQuick = pullingEntryId === quickEntry.id;
+              const isPullingThisDistro = Boolean(
+                pullingEntryId && pullingEntryId.startsWith(`${item.distro}/`)
+              );
+
+              const versionFilterLower = versionFilterInput.trim().toLowerCase();
+              const visibleVersions = isExpanded
+                ? item.entries.filter((entry) => {
+                    if (!versionFilterLower) return true;
+                    const alias = (getReleaseAlias(entry.distro, entry.release) ?? '').toLowerCase();
+                    return (
+                      entry.release.toLowerCase().includes(versionFilterLower) ||
+                      entry.variant.toLowerCase().includes(versionFilterLower) ||
+                      alias.includes(versionFilterLower) ||
+                      (entry.buildDate ?? '').toLowerCase().includes(versionFilterLower)
+                    );
+                  })
+                : [];
+
+              const activeSelectedEntry =
+                (isExpanded && item.entries.find((e) => e.id === selectedEntryId)) || quickEntry;
+              const quickAlias = getReleaseAlias(quickEntry.distro, quickEntry.release);
+
+              return (
+                <div key={item.distro} className="bg-white dark:bg-slate-900">
+                  <div className="px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3 hover:bg-slate-50/80 dark:hover:bg-slate-800/35 transition-colors">
+                    {/* Left: Title, slug/release, description, unboxed metadata */}
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                        <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {item.title}
+                        </span>
+                        <span className="font-mono text-xs text-sky-700 dark:text-sky-400 truncate">
+                          {activeQuery
+                            ? `${item.distro}:${quickEntry.release}`
+                            : item.distro}
+                        </span>
+                        {quickAlias && (
+                          <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                            {quickAlias}
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
+                        {item.description}
+                      </p>
+
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
+                          <ShieldCheck className="w-3 h-3 shrink-0" />
+                          <span>Template oficial</span>
+                        </span>
+
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">
+                          {item.uniqueReleaseCount}{' '}
+                          {item.uniqueReleaseCount === 1 ? 'versão' : 'versões'}
+                        </span>
+
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono">{selectedArch}</span>
+
+                        {localReleases.length > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
+                              <CheckCircle2 className="w-3 h-3 shrink-0" />
+                              <span>
+                                Em cache ({localReleases.slice(0, 2).map((r) => `:${r}`).join(', ')}
+                                {localReleases.length > 2 ? ` +${localReleases.length - 2}` : ''})
+                              </span>
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Right: Actions (exact mirror of DockerCatalogCard) */}
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {localReleases.length > 0 && onCreateWithImage && (
+                        <button
+                          type="button"
+                          onClick={() => onCreateWithImage(`${item.distro}:${localReleases[0]}`)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Criar</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleExpand(item)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                          isExpanded
+                            ? 'text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/50 border-sky-300 dark:border-sky-800'
+                            : 'text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        <Tag className="w-3 h-3" />
+                        <span>Versões</span>
+                        {isExpanded ? (
+                          <ChevronUp className="w-3 h-3" />
+                        ) : (
+                          <ChevronDown className="w-3 h-3" />
+                        )}
+                      </button>
+
+                      {canManage && (
+                        <button
+                          type="button"
+                          disabled={Boolean(pullingEntryId)}
+                          onClick={() =>
+                            void executePull(
+                              quickEntry.distro,
+                              quickEntry.release,
+                              quickEntry.arch,
+                              quickEntry.variant,
+                              quickEntry.id
+                            )
+                          }
+                          title={`Baixar ${quickEntry.distro}:${quickEntry.release} (${quickEntry.arch} / ${quickEntry.variant})`}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                        >
+                          {isPullingQuick ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {isPullingQuick ? 'Baixando...' : `Baixar :${quickEntry.release}`}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Inline Version / Release Picker (exact mirror of DockerCatalogCard) */}
+                  {isExpanded && (
+                    <div className="px-4 py-3 bg-slate-50/90 dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="relative flex-1 max-w-sm">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="search"
+                            value={versionFilterInput}
+                            onChange={(e) => setVersionFilterInput(e.target.value)}
+                            placeholder={`Filtrar versões de ${item.distro} (ex.: ${quickEntry.release}, default, cloud)...`}
+                            aria-label={`Filtrar versões de ${item.distro}`}
+                            className="w-full pl-8 pr-3 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Selecionada:{' '}
+                            <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                              {activeSelectedEntry.distro}:{activeSelectedEntry.release}
+                            </span>{' '}
+                            <span className="font-mono text-slate-400 dark:text-slate-500">
+                              ({activeSelectedEntry.variant})
+                            </span>
+                          </span>
+
+                          {canManage && (
+                            <button
+                              type="button"
+                              disabled={Boolean(pullingEntryId)}
+                              onClick={() =>
+                                void executePull(
+                                  activeSelectedEntry.distro,
+                                  activeSelectedEntry.release,
+                                  activeSelectedEntry.arch,
+                                  activeSelectedEntry.variant,
+                                  activeSelectedEntry.id
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                            >
+                              {isPullingThisDistro ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Download className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                {isPullingThisDistro
+                                  ? 'Baixando...'
+                                  : `Baixar :${activeSelectedEntry.release}`}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {visibleVersions.length === 0 ? (
+                        <div className="py-2 text-xs text-slate-500 dark:text-slate-400">
+                          Nenhuma versão encontrada para o filtro "{versionFilterInput}".
+                        </div>
+                      ) : (
+                        <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden bg-white dark:bg-slate-900">
+                          <div className="max-h-48 overflow-y-auto">
+                            <table className="w-full text-left border-collapse text-xs">
+                              <thead className="sticky top-0 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                <tr>
+                                  <th scope="col" className="py-1.5 pl-3 pr-2">
+                                    Versão (Release)
+                                  </th>
+                                  <th scope="col" className="py-1.5 px-2">
+                                    Variante
+                                  </th>
+                                  <th scope="col" className="py-1.5 px-2">
+                                    Arquitetura
+                                  </th>
+                                  <th
+                                    scope="col"
+                                    className="hidden sm:table-cell py-1.5 px-2 text-right"
+                                  >
+                                    Build
+                                  </th>
+                                  <th scope="col" className="py-1.5 pl-2 pr-3 text-right">
+                                    Ação
+                                  </th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                                {visibleVersions.map((entry) => {
+                                  const isSelected = activeSelectedEntry.id === entry.id;
+                                  const isEntryCached = cachedIdSet.has(entry.id.toLowerCase());
+                                  const isPullingRow = pullingEntryId === entry.id;
+                                  const alias = getReleaseAlias(entry.distro, entry.release);
+
+                                  return (
+                                    <tr
+                                      key={entry.id}
+                                      onClick={() => setSelectedEntryId(entry.id)}
+                                      className={`cursor-pointer transition-colors ${
+                                        isSelected
+                                          ? 'bg-sky-50/70 dark:bg-sky-950/35'
+                                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                                      }`}
+                                    >
+                                      <td className="py-1.5 pl-3 pr-2 font-mono font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                        <span>{entry.release}</span>
+                                        {alias && (
+                                          <span className="ml-2 font-sans text-[11px] font-normal text-slate-400 dark:text-slate-500">
+                                            {alias}
+                                          </span>
+                                        )}
+                                        {isEntryCached && (
+                                          <span className="ml-2 font-sans text-[11px] font-normal text-emerald-700 dark:text-emerald-400">
+                                            em cache
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td className="py-1.5 px-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                        {entry.variant}
+                                      </td>
+                                      <td className="py-1.5 px-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                        {entry.arch}
+                                      </td>
+                                      <td className="hidden sm:table-cell py-1.5 px-2 font-mono tabular-nums text-right text-slate-400 dark:text-slate-500 whitespace-nowrap">
+                                        {entry.buildDate ?? '—'}
+                                      </td>
+                                      <td className="py-1.5 pl-2 pr-3 text-right whitespace-nowrap">
+                                        {canManage && (
+                                          <button
+                                            type="button"
+                                            disabled={Boolean(pullingEntryId)}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setSelectedEntryId(entry.id);
+                                              void executePull(
+                                                entry.distro,
+                                                entry.release,
+                                                entry.arch,
+                                                entry.variant,
+                                                entry.id
+                                              );
+                                            }}
+                                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded transition-colors disabled:opacity-45"
+                                          >
+                                            <Download className="w-3 h-3" />
+                                            <span>
+                                              {isPullingRow
+                                                ? 'Baixando...'
+                                                : isEntryCached
+                                                  ? 'Atualizar'
+                                                  : 'Baixar'}
+                                            </span>
+                                          </button>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 dark:text-slate-500">
+                        <span>
+                          Fonte das versões:{' '}
+                          {catalog ? formatSourceLabel(catalog.source) : 'catálogo local'}
+                        </span>
+                        <span className="inline-flex items-center gap-1 font-mono">
+                          <Clock className="w-3 h-3 shrink-0" />
+                          <span>Atualizado: {formatDateTime(catalog?.lastUpdatedAt)}</span>
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Subtle Catalog Metadata Footer */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 dark:text-slate-500">
+        <span className="inline-flex items-center gap-1 font-mono">
+          <Clock className="w-3 h-3 shrink-0" />
+          <span>
+            Cache: {formatDateTime(catalog?.lastUpdatedAt)}
+            {catalog ? ` · ${formatSourceLabel(catalog.source)}` : ''}
+            {catalog?.settings.autoRefreshEnabled && catalog.nextAutoRefreshAt
+              ? ` · próx. auto ${formatDateTime(catalog.nextAutoRefreshAt)}`
+              : ''}
+          </span>
+        </span>
+        <span className="font-mono tabular-nums">
+          {entriesForArch.length} template(s) em {selectedArch}
+        </span>
+      </div>
     </div>
   );
 }

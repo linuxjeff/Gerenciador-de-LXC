@@ -920,15 +920,14 @@ export function LxcView({
       {/* SUBTAB 2: LXC CACHED IMAGES / TEMPLATES */}
       {subTab === 'images' && isGlobalAccess && (
         <div className="space-y-4">
-          {permissions.containersCreate && (
-            <LxcDownloadCatalogCard
-              cachedImages={images}
-              fallbackDistros={distros}
-              canManage={permissions.containersCreate}
-              onImagePulled={(img) => void handleCatalogImagePulled(img)}
-              onError={(msg) => setErrorMessage(msg)}
-            />
-          )}
+          <LxcDownloadCatalogCard
+            cachedImages={images}
+            fallbackDistros={distros}
+            canManage={permissions.containersCreate}
+            onImagePulled={(img) => void handleCatalogImagePulled(img)}
+            onCreateWithImage={permissions.containersCreate ? onOpenCreateWithImage : undefined}
+            onError={(msg) => setErrorMessage(msg)}
+          />
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
             {images.length === 0 ? (

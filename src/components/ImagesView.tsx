@@ -537,7 +537,7 @@ export function ImagesView({
       )}
 
       {/* Download Catalogs (Docker Hub & LXC) */}
-      {(canManageLxc || (canViewDocker && dockerDaemonRunning)) && (
+      {(canViewLxc || (canViewDocker && dockerDaemonRunning)) && (
         <div className="space-y-4">
           {canViewDocker && dockerDaemonRunning && (
             <DockerCatalogCard
@@ -549,12 +549,13 @@ export function ImagesView({
             />
           )}
 
-          {canManageLxc && (
+          {canViewLxc && (
             <LxcDownloadCatalogCard
               cachedImages={lxcImages}
               fallbackDistros={distros}
               canManage={canManageLxc}
               onImagePulled={(img) => void handleLxcImagePulled(img)}
+              onCreateWithImage={canManageLxc ? onCreateLxcWithImage : undefined}
               onCatalogSynced={() => onImagesChanged?.()}
               onError={(msg) => setErrorMessage(msg)}
             />
