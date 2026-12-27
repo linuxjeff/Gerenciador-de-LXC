@@ -193,6 +193,7 @@ export default function App() {
   const [busyContainers, setBusyContainers] = useState<Record<string, string>>({});
 
   const [hostMetrics, setHostMetrics] = useState<HostMetricsResponse | null>(null);
+  const [sessionTempPasswords, setSessionTempPasswords] = useState<Record<string, string>>({});
   const [isLoadingHost, setIsLoadingHost] = useState(false);
   const [hostError, setHostError] = useState<string | null>(null);
   const [hostPollMs, setHostPollMs] = useState(5000);
@@ -285,6 +286,7 @@ export default function App() {
     setIsChangePasswordOpen(false);
     setIsTwoFactorOpen(false);
     setHostMetrics(null);
+    setSessionTempPasswords({});
     setContainers([]);
     setLxcRefreshToken(0);
     setGlobalActionError(null);
@@ -1057,6 +1059,19 @@ export default function App() {
               <UsersConfigView
                 currentUser={authUser}
                 containers={containers}
+                activeMdnsUrl={hostMetrics?.mdns?.active ? hostMetrics.mdns.url : null}
+                sessionTempPasswords={sessionTempPasswords}
+                onStoreSessionPassword={(userId, tempPassword) => {
+                  setSessionTempPasswords((prev) => ({ ...prev, [userId]: tempPassword }));
+                }}
+                onClearSessionPassword={(userId) => {
+                  setSessionTempPasswords((prev) => {
+                    if (!(userId in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[userId];
+                    return next;
+                  });
+                }}
                 onSelfUpdated={async () => {
                   const status = await lxcClient.getAuthStatus();
                   if (status.authenticated && status.user) {

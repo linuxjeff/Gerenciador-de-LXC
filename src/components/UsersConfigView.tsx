@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   KeyRound,
+  Mail,
   PauseCircle,
   Plus,
   RotateCcw,
@@ -42,11 +43,17 @@ import {
   detectPermissionPresetLabel,
   normalizePermissions,
 } from '../utils/permissions.ts';
+import { generateTemporaryPassword } from '../utils/welcomeEmail.ts';
 import { PasswordStrengthIndicator } from './PasswordStrengthIndicator.tsx';
+import { WelcomeEmailModal } from './WelcomeEmailModal.tsx';
 
 interface UsersConfigViewProps {
   currentUser: AuthUser;
   containers: LxcContainer[];
+  activeMdnsUrl?: string | null;
+  sessionTempPasswords: Record<string, string>;
+  onStoreSessionPassword: (userId: string, tempPassword: string) => void;
+  onClearSessionPassword: (userId: string) => void;
   onSelfUpdated: () => Promise<void>;
 }
 
@@ -127,6 +134,10 @@ function parseConcurrentInput(raw: string): number | null {
 export function UsersConfigView({
   currentUser,
   containers,
+  activeMdnsUrl = null,
+  sessionTempPasswords,
+  onStoreSessionPassword,
+  onClearSessionPassword,
   onSelfUpdated,
 }: UsersConfigViewProps) {
   const isGlobalAdmin = currentUser.permissions.usersManage && currentUser.allowedContainers === null;
@@ -188,6 +199,36 @@ export function UsersConfigView({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmReset2faId, setConfirmReset2faId] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+
+  // Welcome email modal state & active mDNS URL resolution
+  const [welcomeEmailUserId, setWelcomeEmailUserId] = useState<string | null>(null);
+  const [isGeneratingEmailPassword, setIsGeneratingEmailPassword] = useState(false);
+  const [welcomeEmailGenerateError, setWelcomeEmailGenerateError] = useState<string | null>(null);
+  const [discoveredMdnsUrl, setDiscoveredMdnsUrl] = useState<string | null>(activeMdnsUrl);
+
+  useEffect(() => {
+    if (activeMdnsUrl) {
+      setDiscoveredMdnsUrl(activeMdnsUrl);
+    }
+  }, [activeMdnsUrl]);
+
+  useEffect(() => {
+    if (activeMdnsUrl || !currentUser.permissions.hostView) return;
+    let cancelled = false;
+    void lxcClient
+      .getHostMetrics(true)
+      .then((metrics) => {
+        if (!cancelled && metrics.mdns?.active && metrics.mdns.url) {
+          setDiscoveredMdnsUrl(metrics.mdns.url);
+        }
+      })
+      .catch(() => {
+        // Fallback to window.location.origin inside welcome email builder
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeMdnsUrl, currentUser.permissions.hostView]);
 
   const loadUsers = useCallback(async () => {
     setIsLoading(true);
@@ -519,10 +560,11 @@ export function UsersConfigView({
     setIsSavingUser(true);
     try {
       if (editorMode === 'create') {
+        const initialPassword = formPassword;
         const created = await lxcClient.createUser({
           username: formUsername.trim(),
           displayName: formDisplayName.trim() || formUsername.trim(),
-          password: formPassword,
+          password: initialPassword,
           enabled: formEnabled,
           permissions: effectivePermissions,
           allowedContainers,
@@ -530,7 +572,11 @@ export function UsersConfigView({
           passwordMaxAgeDays: parsedMaxAge,
         });
         setUsers((prev) => [...prev, created]);
+        onStoreSessionPassword(created.id, initialPassword);
+        setFormPassword('');
         setFeedbackMessage(`Usuário "${created.username}" criado com sucesso.`);
+        setWelcomeEmailGenerateError(null);
+        setWelcomeEmailUserId(created.id);
       } else if (editorMode === 'edit' && editingUser) {
         const updated = await lxcClient.updateUser(editingUser.id, {
           displayName: formDisplayName.trim() || editingUser.username,
@@ -581,6 +627,8 @@ export function UsersConfigView({
     try {
       await lxcClient.deleteUser(user.id);
       setUsers((prev) => prev.filter((u) => u.id !== user.id));
+      onClearSessionPassword(user.id);
+      setWelcomeEmailUserId((prev) => (prev === user.id ? null : prev));
       setConfirmDeleteId(null);
       setFeedbackMessage(`Usuário "${user.username}" removido.`);
     } catch (error) {
@@ -628,12 +676,14 @@ export function UsersConfigView({
 
     setIsResettingPassword(true);
     try {
+      const nextPassword = resetPassword;
       const updated = await lxcClient.resetUserPassword(
         resetTarget.id,
-        resetPassword,
+        nextPassword,
         resetRequireChange
       );
       setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
+      onStoreSessionPassword(updated.id, nextPassword);
       setFeedbackMessage(
         `Senha de "${updated.username}" redefinida. Sessões anteriores foram invalidadas.`
       );
@@ -641,10 +691,52 @@ export function UsersConfigView({
       setResetPassword('');
       setResetConfirm('');
       setResetRequireChange(true);
+      setWelcomeEmailGenerateError(null);
+      setWelcomeEmailUserId(updated.id);
     } catch (error) {
       setResetError(error instanceof Error ? error.message : 'Erro ao redefinir senha.');
     } finally {
       setIsResettingPassword(false);
+    }
+  };
+
+  const welcomeEmailUser = useMemo(
+    () => (welcomeEmailUserId ? users.find((u) => u.id === welcomeEmailUserId) ?? null : null),
+    [users, welcomeEmailUserId]
+  );
+
+  const openWelcomeEmailModal = (user: ManagedUser) => {
+    setWelcomeEmailGenerateError(null);
+    setWelcomeEmailUserId(user.id);
+  };
+
+  const handleGenerateTempPasswordInModal = async () => {
+    if (!welcomeEmailUser || welcomeEmailUser.id === currentUser.id || welcomeEmailUser.envManaged) {
+      return;
+    }
+    setIsGeneratingEmailPassword(true);
+    setWelcomeEmailGenerateError(null);
+    setFeedbackMessage(null);
+    try {
+      const generatedPassword = generateTemporaryPassword(14);
+      const updated = await lxcClient.resetUserPassword(
+        welcomeEmailUser.id,
+        generatedPassword,
+        true
+      );
+      setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
+      onStoreSessionPassword(updated.id, generatedPassword);
+      setFeedbackMessage(
+        `Nova senha temporária gerada para "${updated.username}" com troca obrigatória no próximo login.`
+      );
+    } catch (error) {
+      setWelcomeEmailGenerateError(
+        error instanceof Error
+          ? error.message
+          : 'Não foi possível gerar uma nova senha temporária.'
+      );
+    } finally {
+      setIsGeneratingEmailPassword(false);
     }
   };
 
@@ -1202,9 +1294,20 @@ export function UsersConfigView({
 
                       <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
                         {user.envManaged ? (
-                          <span className="text-xs text-slate-400 dark:text-slate-500">
-                            Editável em /etc/default/gerenciador-lxc
-                          </span>
+                          <div className="inline-flex items-center justify-end gap-2">
+                            <span className="text-xs text-slate-400 dark:text-slate-500">
+                              Editável em /etc/default/gerenciador-lxc
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => openWelcomeEmailModal(user)}
+                              title="Abrir modelo de e-mail de acesso"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md transition-colors whitespace-nowrap"
+                            >
+                              <Mail className="w-3 h-3" />
+                              <span>E-mail</span>
+                            </button>
+                          </div>
                         ) : isConfirmingDelete ? (
                           <div className="inline-flex items-center gap-1.5">
                             <button
@@ -1245,6 +1348,17 @@ export function UsersConfigView({
                           </div>
                         ) : (
                           <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => openWelcomeEmailModal(user)}
+                              title="Abrir e-mail de boas-vindas com credenciais de acesso"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md transition-colors whitespace-nowrap"
+                            >
+                              <Mail className="w-3 h-3" />
+                              <span>E-mail</span>
+                            </button>
+
                             <button
                               type="button"
                               disabled={isBusy}
@@ -2135,6 +2249,24 @@ export function UsersConfigView({
             </form>
           </div>
         </div>
+      )}
+
+      {/* Welcome Email Modal */}
+      {welcomeEmailUser && (
+        <WelcomeEmailModal
+          user={welcomeEmailUser}
+          isSelf={welcomeEmailUser.id === currentUser.id}
+          temporaryPassword={sessionTempPasswords[welcomeEmailUser.id] ?? null}
+          activeMdnsUrl={discoveredMdnsUrl}
+          isGeneratingPassword={isGeneratingEmailPassword}
+          generateError={welcomeEmailGenerateError}
+          onGenerateTemporaryPassword={handleGenerateTempPasswordInModal}
+          onClose={() => {
+            if (isGeneratingEmailPassword) return;
+            setWelcomeEmailUserId(null);
+            setWelcomeEmailGenerateError(null);
+          }}
+        />
       )}
     </div>
   );
